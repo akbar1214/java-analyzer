@@ -456,6 +456,10 @@ impl GlobalState {
                 || request.method == lsp_ext::SpringBeanMarkers::METHOD
                 || request.method == lsp_ext::ExtractInterfaceInfo::METHOD
                 || request.method == lsp_ext::ExtractInterface::METHOD
+                || request.method == lsp_ext::PullUpInfo::METHOD
+                || request.method == lsp_ext::PullUp::METHOD
+                || request.method == lsp_ext::PushDownInfo::METHOD
+                || request.method == lsp_ext::PushDown::METHOD
                 || request.method == project_classpath::METHOD)
         {
             self.deferred_requests.push(request);
@@ -527,6 +531,10 @@ impl GlobalState {
             .on::<lsp_ext::SourceOrigin>(Tier::Normal, handlers::source_origin)
             .on::<lsp_ext::ExtractInterfaceInfo>(Tier::Normal, handlers::extract_interface_info)
             .on::<lsp_ext::ExtractInterface>(Tier::Normal, handlers::extract_interface)
+            .on::<lsp_ext::PullUpInfo>(Tier::Normal, handlers::pull_up_info)
+            .on::<lsp_ext::PullUp>(Tier::Normal, handlers::pull_up)
+            .on::<lsp_ext::PushDownInfo>(Tier::Normal, handlers::push_down_info)
+            .on::<lsp_ext::PushDown>(Tier::Normal, handlers::push_down)
             .finish();
     }
 
