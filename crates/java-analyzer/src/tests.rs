@@ -1411,6 +1411,76 @@ fn spring_config_file_completion_hover_and_diagnostics() {
     client.shutdown();
 }
 
+const CONDITIONAL_ON_PROPERTY: &str = "package org.springframework.boot.autoconfigure.condition;\n\npublic @interface ConditionalOnProperty {\n    String[] value() default {};\n    String prefix() default \"\";\n    String[] name() default {};\n    String havingValue() default \"\";\n}\n";
+
+#[test]
+fn spring_config_key_references_include_conditional_on_property() {
+    let config = "petclinic.security.enable=true\n";
+    let enabled = "package app;\n\nimport org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;\n\n@ConditionalOnProperty(name = \"petclinic.security.enable\", havingValue = \"true\")\nclass BasicAuthenticationConfig {}\n";
+    let disabled = "package app;\n\nimport org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;\n\n@ConditionalOnProperty(prefix = \"petclinic.security\", value = {\"enable\"}, havingValue = \"false\")\nclass DisableSecurityConfig {\n    String text = \"petclinic.security.enable\";\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/BasicAuthenticationConfig.java", enabled),
+        ("src/app/DisableSecurityConfig.java", disabled),
+        (
+            "src/org/springframework/boot/autoconfigure/condition/ConditionalOnProperty.java",
+            CONDITIONAL_ON_PROPERTY,
+        ),
+        ("src/main/resources/application.properties", config),
+    ]);
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("src/main/resources/application.properties");
+    client.notify_raw(
+        lsp_types::notification::DidOpenTextDocument::METHOD,
+        json!({ "textDocument": { "uri": url, "languageId": "jproperties", "version": 1, "text": config } }),
+    );
+
+    // 工程导入是异步的：反复请求直到两个注解都找到
+    let params = json!({
+        "textDocument": { "uri": url },
+        "position": position_of(config, "security", 0, 2),
+        "context": { "includeDeclaration": false },
+    });
+    let mut found = Vec::new();
+    for () in polling() {
+        let references = client.request_raw("textDocument/references", params.clone());
+        found = references.as_array().cloned().unwrap_or_default();
+        if found.len() >= 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let mut locations: Vec<(String, Value)> = found
+        .iter()
+        .map(|l| {
+            (
+                l["uri"].as_str().unwrap_or_default().to_owned(),
+                l["range"]["start"].clone(),
+            )
+        })
+        .collect();
+    locations.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        locations,
+        vec![
+            (
+                project
+                    .url("src/app/BasicAuthenticationConfig.java")
+                    .to_string(),
+                position_of(enabled, "petclinic", 0, 0),
+            ),
+            (
+                project
+                    .url("src/app/DisableSecurityConfig.java")
+                    .to_string(),
+                position_of(disabled, "\"enable\"", 0, 1),
+            ),
+        ],
+        "{found:?}"
+    );
+    client.shutdown();
+}
+
 #[test]
 fn new_empty_file_gets_package_and_class() {
     let project = TempProject::new(&[
@@ -1498,6 +1568,81 @@ fn decode_semantic_tokens(text: &str, data: &Value) -> Vec<(String, u64)> {
         res.push((word.to_owned(), token[4]));
     }
     res
+}
+
+/// 同名类一部分在依赖库（含嵌套类）、一部分在源码里：限定静态方法调用的那个名字，
+/// 导入建议把声明了这个静态方法的库类排在最前，纯类型用法保持原来的顺序。
+#[test]
+fn add_import_prefers_library_class_declaring_the_called_static_method() {
+    let main = "package app;\n\nclass Main {\n    Validation kept;\n    Object f() { return Validation.buildDefaultValidatorFactory(); }\n}\n";
+    let project = TempProject::new(&[
+        (
+            "java-analyzer.toml",
+            "[[module]]\nname = \"app\"\nroot = \"app\"\nsources = [\"src\"]\nclasspath = [\"../lib/deps.jar\"]\n",
+        ),
+        ("app/src/app/Main.java", main),
+        (
+            "app/src/org/apache/el/Validation.java",
+            "package org.apache.el;\n\npublic class Validation {\n    public static boolean isIdentifier(String s) { return true; }\n}\n",
+        ),
+    ]);
+    write_jar(
+        &project.path("lib/deps.jar"),
+        &[
+            ("com/mysql/Schema.class", class_bytes("com/mysql/Schema")),
+            (
+                "com/mysql/Schema$Validation.class",
+                class_bytes("com/mysql/Schema$Validation"),
+            ),
+            (
+                "jakarta/validation/Validation.class",
+                class_bytes_with_static_method(
+                    "jakarta/validation/Validation",
+                    "buildDefaultValidatorFactory",
+                    "()Ljava/lang/Object;",
+                ),
+            ),
+        ],
+    );
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({}),
+        json!({ "downloadSources": false }),
+    );
+    // 等导入完成
+    client.request_raw(
+        "java-analyzer/classFile",
+        json!({ "binaryName": "jakarta.validation.Validation" }),
+    );
+    let url = project.url("app/src/app/Main.java");
+    client.open(&url, main);
+    let imports = |client: &mut Client, needle: &str| -> Vec<String> {
+        code_actions_at(client, &url, main, needle)
+            .iter()
+            .filter_map(|a| a["title"].as_str())
+            .filter_map(|t| t.rsplit(' ').next())
+            // JDK 内部也有同名嵌套类（`com.sun.tools.javac.util.Convert.Validation`），随 JDK 版本而变
+            .filter(|name| name.ends_with(".Validation") && !name.starts_with("com.sun."))
+            .map(str::to_owned)
+            .collect()
+    };
+    assert_eq!(
+        imports(&mut client, "Validation.build"),
+        [
+            "jakarta.validation.Validation",
+            "com.mysql.Schema.Validation",
+            "org.apache.el.Validation",
+        ]
+    );
+    assert_eq!(
+        imports(&mut client, "Validation kept"),
+        [
+            "com.mysql.Schema.Validation",
+            "jakarta.validation.Validation",
+            "org.apache.el.Validation",
+        ]
+    );
+    client.shutdown();
 }
 
 #[test]
@@ -2475,6 +2620,81 @@ fn extract_interface_info_and_edit() {
     );
     assert_eq!(result["edit"], Value::Null);
     assert_eq!(result["problems"][0]["severity"], "error");
+    client.shutdown();
+}
+
+#[test]
+fn change_signature_info_and_edit() {
+    let project = TempProject::new(&[
+        (
+            "src/app/Shape.java",
+            "package app;\npublic class Shape {\n    public void scale(String label, double factor) {}\n    public Shape(int size) {}\n}\n",
+        ),
+        (
+            "src/app/Main.java",
+            "package app;\nclass Main {\n    void run(Shape shape) { shape.scale(\"x\", 2.0); }\n}\n",
+        ),
+    ]);
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("src/app/Shape.java");
+    let text = std::fs::read_to_string(project.path("src/app/Shape.java")).unwrap();
+    client.open(&url, &text);
+
+    let info = client.request_raw(
+        "java-analyzer/changeSignatureInfo",
+        json!({ "textDocument": { "uri": url }, "position": { "line": 2, "character": 16 } }),
+    );
+    assert_eq!(info["isConstructor"], false);
+    assert_eq!(info["modifier"], "public");
+    assert_eq!(info["returnType"], "void");
+    assert_eq!(info["methodName"], "scale");
+    assert_eq!(info["parameters"][1]["type"], "double");
+    assert_eq!(info["exceptions"], json!([]));
+
+    let ctor = client.request_raw(
+        "java-analyzer/changeSignatureInfo",
+        json!({ "textDocument": { "uri": url }, "position": { "line": 3, "character": 18 } }),
+    );
+    assert_eq!(ctor["isConstructor"], true);
+    assert_eq!(ctor["returnType"], "");
+    assert_eq!(ctor["methodName"], "Shape");
+
+    let result = client.request_raw(
+        "java-analyzer/changeSignature",
+        json!({
+            "textDocument": { "uri": url },
+            "position": { "line": 2, "character": 16 },
+            "isConstructor": false,
+            "modifier": "public",
+            "returnType": "void",
+            "methodName": "scale",
+            "parameters": [
+                { "name": "label", "type": "String" },
+                { "name": "factor", "type": "double" },
+                { "name": "round", "type": "boolean", "defaultValue": "false" },
+            ],
+            "exceptions": [],
+        }),
+    );
+    assert_eq!(result["problems"], json!([]));
+    let json = serde_json::to_string(&result).unwrap();
+    assert!(json.contains("boolean round"), "{json}");
+    assert!(json.contains("2.0, false"), "{json}");
+
+    // 非法的新签名只返回问题，编辑为 null
+    let refused = client.request_raw(
+        "java-analyzer/changeSignature",
+        json!({
+            "textDocument": { "uri": url },
+            "position": { "line": 2, "character": 16 },
+            "modifier": "public",
+            "returnType": "",
+            "methodName": "scale",
+            "parameters": [],
+        }),
+    );
+    assert_eq!(refused["edit"], Value::Null);
+    assert_eq!(refused["problems"][0]["severity"], "error");
     client.shutdown();
 }
 
