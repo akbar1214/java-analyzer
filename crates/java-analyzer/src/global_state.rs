@@ -480,6 +480,8 @@ impl GlobalState {
                 || request.method == lsp_ext::SpringBeanMarkers::METHOD
                 || request.method == lsp_ext::SpringAopMarkers::METHOD
                 || request.method == lsp_ext::SpringAopAdvised::METHOD
+                || request.method == lsp_ext::SpringConfigAssociations::METHOD
+                || request.method == lsp_ext::SpringConfigWarmup::METHOD
                 || request.method == lsp_ext::ExtractInterfaceInfo::METHOD
                 || request.method == lsp_ext::ExtractInterface::METHOD
                 || request.method == lsp_ext::ChangeSignatureInfo::METHOD
@@ -560,6 +562,11 @@ impl GlobalState {
             .on::<lsp_ext::SpringBeanMarkers>(Tier::Background, handlers::spring_bean_markers)
             .on::<lsp_ext::SpringAopMarkers>(Tier::Background, handlers::spring_aop_markers)
             .on::<lsp_ext::SpringAopAdvised>(Tier::Background, handlers::spring_aop_advised)
+            .on::<lsp_ext::SpringConfigAssociations>(
+                Tier::Background,
+                handlers::spring_config_associations,
+            )
+            .on::<lsp_ext::SpringConfigWarmup>(Tier::Normal, handlers::spring_config_warmup)
             .on::<lsp_ext::SourceOrigin>(Tier::Normal, handlers::source_origin)
             .on::<lsp_ext::ExtractInterfaceInfo>(Tier::Normal, handlers::extract_interface_info)
             .on::<lsp_ext::ExtractInterface>(Tier::Normal, handlers::extract_interface)

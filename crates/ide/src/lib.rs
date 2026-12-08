@@ -37,6 +37,7 @@ mod references;
 mod rename;
 mod signature_help;
 mod signature_tracker;
+mod spring_config;
 mod structure;
 #[cfg(test)]
 mod tests;
@@ -96,6 +97,10 @@ pub use crate::{
     rename::SourceChange,
     signature_help::{SignatureHelp, SignatureInfo},
     signature_tracker::{SignatureTracker, TrackedSignature},
+    spring_config::{
+        ConfigDeclaration, ConfigDeclarationKind, ConfigDefinition, ConfigKey, ConfigMetadataInfo,
+        ConfigUse, ConfigUseKind, ConfigUseSite, SpringConfigAssociations, SpringConfigWarmup,
+    },
     structure::{Fold, FoldKind, StructureNode},
 };
 
@@ -1029,6 +1034,20 @@ impl Analysis {
                 })
                 .unwrap_or_default()
         })
+    }
+
+    /// 文件里的 Spring 配置关联：配置文件里的键到绑定成员和读取位置，Java 文件里的引用到
+    /// 定义它的配置文件（`java-analyzer/springConfigAssociations` 用）。
+    pub fn spring_config_associations(
+        &self,
+        file_id: FileId,
+    ) -> Cancellable<SpringConfigAssociations> {
+        self.with_db(|db| spring_config::associations(db, file_id))
+    }
+
+    /// 加载 Spring 配置元数据并解析配置文件（`java-analyzer/springConfigWarmup` 用）。
+    pub fn spring_config_warmup(&self) -> Cancellable<SpringConfigWarmup> {
+        self.with_db(|db| spring_config::warmup(db))
     }
 
     /// 文件里所有可以挂 code lens 的声明（不含数量）。
