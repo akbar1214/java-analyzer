@@ -96,6 +96,8 @@ pub enum DiagnosticCode {
     StaticContext,
     MissingImplementation,
     InvalidOverride,
+    /// 非法的修饰符组合，或在不允许的位置用了修饰符
+    IllegalModifiers,
     SealedSubtype,
     NonExhaustiveSwitch,
     DominatedCase,
@@ -214,6 +216,7 @@ impl DiagnosticCode {
             DiagnosticCode::StaticContext => "static-context",
             DiagnosticCode::MissingImplementation => "missing-implementation",
             DiagnosticCode::InvalidOverride => "invalid-override",
+            DiagnosticCode::IllegalModifiers => "illegal-modifiers",
             DiagnosticCode::SealedSubtype => "sealed-subtype",
             DiagnosticCode::NonExhaustiveSwitch => "non-exhaustive-switch",
             DiagnosticCode::DominatedCase => "dominated-case",
