@@ -3,7 +3,7 @@
 use hir_def::{
     all_supers, class_header, class_source_file, lookup_class, lower_type, member_type,
     package_exists, resolve_qualified_class_from, resolve_simple_type, ClassId, GenericOwner,
-    MethodId, Modifiers, PrimitiveType, TypeNs,
+    MethodId, Modifiers, Name, PrimitiveType, TypeNs,
 };
 use syntax::{
     ast::{self, AstNode},
@@ -399,17 +399,20 @@ impl InferCtx<'_> {
         // 期望类型是声明出来的目标类型：只传给方法调用本身和括号、条件表达式的分支
         let declared_target = std::mem::take(&mut self.declared_target);
         let ty = match expr {
-            ast::Expr::Literal(it) => match it.kind() {
-                Some(SyntaxKind::INT_LITERAL) => Ty::INT,
-                Some(SyntaxKind::LONG_LITERAL) => Ty::Primitive(PrimitiveType::Long),
-                Some(SyntaxKind::FLOAT_LITERAL) => Ty::Primitive(PrimitiveType::Float),
-                Some(SyntaxKind::DOUBLE_LITERAL) => Ty::Primitive(PrimitiveType::Double),
-                Some(SyntaxKind::CHAR_LITERAL) => Ty::Primitive(PrimitiveType::Char),
-                Some(SyntaxKind::STRING_LITERAL | SyntaxKind::TEXT_BLOCK) => Ty::string(db),
-                Some(SyntaxKind::TRUE_KW | SyntaxKind::FALSE_KW) => Ty::BOOLEAN,
-                Some(SyntaxKind::NULL_KW) => Ty::Null,
-                _ => Ty::Unknown,
-            },
+            ast::Expr::Literal(it) => {
+                self.check_int_literal_range(it);
+                match it.kind() {
+                    Some(SyntaxKind::INT_LITERAL) => Ty::INT,
+                    Some(SyntaxKind::LONG_LITERAL) => Ty::Primitive(PrimitiveType::Long),
+                    Some(SyntaxKind::FLOAT_LITERAL) => Ty::Primitive(PrimitiveType::Float),
+                    Some(SyntaxKind::DOUBLE_LITERAL) => Ty::Primitive(PrimitiveType::Double),
+                    Some(SyntaxKind::CHAR_LITERAL) => Ty::Primitive(PrimitiveType::Char),
+                    Some(SyntaxKind::STRING_LITERAL | SyntaxKind::TEXT_BLOCK) => Ty::string(db),
+                    Some(SyntaxKind::TRUE_KW | SyntaxKind::FALSE_KW) => Ty::BOOLEAN,
+                    Some(SyntaxKind::NULL_KW) => Ty::Null,
+                    _ => Ty::Unknown,
+                }
+            }
             ast::Expr::NameExpr(it) => {
                 return match it.name_ref() {
                     Some(name_ref) => self.resolve_simple_name(&name_ref),
@@ -418,7 +421,22 @@ impl InferCtx<'_> {
             }
             ast::Expr::ThisExpr(it) => match it.qualifier() {
                 Some(qualifier) => match self.infer_value(&qualifier, None) {
-                    Value::Type(class) => this_ty(db, class),
+                    Value::Type(class) => match self.lexically_encloses(class) {
+                        Some(true) => this_ty(db, class),
+                        Some(false) => {
+                            // `B.this`：B 不是当前类的词法外层类（JLS 15.8.4）。类型给
+                            // `Unknown`，免得顺着它连锁报一堆不匹配
+                            self.diagnostic(
+                                qualifier.syntax().text_range(),
+                                InferDiagnosticKind::NotAnEnclosingClass {
+                                    name: qualifier_name(&qualifier),
+                                },
+                            );
+                            Ty::Unknown
+                        }
+                        // 外层链解析不了：不下结论，类型照旧
+                        None => this_ty(db, class),
+                    },
                     _ => Ty::Unknown,
                 },
                 None => self.this_ty(),
@@ -569,29 +587,7 @@ impl InferCtx<'_> {
                 let operand = it
                     .operand()
                     .map_or(Ty::Unknown, |e| self.infer_expr(&e, None));
-                let op = it.op_token();
-                if let Some(op) = &op {
-                    let ok = match op.kind() {
-                        SyntaxKind::BANG => {
-                            operand.unboxed(self.db) == Some(PrimitiveType::Boolean)
-                        }
-                        _ => operand.unboxed(self.db).is_some_and(|p| p.is_numeric()),
-                    };
-                    if !ok && self.is_simple_ty(&operand) {
-                        self.diagnostic(
-                            it.syntax().text_range(),
-                            InferDiagnosticKind::BadOperand {
-                                op: op.text().to_string(),
-                                operands: operand.display(self.db),
-                            },
-                        );
-                    }
-                }
-                match op.map(|t| t.kind()) {
-                    Some(SyntaxKind::BANG) => Ty::BOOLEAN,
-                    Some(SyntaxKind::PLUS_PLUS | SyntaxKind::MINUS_MINUS) => operand,
-                    _ => self.unary_promote(&operand),
-                }
+                self.unary_result(it, operand)
             }
             ast::Expr::PostfixExpr(it) => {
                 let operand = it
@@ -719,6 +715,54 @@ impl InferCtx<'_> {
 
     // 下面几种表达式单独成函数（不内联）：`infer_value_inner` 随表达式的嵌套层层递归，
     // 它的栈帧要尽量小
+
+    /// 整数字面量超出 int / long 的范围时报错（JLS 3.10.1）。
+    #[inline(never)]
+    fn check_int_literal_range(&mut self, lit: &ast::Literal) {
+        if super::int_literal_out_of_range(lit) {
+            self.diagnostic(
+                lit.syntax().text_range(),
+                InferDiagnosticKind::IntegerLiteralOutOfRange,
+            );
+        }
+    }
+
+    /// 一元表达式：检查操作数类型，算出结果类型。
+    #[inline(never)]
+    fn unary_result(&mut self, it: &ast::UnaryExpr, operand: Ty) -> Ty {
+        let op = it.op_token();
+        if let Some(op) = &op {
+            let ok = match op.kind() {
+                SyntaxKind::BANG => operand.unboxed(self.db) == Some(PrimitiveType::Boolean),
+                // 一元 `~` 只接受整型（含包装类），浮点、布尔和引用类型都不行
+                SyntaxKind::TILDE => self.is_integral(&operand),
+                _ => operand.unboxed(self.db).is_some_and(|p| p.is_numeric()),
+            };
+            if !ok && self.is_simple_ty(&operand) {
+                self.diagnostic(
+                    it.syntax().text_range(),
+                    InferDiagnosticKind::BadOperand {
+                        op: op.text().to_string(),
+                        operands: operand.display(self.db),
+                    },
+                );
+            }
+        }
+        match op.map(|t| t.kind()) {
+            Some(SyntaxKind::BANG) => Ty::BOOLEAN,
+            Some(SyntaxKind::PLUS_PLUS | SyntaxKind::MINUS_MINUS) => operand,
+            // `~` 的结果是一元数值提升后的 int / long；操作数不合法时按未知类型处理，
+            // 免得 javac 只报一次 bad operand 的地方再连带报出类型不匹配
+            Some(SyntaxKind::TILDE) => {
+                if self.is_integral(&operand) {
+                    self.unary_promote(&operand)
+                } else {
+                    Ty::Unknown
+                }
+            }
+            _ => self.unary_promote(&operand),
+        }
+    }
 
     /// 有 `null` 结果时不是数值 switch：各结果装箱后取最小上界（JLS §15.28.1），
     /// `l` 和 `null` 得到 Long。只处理装箱后都相同的情况，其余照条件表达式的规则合并
@@ -2768,7 +2812,9 @@ impl InferCtx<'_> {
         }
     }
 
-    /// 二元运算符的操作数类型检查（只看两边都是简单类型的情形）。
+    /// 二元运算符的操作数类型检查（只看两边都是简单类型或 `null` 类型的情形）。
+    /// `<null>` 也要过一遍 `binary_operands_ok`：`null + null`、`1 <= null` 之类
+    /// 没有字符串 / 数值操作数，和 javac 一样要报操作数类型错误。
     #[inline(never)]
     fn check_operands(&mut self, expr: &ast::BinaryExpr, lhs: &Ty, rhs: &Ty) {
         let Some(op) = expr.op_token() else { return };
@@ -2791,11 +2837,23 @@ impl InferCtx<'_> {
                 (lhs, rhs),
                 (Ty::Primitive(_), Ty::Class(..)) | (Ty::Class(..), Ty::Primitive(_))
             );
+        // `<null>` 不是"简单类型"，但 `null + null`、`1 <= null` 之类同样能确定地判错，
+        // 而 `null + "a"`、`null == null` 由 `binary_operands_ok` 照常放过
+        // `==` / `!=` 两边都是引用类型、至少有一个是数组：数组不是"简单类型"，单独按
+        // 引用类型的可比较性（JLS 15.21.3）判断。含基本类型的一侧仍走上面的 primitive_ref，
+        // 数组和基本类型的比较保持原来的行为（不在这里下结论）。
+        let array_ref_eq = matches!(op.kind(), SyntaxKind::EQ_EQ | SyntaxKind::NEQ)
+            && (matches!(lhs, Ty::Array(_)) || matches!(rhs, Ty::Array(_)))
+            && !lhs.is_primitive()
+            && !rhs.is_primitive();
         let operands_known = if primitive_ref {
             self.eq_operand_is_certain(lhs, expr.lhs())
                 && self.eq_operand_is_certain(rhs, expr.rhs())
+        } else if array_ref_eq {
+            self.eq_array_operand_is_certain(lhs) && self.eq_array_operand_is_certain(rhs)
         } else {
-            self.is_simple_ty(lhs) && self.is_simple_ty(rhs)
+            (self.is_simple_ty(lhs) || matches!(lhs, Ty::Null))
+                && (self.is_simple_ty(rhs) || matches!(rhs, Ty::Null))
         };
         let ok = if has_void || primitive_vs_null {
             false
@@ -2829,7 +2887,18 @@ impl InferCtx<'_> {
             && expr.is_some_and(|e| self.type_is_certain(&e))
     }
 
-    /// 两边都是简单类型时，二元运算符能否用在这对操作数上。
+    /// `==` / `!=` 涉及数组时，操作数是否确定到可以判断引用类型的可比较性。
+    /// 数组按元素递归，元素和另一侧都必须是"简单类型"（基本类型或非泛型类）；
+    /// null、未知、类型变量、通配符、交叉类型和参数化类型都不下结论，避免误报。
+    fn eq_array_operand_is_certain(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Array(elem) => self.eq_array_operand_is_certain(elem),
+            _ => self.is_simple_ty(ty),
+        }
+    }
+
+    /// 两边都是简单类型（或 `<null>`）时，二元运算符能否用在这对操作数上。
+    /// `<null>` 只有在 `+` 碰到字符串操作数、`==` / `!=` 碰到引用 / `<null>` 时才合法。
     fn binary_operands_ok(&self, op: SyntaxKind, lhs: &Ty, rhs: &Ty) -> bool {
         use SyntaxKind::*;
         let db = self.db;
@@ -2870,12 +2939,49 @@ impl InferCtx<'_> {
                             None => class_header(db, *class).is_none(),
                         }
                     }
+                    // 数组参与的引用类型比较（`Integer == int[]`）：按 JLS 15.21.3 的可转换性判断
+                    (Ty::Array(..), _) | (_, Ty::Array(..)) => self.eq_ref_comparable(lhs, rhs),
                     _ if is_concrete_class(lhs) && is_concrete_class(rhs) => {
                         is_subtype(db, lhs, rhs) || is_subtype(db, rhs, lhs)
                     }
                     _ => true,
                 }
             }
+            _ => true,
+        }
+    }
+
+    /// `==` / `!=` 两边都是引用类型、至少有一个是数组时，是否可比较（JLS 15.21.3）：
+    /// 两边都不能互相强制转换时返回 `false`（报"不可比较"）。数组只以 Object、
+    /// Cloneable、Serializable 为父类型，类/接口也不能转换成数组，所以只在这三个类型
+    /// （或可转换的数组）时兼容；这里不依赖未知的继承层次，拿不准的组合一律认为可比较。
+    fn eq_ref_comparable(&self, a: &Ty, b: &Ty) -> bool {
+        let db = self.db;
+        if a == b {
+            return true;
+        }
+        match (a, b) {
+            // 两个数组：按元素类型递归判断
+            (Ty::Array(x), Ty::Array(y)) => self.eq_array_components_comparable(x, y),
+            // 数组和类/接口：复用 is_subtype，它对数组 -> Object / Cloneable /
+            // Serializable 返回 true，其它类/接口都不行；反方向永远不成立
+            (Ty::Array(..), Ty::Class(..)) | (Ty::Class(..), Ty::Array(..)) => {
+                is_subtype(db, a, b) || is_subtype(db, b, a)
+            }
+            _ => true,
+        }
+    }
+
+    /// 两个数组的元素在 `==` / `!=` 下是否可比较（JLS 10.8 / 15.21.3）。元素是基本类型时
+    /// 只有完全相同才可比较，和引用元素混在一起也不可比较；两个引用元素之间总能互相强制
+    /// 转换（类/接口之间的收窄转换），认为可比较；嵌套数组继续递归。
+    fn eq_array_components_comparable(&self, x: &Ty, y: &Ty) -> bool {
+        if x == y {
+            return true;
+        }
+        match (x, y) {
+            (Ty::Primitive(_), _) | (_, Ty::Primitive(_)) => false,
+            (Ty::Array(a), Ty::Array(b)) => self.eq_array_components_comparable(a, b),
             _ => true,
         }
     }
@@ -3215,6 +3321,40 @@ impl InferCtx<'_> {
             current = self.outer_class(c);
         }
         false
+    }
+
+    /// `B.this` 的 `B` 是不是当前所在类的词法外层类（JLS 15.8.4）。当前类从最里层的
+    /// 局部类 / 匿名类开始（它们的类体在所属的体里就地推断，各有一帧），往外是外层类链；
+    /// 只带类型限定不了没有登记成类的匿名类，跳过那一帧。
+    ///
+    /// `None`：链上有类的头解析不了，外层链不完整，不下结论（不能报"不是外层类"）。
+    fn lexically_encloses(&self, class: ClassId) -> Option<bool> {
+        for frame in self.frames.iter().rev() {
+            if frame.anonymous {
+                continue;
+            }
+            match &frame.this_ty {
+                Ty::Class(frame_class, _) => {
+                    if *frame_class == class {
+                        return Some(true);
+                    }
+                }
+                // 这一层的类降级不出来：链不完整
+                _ => return None,
+            }
+        }
+        let mut current = self.class;
+        loop {
+            if current == class {
+                return Some(true);
+            }
+            let data = class_header(self.db, current)?;
+            if data.outer.is_none() {
+                // 顶层类：外层链到此为止，`class` 不在链上
+                return Some(false);
+            }
+            current = self.outer_class(current)?;
+        }
     }
 
     /// 待推断的类型参数里有当前作用域里也看得见的（递归调用自己、在类里面用菱形构造自己）：
@@ -3674,6 +3814,8 @@ impl InferCtx<'_> {
     }
 
     /// 数组下标和数组长度要能提升成 int（`a["x"]`、`new int[1L]`）。
+    /// `null` 类型确定、永远不能转换成 int（`a[null]`、`new int[null]`），但它不是
+    /// "简单"类型，单独放行；未知或含未解析类型的部分一律不下结论，避免误报。
     #[inline(never)]
     fn check_index(&mut self, index: &ast::Expr, ty: &Ty) {
         let integral = matches!(
@@ -3685,7 +3827,11 @@ impl InferCtx<'_> {
                     | PrimitiveType::Int
             )
         );
-        if !integral && self.is_simple_ty(ty) && self.has_target_free_type(index) {
+        if !integral
+            && (self.is_simple_ty(ty) || matches!(ty, Ty::Null))
+            && !ty.contains_unknown()
+            && self.has_target_free_type(index)
+        {
             self.diagnostic(
                 index.syntax().text_range(),
                 InferDiagnosticKind::TypeMismatch {
@@ -3802,6 +3948,17 @@ impl InferCtx<'_> {
             }
         }
     }
+}
+
+/// `B.this` 的限定符的简单名（javac 的 "not an enclosing class: In" 用最后一段）。
+fn qualifier_name(qualifier: &ast::Expr) -> Name {
+    let mut name = None;
+    for node in qualifier.syntax().descendants() {
+        if let Some(name_ref) = ast::NameRef::cast(node) {
+            name = Some(name_ref.text());
+        }
+    }
+    name.unwrap_or_else(|| qualifier.syntax().text().to_string().into())
 }
 
 /// 表达式的类型直接来自声明，不依赖推断：变量、字段、`this`、强制转换、显式写出类型实参
