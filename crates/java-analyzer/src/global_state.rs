@@ -25,7 +25,7 @@ use crate::{
     config::Config,
     handlers,
     library_files::LibraryFiles,
-    lsp_ext, project_classpath,
+    library_snapshot, lsp_ext, project_classpath,
     proto::{self, Doc},
     task_pool::{TaskPool, Tier},
 };
@@ -170,6 +170,10 @@ pub struct GlobalState {
     /// 工作区根目录；可以有多个（多根工作区）
     roots: Vec<PathBuf>,
     project: Arc<ProjectGraph>,
+    /// 导入得到的工程模型，不含 `library_snapshot` 里的外部库
+    base_project: Arc<ProjectGraph>,
+    /// 客户端通过 `java-analyzer/replaceLibraries` 提供的外部库
+    library_snapshot: library_snapshot::Snapshot,
     class_path: Arc<ClassPath>,
     /// 各源码根的源文件编码：从磁盘读没在编辑器里打开的源文件时用
     source_encodings: vfs::SourceEncodings,
@@ -220,6 +224,8 @@ impl GlobalState {
             signatures: Arc::default(),
             roots,
             project: Arc::new(ProjectGraph::default()),
+            base_project: Arc::new(ProjectGraph::default()),
+            library_snapshot: library_snapshot::Snapshot::default(),
             class_path: Arc::new(ClassPath::default()),
             source_encodings: vfs::SourceEncodings::default(),
             build_files: Vec::new(),
@@ -490,6 +496,7 @@ impl GlobalState {
                 || request.method == lsp_ext::PushDown::METHOD
                 || request.method == lsp_ext::MoveInfo::METHOD
                 || request.method == lsp_ext::Move::METHOD
+                || request.method == lsp_ext::ReplaceLibraries::METHOD
                 || request.method == project_classpath::METHOD)
         {
             self.deferred_requests.push(request);
@@ -508,6 +515,10 @@ impl GlobalState {
         // 改工程模型和缓存文件，在主线程上做
         if request.method == lsp_ext::AttachSources::METHOD {
             self.answer_attach_sources(request);
+            return;
+        }
+        if request.method == lsp_ext::ReplaceLibraries::METHOD {
+            self.answer_replace_libraries(request);
             return;
         }
         use lsp_types::request as req;
@@ -630,6 +641,42 @@ impl GlobalState {
                 attached: true,
                 sources: proto::path_to_url(&sources).ok(),
             })
+        })();
+        let response = match result {
+            Ok(result) => Response::new_ok(request.id, result),
+            Err(err) => {
+                Response::new_err(request.id, ErrorCode::InvalidParams as i32, err.to_string())
+            }
+        };
+        self.respond(response);
+    }
+
+    fn answer_replace_libraries(&mut self, request: Request) {
+        let result = (|| -> anyhow::Result<lsp_ext::ReplaceLibrariesResult> {
+            let params: lsp_ext::ReplaceLibrariesParams = serde_json::from_value(request.params)?;
+            let (snapshot, missing) = library_snapshot::parse(params)?;
+            let changed =
+                library_snapshot::changed(&self.library_snapshot, &snapshot, &self.base_project);
+            let (graph, unresolved) = library_snapshot::apply(&self.base_project, &snapshot);
+            let mut result = library_snapshot::result(&snapshot, &graph, missing, unresolved);
+            result.changed = changed;
+            if changed > 0 {
+                // 外部库可能很大：在主线程上重建类路径；工程导入时已经付过同样的代价
+                let class_path = project_model::build_class_path(&graph);
+                self.library_snapshot = snapshot;
+                self.project = Arc::new(graph);
+                self.class_path = Arc::new(class_path);
+                self.libraries.clear();
+                self.host.apply_change(Change {
+                    project: Some(self.project.clone()),
+                    class_path: Some(self.class_path.clone()),
+                    ..Default::default()
+                });
+                self.refresh_client();
+            } else {
+                self.library_snapshot = snapshot;
+            }
+            Ok(result)
         })();
         let response = match result {
             Ok(result) => Response::new_ok(request.id, result),
@@ -1255,9 +1302,9 @@ impl GlobalState {
     /// 源码包下载好了（或者客户端挂上了源码包）：记进工程模型（悬停的文档、参数名随之更新），
     /// 已经生成的桩文件就地换成源码。`replace`：已经有源码包时也换成这一个。
     fn use_downloaded_sources(&mut self, jar: &Path, sources: PathBuf, replace: bool) {
-        let mut graph = (*self.project).clone();
+        let mut base = (*self.base_project).clone();
         let mut changed = false;
-        for library in &mut graph.libraries {
+        for library in &mut base.libraries {
             if library.jar == jar
                 && (library.sources.is_none() || replace)
                 && library.sources.as_ref() != Some(&sources)
@@ -1267,6 +1314,8 @@ impl GlobalState {
             }
         }
         if changed {
+            self.base_project = Arc::new(base);
+            let (graph, _) = library_snapshot::apply(&self.base_project, &self.library_snapshot);
             self.project = Arc::new(graph);
             self.host.apply_change(Change {
                 project: Some(self.project.clone()),
@@ -1313,8 +1362,15 @@ impl GlobalState {
                 library.sources = Some(sources.clone());
             }
         }
+        self.base_project = Arc::new(graph);
+        let (graph, _) = library_snapshot::apply(&self.base_project, &self.library_snapshot);
         self.project = Arc::new(graph);
-        self.class_path = Arc::new(class_path);
+        // 没有外部库时沿用导入线程已经建好的类路径，避免重新索引一遍依赖
+        self.class_path = if self.library_snapshot.is_empty() {
+            Arc::new(class_path)
+        } else {
+            Arc::new(project_model::build_class_path(&self.project))
+        };
         self.build_files = project.build_files;
         self.libraries.clear();
 

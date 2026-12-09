@@ -23,7 +23,7 @@ use smol_str::SmolStr;
 
 pub use crate::sources::read_source;
 pub use crate::{
-    container::{ClassContainer, CtSymContainer, JImageContainer, JarContainer},
+    container::{ClassContainer, CtSymContainer, DirContainer, JImageContainer, JarContainer},
     reader::{
         access, parse_class, parse_header, parse_module_info, AnnotationArgs, ClassFile,
         ClassFileError, ClassHeader, ConstValue, FieldInfo, InnerClassInfo, MethodInfo,
@@ -419,6 +419,63 @@ pub(crate) fn index_container(container: &dyn ClassContainer) -> Vec<ClassSummar
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 只有类名、父类是 `Object` 的最小 class 文件。
+    fn simple_class_bytes(name: &str) -> Vec<u8> {
+        fn utf8(bytes: &mut Vec<u8>, text: &str) {
+            bytes.push(1);
+            bytes.extend((text.len() as u16).to_be_bytes());
+            bytes.extend(text.as_bytes());
+        }
+        let mut bytes = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52];
+        bytes.extend(5u16.to_be_bytes());
+        utf8(&mut bytes, name);
+        bytes.push(7);
+        bytes.extend(1u16.to_be_bytes());
+        utf8(&mut bytes, "java/lang/Object");
+        bytes.push(7);
+        bytes.extend(3u16.to_be_bytes());
+        bytes.extend(0x0021u16.to_be_bytes());
+        bytes.extend(2u16.to_be_bytes());
+        bytes.extend(4u16.to_be_bytes());
+        bytes.extend([0; 8]);
+        bytes
+    }
+
+    #[test]
+    fn dir_container_indexes_nested_classes_and_resources() {
+        let dir = std::env::temp_dir().join(format!("ja-dir-container-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("a/b")).unwrap();
+        std::fs::write(dir.join("a/b/C.class"), simple_class_bytes("a/b/C")).unwrap();
+        std::fs::write(
+            dir.join("a/b/C$Inner.class"),
+            simple_class_bytes("a/b/C$Inner"),
+        )
+        .unwrap();
+        std::fs::write(dir.join("a/b/notes.txt"), b"text").unwrap();
+        std::fs::create_dir_all(dir.join("META-INF")).unwrap();
+        std::fs::write(dir.join("META-INF/x.json"), b"{}").unwrap();
+
+        let container = DirContainer::new(dir.clone());
+        assert_eq!(
+            container.class_names(),
+            vec!["a/b/C".to_owned(), "a/b/C$Inner".to_owned()]
+        );
+        let header = parse_header(&container.read_class("a/b/C").unwrap()).unwrap();
+        assert_eq!(header.name, "a/b/C");
+        assert_eq!(
+            container.read_resource("META-INF/x.json").as_deref(),
+            Some(&b"{}"[..])
+        );
+        assert!(container.read_resource("../etc/passwd").is_none());
+        assert!(container.read_class("../C").is_none());
+
+        let missing = DirContainer::new(dir.join("missing"));
+        assert!(missing.class_names().is_empty());
+        assert!(missing.read_class("a/b/C").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn name_helpers() {
