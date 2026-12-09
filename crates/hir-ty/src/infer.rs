@@ -280,6 +280,10 @@ pub enum InferDiagnosticKind {
         first: String,
         second: String,
     },
+    /// 两条按需静态导入带进了不同的同名成员（JLS §6.5.5.1）
+    AmbiguousImport {
+        name: Name,
+    },
     /// lambda 的形参个数和目标函数式接口的方法对不上
     LambdaArity {
         target: String,
