@@ -248,14 +248,28 @@ mod tests {
     use super::*;
     use base_db::{ModuleData, SourceRoot, SourceRootKind};
 
+    /// 单元测试里的逻辑路径（`/w/app`、`/out/main`）映射到临时目录下面，
+    /// 这样 Windows 上也是绝对路径；真实的临时路径原样使用。
+    fn test_path(path: &str) -> PathBuf {
+        let path = Path::new(path);
+        if path.starts_with(std::env::temp_dir()) {
+            path.to_path_buf()
+        } else {
+            std::env::temp_dir()
+                .join("ja-library-snapshot-tests")
+                .join(path.to_string_lossy().trim_start_matches('/'))
+        }
+    }
+
     fn module(name: &str, root: &str) -> ModuleData {
+        let root = test_path(root);
         ModuleData {
             name: name.to_owned(),
-            root: PathBuf::from(root),
             source_roots: vec![SourceRoot {
-                path: PathBuf::from(format!("{root}/src")),
+                path: root.join("src"),
                 kind: SourceRootKind::Main,
             }],
+            root,
             language_level: None,
             test_language_level: None,
             api_release: None,
@@ -278,13 +292,16 @@ mod tests {
     fn snapshot(project: &str, libraries: &[(&str, bool)]) -> Snapshot {
         Snapshot {
             projects: vec![SnapshotProject {
-                path: PathBuf::from(project),
+                path: test_path(project),
                 libraries: libraries
                     .iter()
-                    .map(|(path, test)| SnapshotLibrary {
-                        path: PathBuf::from(path),
-                        test: *test,
-                        exists: Path::new(path).exists(),
+                    .map(|(path, test)| {
+                        let path = test_path(path);
+                        SnapshotLibrary {
+                            exists: path.exists(),
+                            path,
+                            test: *test,
+                        }
                     })
                     .collect(),
             }],
@@ -301,7 +318,7 @@ mod tests {
         assert_eq!(combined.modules[0].dependencies[0].scope, Scope::Compile);
         assert_eq!(combined.modules[0].dependencies[1].scope, Scope::Test);
         assert_eq!(combined.libraries.len(), 2);
-        assert_eq!(combined.libraries[0].jar, Path::new("/out/main"));
+        assert_eq!(combined.libraries[0].jar, test_path("/out/main"));
         assert!(combined.modules[1].dependencies.is_empty());
         // 基础工程不被修改
         assert!(base.libraries.is_empty());
@@ -312,7 +329,7 @@ mod tests {
         let mut base = graph();
         base.libraries.push(LibraryData {
             name: "existing".to_owned(),
-            jar: PathBuf::from("/out/main"),
+            jar: test_path("/out/main"),
             sources: None,
         });
         let snapshot = snapshot("/w/app/src/app/Main.java", &[("/out/main", false)]);
@@ -325,7 +342,7 @@ mod tests {
     #[test]
     fn a_previously_missing_path_becomes_a_change() {
         let base = graph();
-        let dir = std::env::temp_dir().join(format!("ja-snapshot-{}", std::process::id()));
+        let dir = test_path("/ja-snapshot");
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.display().to_string();
         let missing = snapshot("/w/app", &[(&path, false)]);
@@ -342,7 +359,7 @@ mod tests {
         use crate::lsp_ext::{ReplaceLibrariesLibrary, ReplaceLibrariesProject};
         let params = ReplaceLibrariesParams {
             projects: vec![ReplaceLibrariesProject {
-                uri: Url::from_file_path("/w/app").unwrap(),
+                uri: Url::from_file_path(test_path("/w/app")).unwrap(),
                 libraries: vec![ReplaceLibrariesLibrary {
                     path: "build/classes/kotlin/main".to_owned(),
                     test: false,
@@ -357,9 +374,11 @@ mod tests {
         use crate::lsp_ext::{ReplaceLibrariesLibrary, ReplaceLibrariesProject};
         let params = ReplaceLibrariesParams {
             projects: vec![ReplaceLibrariesProject {
-                uri: Url::from_file_path("/w/app").unwrap(),
+                uri: Url::from_file_path(test_path("/w/app")).unwrap(),
                 libraries: vec![ReplaceLibrariesLibrary {
-                    path: "file:///out/main".to_owned(),
+                    path: Url::from_file_path(test_path("/out/main"))
+                        .unwrap()
+                        .to_string(),
                     test: false,
                 }],
             }],
@@ -367,7 +386,7 @@ mod tests {
         let (snapshot, _) = parse(params).unwrap();
         assert_eq!(
             snapshot.projects[0].libraries[0].path,
-            Path::new("/out/main")
+            test_path("/out/main")
         );
     }
 
@@ -383,6 +402,6 @@ mod tests {
 
         let (_, unresolved) = apply(&base, &snapshot("/w/other", &[]));
         assert_eq!(unresolved.len(), 1);
-        assert!(unresolved[0].as_str().ends_with("/w/other"));
+        assert!(unresolved[0].as_str().ends_with("w/other"));
     }
 }
