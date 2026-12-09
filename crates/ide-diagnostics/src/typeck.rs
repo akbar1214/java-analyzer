@@ -266,6 +266,183 @@ fn final_assignments(
     }
 }
 
+/// `try (r)` 里的资源是变量引用时，变量必须是 final 或 effectively final（JLS §14.20.3、
+/// §4.12.4）：从它的声明处开始，只要有一条路径可能再次给它赋值（`=`、复合赋值、`++`、`--`）
+/// 就报。和 blank final 用同一套“可能已经赋值”的分析，常量条件、不可达路径、循环都按它的
+/// 方式保守处理。
+///
+/// 只处理形参和声明时就有初值的局部变量：没有初值的变量要看明确赋值，赋值本身可能合法，
+/// 留给“变量未初始化”那类检查。显式 final 的变量重复赋值由 [`final_assignments`] 报。
+/// 名字可能解析错、或者体里可能有常量条件（javac 认为那里走不到）时一律跳过。
+fn try_resource_effectively_final(
+    db: &dyn Db,
+    body: &SyntaxNode,
+    result: &InferenceResult,
+    out: &mut Vec<Diagnostic>,
+) {
+    for resource in body.descendants().filter_map(ast::Resource::cast) {
+        if resource.declarator().is_some() {
+            continue;
+        }
+        let Some(expr) = resource.expr() else {
+            continue;
+        };
+        let expr = strip_parens(expr.syntax().clone());
+        let Some((name, false)) = referenced_name(&expr) else {
+            continue;
+        };
+        let Some(Resolution::Local(id)) = result.resolution(name.text_range()) else {
+            continue;
+        };
+        let local = result.local(*id);
+        // 同名的别的局部变量 / 模式变量可能让名字解析错；Lombok 生成的名字可能撞上
+        if local.name.starts_with('$')
+            || result
+                .locals()
+                .iter()
+                .filter(|l| l.name == local.name)
+                .count()
+                != 1
+        {
+            continue;
+        }
+        if declared_final(db, body, local) {
+            continue;
+        }
+        let is_param = matches!(
+            local.kind,
+            hir::LocalKind::Param
+                | hir::LocalKind::LambdaParam
+                | hir::LocalKind::CatchParam
+                | hir::LocalKind::ForeachVar
+        );
+        if is_param {
+            // 形参进入作用域时已经有值
+        } else if local.kind == hir::LocalKind::Local
+            && body.text_range().contains_range(local.decl_range)
+            && local_has_initializer(body, local)
+        {
+            // 有初值，从声明处开始算已赋值
+        } else {
+            continue;
+        }
+        if has_maybe_constant_condition(db, result, body) {
+            continue;
+        }
+        let targets: FxHashSet<TextRange> = assignment_targets(body)
+            .into_iter()
+            .filter_map(|target| {
+                let (target_name, false) = referenced_name(&target)? else {
+                    return None;
+                };
+                match result.resolution(target_name.text_range()) {
+                    Some(Resolution::Local(other)) if other == id => Some(target_name.text_range()),
+                    _ => None,
+                }
+            })
+            .collect();
+        if targets.is_empty() {
+            continue;
+        }
+        let mut analysis = MaybeAssigned::new(&targets);
+        if is_param {
+            analysis.run(body, true);
+        } else {
+            analysis.reset_at(local.decl_range, true);
+            analysis.run(body, false);
+        }
+        if analysis.reports().is_empty() {
+            continue;
+        }
+        out.push(error(
+            name.text_range(),
+            DiagnosticCode::NotEffectivelyFinal,
+            base_db::tr!(
+                "try-with-resources 的资源变量 `{}` 既不是 final 也不是有效 final",
+                "resource variable `{}` is neither final nor effectively final",
+                local.name
+            ),
+        ));
+    }
+}
+
+/// 名字处最内层的变量声明节点。
+fn local_decl_node(body: &SyntaxNode, local: &hir::LocalData) -> Option<SyntaxNode> {
+    let root = body.ancestors().last()?;
+    let node = match root.covering_element(local.decl_range) {
+        syntax::NodeOrToken::Node(node) => node,
+        syntax::NodeOrToken::Token(token) => token.parent()?,
+    };
+    node.ancestors().find(|a| {
+        matches!(
+            a.kind(),
+            SyntaxKind::VARIABLE_DECLARATOR
+                | SyntaxKind::PARAM
+                | SyntaxKind::RESOURCE
+                | SyntaxKind::TYPE_PATTERN
+        )
+    })
+}
+
+/// 声明的变量是 final（含 Lombok 的 `val`，以及 try 里声明的资源）。
+fn declared_final(db: &dyn Db, body: &SyntaxNode, local: &hir::LocalData) -> bool {
+    let Some(decl) = local_decl_node(body, local) else {
+        return false;
+    };
+    match decl.kind() {
+        // try-with-resources 里声明的资源隐含 final
+        SyntaxKind::RESOURCE => true,
+        SyntaxKind::VARIABLE_DECLARATOR => decl
+            .parent()
+            .is_some_and(|p| has_final(&p) || is_lombok_val(db, &p)),
+        _ => has_final(&decl) || is_lombok_val(db, &decl),
+    }
+}
+
+/// 局部变量声明时带了初值。
+fn local_has_initializer(body: &SyntaxNode, local: &hir::LocalData) -> bool {
+    let Some(decl) = local_decl_node(body, local) else {
+        return false;
+    };
+    decl.ancestors()
+        .find_map(ast::VariableDeclarator::cast)
+        .is_some_and(|d| d.initializer().is_some())
+}
+
+/// 体里有可能是常量的条件（字面量、final 字段 / 局部变量、常量表达式等）：javac 可能认为
+/// 某个分支走不到，那里的赋值不影响 effectively final。这里分不清具体是哪些路径，整个体
+/// 都不报；循环条件是字面量 `true` 时循环体照常可达，不算。
+fn has_maybe_constant_condition(db: &dyn Db, result: &InferenceResult, body: &SyntaxNode) -> bool {
+    let is_true = |expr: &ast::Expr| matches!(expr, ast::Expr::Literal(literal) if literal.kind() == Some(SyntaxKind::TRUE_KW));
+    body.descendants().any(|node| {
+        let (condition, is_loop) = match node.kind() {
+            SyntaxKind::IF_STMT => (ast::IfStmt::cast(node).and_then(|it| it.condition()), false),
+            SyntaxKind::WHILE_STMT => (
+                ast::WhileStmt::cast(node).and_then(|it| it.condition()),
+                true,
+            ),
+            SyntaxKind::DO_WHILE_STMT => (
+                ast::DoWhileStmt::cast(node).and_then(|it| it.condition()),
+                true,
+            ),
+            SyntaxKind::FOR_STMT => (ast::ForStmt::cast(node).and_then(|it| it.condition()), true),
+            SyntaxKind::CONDITIONAL_EXPR => (
+                ast::ConditionalExpr::cast(node).and_then(|it| it.condition()),
+                false,
+            ),
+            SyntaxKind::GUARD => (ast::Guard::cast(node).and_then(|it| it.expr()), false),
+            _ => return false,
+        };
+        let Some(condition) = condition else {
+            return false;
+        };
+        if is_loop && is_true(&condition) {
+            return false;
+        }
+        !certainly_not_constant(db, result, body, &condition)
+    })
+}
+
 /// 访问发生处最内层的类：体内的局部类、匿名类优先，否则是包含它的具名类。
 fn class_at(sema: &Semantics<'_>, file: SourceFile, node: &SyntaxNode) -> Option<ClassId> {
     sema.local_classes_at(file, node)
@@ -1016,6 +1193,10 @@ fn names_non_constant(
         }
         Some(Resolution::Local(local)) => {
             let data = result.local(*local);
+            // 外层体的局部变量：这里看不到它的声明，拿不准
+            if !body.text_range().contains_range(data.decl_range) {
+                return false;
+            }
             match data.kind {
                 hir::LocalKind::Local => {
                     let decl = body
@@ -4453,6 +4634,7 @@ fn body_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         let node = file_body.node.clone();
         let result = file_body.result(view);
         final_assignments(db, sema, file, &node, &result, out);
+        try_resource_effectively_final(db, &node, &result, out);
         member_access(db, sema, file, &node, &result, out);
         static_context(db, sema, file, &node, &result, out);
         inner_class_instantiation(db, sema, file, &node, &result, out);

@@ -209,6 +209,8 @@ pub enum DiagnosticCode {
     CyclicInheritance,
     /// 整数（int / long）字面量的值超出该类型能表示的范围（JLS 3.10.1）
     IntegerLiteralOutOfRange,
+    /// 引用的变量不是 final 也不是 effectively final（JLS §4.12.4、§14.20.3）
+    NotEffectivelyFinal,
 }
 
 impl DiagnosticCode {
@@ -325,6 +327,7 @@ impl DiagnosticCode {
             DiagnosticCode::Unchecked => "unchecked",
             DiagnosticCode::CyclicInheritance => "cyclic-inheritance",
             DiagnosticCode::IntegerLiteralOutOfRange => "integer-literal-out-of-range",
+            DiagnosticCode::NotEffectivelyFinal => "not-effectively-final",
         }
     }
 }
@@ -2760,6 +2763,87 @@ class Main {
             .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
             .collect();
         assert!(mismatches.is_empty(), "{diags:?}");
+    }
+
+    /// JLS 14.20.3：`try (r)` 的资源变量必须是 final 或 effectively final。在 try 体里重新赋值、
+    /// 在 try 之后重新赋值（javac 也拒绝）、形参在 try 之前被重新赋值、自增都算。
+    #[test]
+    fn try_resource_variable_must_be_effectively_final() {
+        let diags = check(
+            r#"
+class Main {
+    static class R implements AutoCloseable { public void close() {} }
+    void reassignedInTry() throws Exception {
+        R r = new R();
+        try (r) { r = new R(); }
+    }
+    void reassignedAfter() throws Exception {
+        R r = new R();
+        try (r) { }
+        r = new R();
+    }
+    void paramReassigned(R p) throws Exception {
+        p = new R();
+        try (p) { }
+    }
+    void incrementedInTry() throws Exception {
+        R r = new R();
+        try (r) { r++; }
+    }
+}
+"#,
+        );
+        let reported: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::NotEffectivelyFinal)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(reported, ["r", "r", "p", "r"], "{diags:?}");
+    }
+
+    /// 显式 final、从未重新赋值、声明形式、非简单名、没有初值的资源都不报。
+    #[test]
+    fn try_resource_accepts_final_and_effectively_final() {
+        let diags = check(
+            r#"
+class Main {
+    static class R implements AutoCloseable { public void close() {} }
+    final R field = new R();
+    void finalDeclared() throws Exception {
+        final R r = new R();
+        try (r) { }
+    }
+    void neverAssigned() throws Exception {
+        R r = new R();
+        try (r) { r.close(); }
+    }
+    void freshDeclaration() throws Exception {
+        try (R r = new R()) { r.close(); }
+        try (R a = new R(); a) { }
+    }
+    void notSimpleName() throws Exception {
+        try (this.field) { }
+    }
+    void deadAssignment() throws Exception {
+        R r = new R();
+        if (false) { r = new R(); }
+        try (r) { }
+    }
+    void blankLocalAssignedOnce() throws Exception {
+        R r;
+        r = new R();
+        try (r) { }
+    }
+    void copiedResourceReassignedAfter() throws Exception {
+        R r = new R();
+        try (R x = r) { }
+        r = new R();
+        r.close();
+    }
+}
+"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
     }
 
     /// 注释里的 `\u000A`（JLS 3.3 在分词前翻译）结束注释：后面的
