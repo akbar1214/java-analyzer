@@ -233,6 +233,29 @@ pub(crate) fn block_completes(block: &ast::Block) -> Option<bool> {
     }
 }
 
+/// 一组语句（switch 的语句组）能否正常结束，含义同 [`block_completes`]。
+pub(crate) fn stmts_complete(stmts: impl Iterator<Item = ast::Stmt>) -> Option<bool> {
+    let mut scratch = Vec::new();
+    let constants = BoolConstants::default();
+    let mut flow = Flow {
+        out: &mut scratch,
+        uncertain: false,
+        constants: &constants,
+    };
+    let mut completes = true;
+    for stmt in stmts {
+        if !flow.stmt(&stmt) {
+            completes = false;
+            break;
+        }
+    }
+    match completes {
+        false => Some(false),
+        true if !flow.uncertain => Some(true),
+        true => None,
+    }
+}
+
 impl Flow<'_> {
     /// `body` 里有没有以 `body` 所属语句为目标、并且确实会跳出去的 `break`（`continues` 为真时
     /// 看 `continue`）：不带标签且不在内层循环 / switch 里的，或者标签是 `labels` 之一的。
@@ -1020,6 +1043,28 @@ impl DefiniteAssignment<'_> {
                     None => false,
                 };
                 self.assigned = state || finally_state;
+            }
+            SyntaxKind::ASSERT_STMT => {
+                // 断言可以被禁用，条件和消息可能根本不求值：里面的读取照常检查，
+                // 但赋值不能让变量在之后算作已赋值（JLS §16.2.2）
+                let entry = self.assigned;
+                if let Some(assert_stmt) = ast::AssertStmt::cast(node.clone()) {
+                    let condition = assert_stmt.condition();
+                    if let Some(condition) = condition.clone() {
+                        self.expr(condition.syntax());
+                    }
+                    // 条件恒为真时消息不可达
+                    if !is_constant_true(condition, self.bool_constants) {
+                        if let Some(message) = assert_stmt.message() {
+                            self.expr(message.syntax());
+                        }
+                    }
+                } else {
+                    for child in node.children() {
+                        self.expr(&child);
+                    }
+                }
+                self.assigned = entry;
             }
             // 局部类里的代码有自己的规则，不进去
             SyntaxKind::CLASS_DECL
