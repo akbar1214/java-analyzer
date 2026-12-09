@@ -319,6 +319,10 @@ pub enum InferDiagnosticKind {
     },
     /// 整数（int / long）字面量的值超出该类型能表示的范围（JLS 3.10.1）
     IntegerLiteralOutOfRange,
+    /// `instanceof` 的测试类型是类型变量（`x instanceof T`）
+    InstanceofTypeParam {
+        ty: String,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
