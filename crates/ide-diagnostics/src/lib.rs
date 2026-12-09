@@ -171,6 +171,8 @@ pub enum DiagnosticCode {
     TryWithResources,
     AbstractInstantiation,
     MisplacedJump,
+    /// `return` 不在方法、构造器或 lambda 体里（javac: return outside method）
+    MisplacedReturn,
     DuplicateCaseLabel,
     /// `case` 标签不是常量表达式
     NonConstantCaseLabel,
@@ -293,6 +295,7 @@ impl DiagnosticCode {
             DiagnosticCode::TryWithResources => "try-with-resources",
             DiagnosticCode::AbstractInstantiation => "abstract-instantiation",
             DiagnosticCode::MisplacedJump => "misplaced-jump",
+            DiagnosticCode::MisplacedReturn => "misplaced-return",
             DiagnosticCode::DuplicateCaseLabel => "duplicate-case-label",
             DiagnosticCode::NonConstantCaseLabel => "non-constant-case-label",
             DiagnosticCode::DuplicateLabel => "duplicate-label",
@@ -990,7 +993,8 @@ fn unresolved_segment(path: &[ast::NameRef], name: &ast::NameRef) -> Diagnostic 
     }
 }
 
-/// 除 import 以外，文件里出现过的全部标识符（含注释里的词，Javadoc 的 `{@link Foo}` 也算使用）。
+/// 除 import 以外，文件里出现过的全部标识符，加上文档注释里引用的类型（`{@link Foo}`、
+/// `@see Foo`、`@throws Foo` 的第一段）。普通注释里的词不算：注释掉的代码不再用到它导入的类。
 pub fn used_identifiers(cu: &ast::CompilationUnit) -> FxHashSet<String> {
     let mut used = FxHashSet::default();
     let tokens = cu
@@ -1007,13 +1011,19 @@ pub fn used_identifiers(cu: &ast::CompilationUnit) -> FxHashSet<String> {
                     used.insert(token.text().to_owned());
                 }
             }
-            kind if kind.is_trivia() && token.text().starts_with('/') => {
-                for word in token
-                    .text()
-                    .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
-                    .filter(|w| !w.is_empty())
-                {
-                    used.insert(word.to_owned());
+            kind if kind.is_trivia()
+                && token.text().starts_with("/**")
+                && token.text() != "/**/" =>
+            {
+                for segment in ide_db::doc_links::doc_segments(&token) {
+                    let ty = match &segment.target {
+                        ide_db::doc_links::DocTarget::Type(path) => path,
+                        ide_db::doc_links::DocTarget::Member { ty, .. } => ty,
+                        _ => continue,
+                    };
+                    if let Some(first) = ty.first() {
+                        used.insert(first.clone());
+                    }
                 }
             }
             _ => {}
@@ -1933,6 +1943,18 @@ mod tests {
             .collect()
     }
 
+    /// 和 `check` 相同，但返回面向用户的文案，用来断言双语消息。
+    fn check_messages(text: &str) -> Vec<(DiagnosticCode, String)> {
+        let fx = fixture(text);
+        let file = fx.file().source;
+        let diags = diagnostics(&fx.db, file, &DiagnosticsConfig::default());
+        assert_eq!(
+            diags,
+            whole_file_diagnostics(&fx.db, file, &DiagnosticsConfig::default())
+        );
+        diags.into_iter().map(|d| (d.code, d.message)).collect()
+    }
+
     /// 和 `check` 一样，但返回诊断的文案，用来钉住双语提示。
     fn label_messages(text: &str) -> Vec<(DiagnosticCode, String)> {
         let fx = fixture(text);
@@ -2778,6 +2800,39 @@ class Main { Map<String, String> m; }
     }
 
     #[test]
+    fn imports_named_only_in_comments_are_unused_unless_a_doc_comment_links_them() {
+        let diags = check(
+            r#"
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.Optional;
+import java.util.Iterator;
+
+/**
+ * Keeps a {@link Map} of entries; see also {@link Set#add(Object)}.
+ * An Iterator in prose is not a link.
+ * @see Optional
+ */
+class Main {
+    // List<String> names = new ArrayList<>();
+    /* Iterator<String> it; */
+}
+"#,
+        );
+        let unused: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnusedImport)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            unused,
+            ["import java.util.List;", "import java.util.Iterator;"],
+            "{diags:?}"
+        );
+    }
+
+    #[test]
     fn reports_unused_locals_and_private_members() {
         let diags = check(
             r#"
@@ -3225,6 +3280,69 @@ class Main {
             .map(|(_, text)| text.as_str())
             .collect();
         assert_eq!(assigns, ["f", "f"], "{diags:?}");
+    }
+
+    /// 数组的 `length` 是隐含的 final 成员：赋值、复合赋值、自增、自减都报
+    /// `AssignToFinal`，范围落在 `length` 上，文案和 javac 的
+    /// `cannot assign a value to final variable length` 对应。
+    #[test]
+    fn array_length_writes_are_reported() {
+        let text = r#"
+class Main {
+    void assign() { int[] a = new int[1]; a.length = 3; }
+    void compound() { int[] a = new int[1]; a.length += 1; }
+    void increment() { int[] a = new int[1]; a.length++; }
+    void decrement() { int[] a = new int[1]; --a.length; }
+}
+"#;
+        // 四种写各报一条，诊断范围正好是 `length` 这个名字
+        let checked = check(text);
+        let assigns: Vec<&str> = checked
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::AssignToFinal)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(assigns, ["length", "length", "length", "length"]);
+
+        // 文案双语（界面语言默认中文，测试接受两种）
+        let zh = "不能给 final 变量 `length` 赋值";
+        let en = "Cannot assign a value to final variable `length`";
+        let messages: Vec<String> = check_messages(text)
+            .into_iter()
+            .filter(|(code, _)| *code == DiagnosticCode::AssignToFinal)
+            .map(|(_, message)| message)
+            .collect();
+        assert_eq!(messages.len(), 4, "{messages:?}");
+        for message in &messages {
+            assert!(
+                message == zh || message == en,
+                "unexpected message: {message}"
+            );
+        }
+    }
+
+    /// 只读 `a.length` 和写数组元素 `a[0] = 1` 都不是给 final 赋值，不能误报。
+    #[test]
+    fn array_length_reads_and_element_writes_are_clean() {
+        let diags = check(
+            r#"
+class Main {
+    void f() {
+        int[] a = new int[2];
+        int n = a.length;
+        System.out.println(n);
+        a[0] = 1;
+        a[0] += n;
+        a[0]++;
+    }
+}
+"#,
+        );
+        let assigns: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::AssignToFinal)
+            .collect();
+        assert!(assigns.is_empty(), "{diags:?}");
     }
 
     #[test]
@@ -4372,6 +4490,92 @@ class Outer {
             cycles,
             ["A", "B", "Self", "I", "J", "C", "D", "Local"],
             "{diags:?}"
+        );
+    }
+
+    /// 指定代码的所有诊断文案（用来核对双语文案）。
+    fn messages_with_code(text: &str, code: DiagnosticCode) -> Vec<String> {
+        let fx = fixture(text);
+        let file = fx.file().source;
+        diagnostics(&fx.db, file, &DiagnosticsConfig::default())
+            .into_iter()
+            .filter(|d| d.code == code)
+            .map(|d| d.message)
+            .collect()
+    }
+
+    /// `return` 只能出现在方法、构造器或 lambda 体里。实例/静态初始化块和字段初值里的
+    /// 匿名类初始化块直接落在类体里，javac 报 `return outside method`（见 #293）。
+    #[test]
+    fn reports_return_outside_method() {
+        let diags = check(
+            r#"
+class T {
+    { return; }
+    static { return; }
+    static { return 1; }
+    Object anon = new Object() { { return; } };
+}
+"#,
+        );
+        let returns: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::MisplacedReturn)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            returns,
+            ["return;", "return;", "return 1;", "return;"],
+            "{diags:?}"
+        );
+        // 带值的 `return` 现在只报 MisplacedReturn，不再叠加 return_values 的 TypeMismatch
+        assert!(
+            !diags
+                .iter()
+                .any(|(code, _)| *code == DiagnosticCode::TypeMismatch),
+            "{diags:?}"
+        );
+    }
+
+    /// 方法、构造器、lambda 以及局部类方法里的 `return` 都是合法的，不能被误报。
+    #[test]
+    fn accepts_return_inside_callables() {
+        let diags = check(
+            r#"
+class T {
+    int method(int x) { return x; }
+    void bare() { return; }
+    T() { return; }
+    Runnable lambda = () -> { return; };
+    void local() {
+        class Local { int value() { return 1; } }
+        System.out.println(new Local().value() + lambda.hashCode());
+    }
+}
+"#,
+        );
+        assert!(
+            !diags
+                .iter()
+                .any(|(code, _)| *code == DiagnosticCode::MisplacedReturn),
+            "{diags:?}"
+        );
+    }
+
+    /// 报错文案是双语文案，且和 javac 的 `return outside method` 一致。
+    #[test]
+    fn return_outside_method_message() {
+        let messages = messages_with_code(
+            "class T { { return; } static { return 1; } }",
+            DiagnosticCode::MisplacedReturn,
+        );
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert!(
+            messages.iter().all(|m| {
+                m == "`return` 不在方法、构造器或 lambda 里"
+                    || m == "`return` outside method, constructor or lambda"
+            }),
+            "{messages:?}"
         );
     }
 }
