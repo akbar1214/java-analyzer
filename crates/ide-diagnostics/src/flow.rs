@@ -604,11 +604,19 @@ fn is_simple_reference(expr: &ast::Expr) -> bool {
     }
 }
 
+/// 一层 `switch` 还没合并的出口：`break`（跳出 switch 语句）和 `yield`（结束 switch
+/// 表达式的分支）时的"是否已赋值"。
+pub(crate) struct SwitchExits {
+    node: SyntaxNode,
+    breaks: Vec<bool>,
+    yields: Vec<bool>,
+}
+
 /// 确定赋值（JLS §16）：跟踪一个没有初值的局部变量，沿语句结构计算"此处是否一定已赋值"。
 ///
 /// 所有拿不准的地方都往"已赋值"的方向近似，所以可能漏报、不会误报：
 /// - 条件表达式（`&&`、`||`、`?:`）里的赋值一律算数；
-/// - `switch` 里只要出现对该变量的赋值，整个 `switch` 之后都算已赋值；
+/// - `switch` 之后的状态取各出口路径（每个分支、贯穿、`break`、`yield`）的交集；
 /// - 循环之后的状态只看进入循环之前（`while (true)` 之后算已赋值），不看循环里的 `break`；
 /// - lambda、匿名类 / 局部类里的读取不检查。
 ///
@@ -629,6 +637,8 @@ pub(crate) struct DefiniteAssignment<'a> {
     pub(crate) bad_reads: Vec<TextRange>,
     /// 还没走到目标语句的 `break 标签`：(标签, 跳转时是否已赋值)
     pub(crate) labeled_breaks: Vec<(SmolStr, bool)>,
+    /// 正在分析的各层 `switch`
+    pub(crate) switch_exits: Vec<SwitchExits>,
 }
 
 impl DefiniteAssignment<'_> {
@@ -664,13 +674,6 @@ impl DefiniteAssignment<'_> {
             }
             self.assigned = true;
         }
-    }
-
-    fn assigns_var(&self, node: &SyntaxNode) -> bool {
-        node.descendants().any(|n| {
-            n.kind() == SyntaxKind::ASSIGN_EXPR
-                && n.first_child().is_some_and(|lhs| self.is_var(&lhs))
-        })
     }
 
     /// 按求值顺序走一遍表达式（或任何不含需要单独处理的语句的节点）。
@@ -715,18 +718,75 @@ impl DefiniteAssignment<'_> {
     }
 
     fn switch(&mut self, node: &SyntaxNode) {
-        if self.assigns_var(node) {
-            // 不建模各分支，里面的读取也不检查。之后是否算已赋值：没有 `default` 的普通
-            // switch 语句可能一个分支都不进，赋值就不确定；其余情形一律算已赋值
-            self.assigned = self.assigned || !switch_may_match_nothing(node);
-            return;
-        }
-        let before = self.assigned;
+        let block = node
+            .children()
+            .find(|c| c.kind() == SyntaxKind::SWITCH_BLOCK);
+        // 先求值选择子表达式
         for child in node.children() {
+            if Some(&child) == block.as_ref() {
+                break;
+            }
             self.expr(&child);
         }
-        // 每个分支都以跳转结束的 switch 之后的代码不可达，按"已赋值"处理
-        self.assigned = before || switch_cannot_complete(node);
+        let Some(block) = block else {
+            return;
+        };
+        let entry = self.assigned;
+        self.switch_exits.push(SwitchExits {
+            node: node.clone(),
+            breaks: Vec::new(),
+            yields: Vec::new(),
+        });
+        let cases: Vec<SyntaxNode> = block
+            .children()
+            .filter(|c| c.kind() == SyntaxKind::SWITCH_CASE)
+            .collect();
+        // 冒号形式的分支按书写顺序贯穿：`Some(state)` 表示上一组能贯穿到下一组，
+        // 以及贯穿时的状态
+        let mut fallthrough: Option<bool> = None;
+        // 正常结束（没有跳走）的出口
+        let mut exits: Vec<bool> = Vec::new();
+        for case in &cases {
+            let arrow = ast::SwitchCase::cast(case.clone()).is_some_and(|c| c.is_arrow());
+            // 进入一个分支的路径：直接匹配（entry），或者从上一组贯穿下来
+            self.assigned = if arrow {
+                entry
+            } else {
+                fallthrough.map_or(entry, |state| entry && state)
+            };
+            let mut completes = true;
+            for child in case.children() {
+                self.expr(&child);
+                // 跳转之后的语句不可达；这个分支也不再贯穿到下一组
+                if ast::Stmt::can_cast(child.kind()) && !stmt_completes(&child) {
+                    completes = false;
+                    break;
+                }
+            }
+            if arrow {
+                // 箭头分支互不贯穿；正常结束时就是一条出口
+                if completes {
+                    exits.push(self.assigned);
+                }
+                fallthrough = None;
+            } else {
+                fallthrough = completes.then_some(self.assigned);
+            }
+        }
+        // 最后一组贯穿到 switch 末尾
+        if let Some(state) = fallthrough {
+            exits.push(state);
+        }
+        let context = self.switch_exits.pop().expect("switch exits");
+        exits.extend(context.breaks);
+        exits.extend(context.yields);
+        // 没有 `default` 的普通 switch 语句可能一个分支都不进
+        if switch_may_match_nothing(node) {
+            exits.push(entry);
+        }
+        // 只有所有出口路径都已赋值，switch 之后才算已赋值；没有出口时后面的代码不可达，
+        // 按已赋值处理
+        self.assigned = exits.into_iter().all(|state| state);
     }
 
     /// 在当前状态下分析 `node`，返回分析完之后的状态，并把当前状态恢复成 `entry`。
@@ -754,17 +814,51 @@ impl DefiniteAssignment<'_> {
                 for child in node.children() {
                     self.expr(&child);
                 }
-                if let Some(label) = ast::BreakStmt::cast(node.clone()).and_then(|b| b.label()) {
-                    // 途经 finally 时 finally 里的赋值也算数，这里不建模，按已赋值处理
-                    let through_finally = node.ancestors().any(|a| {
-                        ast::TryStmt::cast(a)
-                            .and_then(|t| t.finally_clause())
-                            .is_some_and(|f| {
-                                !f.syntax().text_range().contains_range(node.text_range())
-                            })
-                    });
-                    self.labeled_breaks
-                        .push((label.text(), self.assigned || through_finally));
+                // 途经 finally 时 finally 里的赋值也算数，这里不建模，按已赋值处理
+                let state = self.assigned || breaks_through_finally(node);
+                match node.kind() {
+                    SyntaxKind::BREAK_STMT => {
+                        match ast::BreakStmt::cast(node.clone()).and_then(|b| b.label()) {
+                            Some(label) => self.labeled_breaks.push((label.text(), state)),
+                            // 不带标签的 break 跳出最近的循环或 switch
+                            None => {
+                                if let Some(target) = node.ancestors().skip(1).find(|a| {
+                                    LOOPS.contains(&a.kind())
+                                        || matches!(
+                                            a.kind(),
+                                            SyntaxKind::SWITCH_STMT | SyntaxKind::SWITCH_EXPR
+                                        )
+                                }) {
+                                    if let Some(exits) = self
+                                        .switch_exits
+                                        .iter_mut()
+                                        .rev()
+                                        .find(|exits| exits.node == target)
+                                    {
+                                        exits.breaks.push(state);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // yield 把状态交给最近的 switch 表达式
+                    SyntaxKind::YIELD_STMT => {
+                        if let Some(target) = node
+                            .ancestors()
+                            .skip(1)
+                            .find(|a| a.kind() == SyntaxKind::SWITCH_EXPR)
+                        {
+                            if let Some(exits) = self
+                                .switch_exits
+                                .iter_mut()
+                                .rev()
+                                .find(|exits| exits.node == target)
+                            {
+                                exits.yields.push(state);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
                 self.assigned = true;
             }
@@ -981,35 +1075,30 @@ fn switch_may_match_nothing(switch: &SyntaxNode) -> bool {
     })
 }
 
-fn switch_cannot_complete(switch: &SyntaxNode) -> bool {
-    if switch.kind() != SyntaxKind::SWITCH_STMT || has_break(switch) {
-        return false;
+/// 语句能否正常结束（保守：只在明确以跳转结尾时返回 false）。
+fn stmt_completes(stmt: &SyntaxNode) -> bool {
+    match stmt.kind() {
+        SyntaxKind::RETURN_STMT
+        | SyntaxKind::THROW_STMT
+        | SyntaxKind::BREAK_STMT
+        | SyntaxKind::CONTINUE_STMT
+        | SyntaxKind::YIELD_STMT => false,
+        SyntaxKind::BLOCK => stmt
+            .children()
+            .filter(|c| ast::Stmt::can_cast(c.kind()))
+            .last()
+            .is_none_or(|last| stmt_completes(&last)),
+        _ => true,
     }
-    let cases = own_cases(switch);
-    let has_default = has_default_case(&cases);
-    fn ends_with_jump(stmt: &SyntaxNode) -> bool {
-        match stmt.kind() {
-            SyntaxKind::RETURN_STMT | SyntaxKind::THROW_STMT | SyntaxKind::CONTINUE_STMT => true,
-            SyntaxKind::BLOCK => stmt
-                .children()
-                .filter(|c| ast::Stmt::can_cast(c.kind()))
-                .last()
-                .is_some_and(|last| ends_with_jump(&last)),
-            _ => false,
-        }
-    }
-    has_default
-        && cases.iter().all(|case| {
-            match case
-                .children()
-                .filter(|c| ast::Stmt::can_cast(c.kind()))
-                .last()
-            {
-                Some(last) => ends_with_jump(&last),
-                // 没有语句的 `case A:` 落到下一组
-                None => true,
-            }
-        })
+}
+
+/// 跳转途经的 try 有 finally：finally 里的赋值这里不建模，按已赋值处理。
+fn breaks_through_finally(node: &SyntaxNode) -> bool {
+    node.ancestors().any(|a| {
+        ast::TryStmt::cast(a)
+            .and_then(|t| t.finally_clause())
+            .is_some_and(|f| !f.syntax().text_range().contains_range(node.text_range()))
+    })
 }
 
 /// 读取时不一定已经赋值的局部变量。
@@ -1080,6 +1169,7 @@ fn uninitialized_reads(
             reportable: None,
             bad_reads: Vec::new(),
             labeled_breaks: Vec::new(),
+            switch_exits: Vec::new(),
         };
         // 同一条声明里靠后的声明符（`int a, b = a;`）
         for later in decl
