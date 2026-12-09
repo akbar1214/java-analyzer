@@ -11,7 +11,8 @@
 //! - 对枚举的 switch 表达式没有覆盖所有常量；
 //! - 泛型类的类型实参不在类型参数的上界之内（`Box<String>`，而 `Box<T extends Number>`）；
 //! - 类型实参是基本类型或个数不对，静态上下文里引用外层类的类型参数；
-//! - 父类没有无参构造器，子类却隐式调用 `super()`。
+//! - 父类没有无参构造器，子类却隐式调用 `super()`；
+//! - 多 catch 的备选类型有子类关系（`catch (E1 | E1Sub e)`）。
 //!
 //! 和其它语义诊断一样只报确定的：涉及泛型、解析不全的继承链、Lombok 的地方一律跳过。
 
@@ -680,6 +681,66 @@ fn abstract_instantiations(
                 )
             },
         ));
+    }
+}
+
+/// 多 catch 的备选类型不能有子类关系（JLS §14.20）：`catch (E1 | E1Sub e)`、
+/// `catch (E1 | Exception e)`，javac 报
+/// `Alternatives in a multi-catch statement cannot be related by subclassing`。
+/// 备选不到两个的不涉及；某个备选不是没有通配符实参的类类型、类型解析不全或继承链
+/// 不可靠时，只跳过和它相关的对，其余照常比较。
+fn multicatch_subclass_checks(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    clause: &ast::CatchClause,
+    out: &mut Vec<Diagnostic>,
+) {
+    let Some(ast::Type::UnionType(union)) = clause.param().and_then(|p| p.ty()) else {
+        return;
+    };
+    let alternatives: Vec<ast::Type> = union.types().collect();
+    if alternatives.len() < 2 {
+        return;
+    }
+    // 靠谱的备选才有类型和写出来的类型名；`None` 表示这个备选不参与比较
+    let known: Vec<Option<(Ty, String)>> = alternatives
+        .iter()
+        .map(|alt| {
+            let resolved = sema.resolve_type(file, alt);
+            let Ty::Class(class, _) = &resolved else {
+                return None;
+            };
+            (!resolved.contains_unknown()
+                && !contains_wildcard(&resolved)
+                && hierarchy_is_resolved(db, *class))
+            .then(|| (resolved, alt.syntax().text().to_string()))
+        })
+        .collect();
+    for j in 1..alternatives.len() {
+        // javac 每个备选只报一对：取最早的（i 小的优先）
+        for i in 0..j {
+            let (Some((a, a_name)), Some((b, b_name))) = (&known[i], &known[j]) else {
+                continue;
+            };
+            // 谁是谁的子类按解析出来的类型定，诊断标在后面的备选上
+            let (sub, sup) = if is_subtype(db, a, b) {
+                (a_name, b_name)
+            } else if is_subtype(db, b, a) {
+                (b_name, a_name)
+            } else {
+                continue;
+            };
+            out.push(error(
+                alternatives[j].syntax().text_range(),
+                DiagnosticCode::MulticatchSubclass,
+                base_db::tr!(
+                    "多 catch 的备选类型不能有子类关系：`{sub}` 是 `{sup}` 的子类",
+                    "Alternatives in a multi-catch statement cannot be related by subclassing: `{sub}` is a subclass of `{sup}`",
+                ),
+            ));
+            break;
+        }
     }
 }
 
@@ -3525,6 +3586,10 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     }
                 }
             }
+            continue;
+        }
+        if let Some(catch_clause) = ast::CatchClause::cast(node.clone()) {
+            multicatch_subclass_checks(db, sema, file, &catch_clause, out);
             continue;
         }
         if let Some(decl) = ast::TypeDecl::cast(node.clone()) {

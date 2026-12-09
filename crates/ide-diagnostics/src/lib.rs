@@ -203,6 +203,8 @@ pub enum DiagnosticCode {
     Unchecked,
     /// 继承关系成环（`class A extends B`，而 `B extends A`）
     CyclicInheritance,
+    /// 多 catch 的备选类型有子类关系（JLS 14.20）
+    MulticatchSubclass,
 }
 
 impl DiagnosticCode {
@@ -316,6 +318,7 @@ impl DiagnosticCode {
             DiagnosticCode::AnnotationNotApplicable => "annotation-not-applicable",
             DiagnosticCode::Unchecked => "unchecked",
             DiagnosticCode::CyclicInheritance => "cyclic-inheritance",
+            DiagnosticCode::MulticatchSubclass => "multicatch-subclass",
         }
     }
 }
@@ -4175,5 +4178,90 @@ class Outer {
             ["A", "B", "Self", "I", "J", "C", "D", "Local"],
             "{diags:?}"
         );
+    }
+
+    /// 多 catch 的备选类型有子类关系（JLS §14.20）：javac 报
+    /// `Alternatives in a multi-catch statement cannot be related by subclassing`，
+    /// 诊断标在后面的备选上，每个备选最多报一对。无关的备选、单个 catch 类型、
+    /// 解析不了的备选和分开的 catch 子句（已有的 already caught 行为）都不报。
+    #[test]
+    fn multicatch_alternatives_related_by_subclassing() {
+        let fx = fixture(
+            r#"
+import java.io.IOException;
+
+class Main {
+    static class E1 extends Exception {}
+    static class E1Sub extends E1 {}
+    static class E1SubSub extends E1Sub {}
+
+    void subclassAlternative() {
+        try { throw new E1(); } catch (E1 | E1Sub e) { }
+    }
+    void superclassAlternative() {
+        try { throw new E1(); } catch (E1 | Exception e) { }
+    }
+    void threeAlternatives() {
+        try { throw new E1(); } catch (E1 | E1Sub | E1SubSub e) { }
+    }
+    void unrelatedAlternatives() {
+        try { throw new E1(); } catch (IOException | RuntimeException e) { }
+    }
+    void singleAlternative() {
+        try { throw new E1(); } catch (E1Sub e) { }
+    }
+    void unknownAlternative() {
+        try { throw new E1(); } catch (E1 | Unrelated e) { }
+    }
+    void separateClauses() {
+        try { throw new E1(); } catch (E1 e) { } catch (E1Sub e2) { }
+    }
+}
+"#,
+        );
+        let file = fx.file().source;
+        let source: &str = file.text(&fx.db);
+        let diags = diagnostics(&fx.db, file, &DiagnosticsConfig::default());
+        assert_eq!(
+            diags,
+            whole_file_diagnostics(&fx.db, file, &DiagnosticsConfig::default())
+        );
+        let related: Vec<_> = diags
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::MulticatchSubclass)
+            .map(|d| {
+                let range = usize::from(d.range.start())..usize::from(d.range.end());
+                source[range].to_owned()
+            })
+            .collect();
+        assert_eq!(
+            related,
+            ["E1Sub", "Exception", "E1Sub", "E1SubSub"],
+            "{diags:?}"
+        );
+        for d in diags
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::MulticatchSubclass)
+        {
+            // 两种语言都带两个相关类型的名字
+            assert!(d.message.contains("`E1`"), "{}", d.message);
+            assert!(
+                d.message.contains("`E1Sub`")
+                    || d.message.contains("`E1SubSub`")
+                    || d.message.contains("`Exception`"),
+                "{}",
+                d.message
+            );
+        }
+        // 分开的 catch 子句还是报已有的 already caught
+        let already: Vec<_> = diags
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::UnreachableCatch)
+            .map(|d| {
+                let range = usize::from(d.range.start())..usize::from(d.range.end());
+                source[range].to_owned()
+            })
+            .collect();
+        assert_eq!(already, ["E1Sub"], "{diags:?}");
     }
 }
