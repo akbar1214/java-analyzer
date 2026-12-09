@@ -3,7 +3,7 @@
 use hir_def::{
     all_supers, class_header, class_source_file, lookup_class, lower_type, member_type,
     package_exists, resolve_qualified_class_from, resolve_simple_type, ClassId, GenericOwner,
-    MethodId, Modifiers, PrimitiveType, TypeNs,
+    MethodId, Modifiers, Name, PrimitiveType, TypeNs,
 };
 use syntax::{
     ast::{self, AstNode},
@@ -421,7 +421,22 @@ impl InferCtx<'_> {
             }
             ast::Expr::ThisExpr(it) => match it.qualifier() {
                 Some(qualifier) => match self.infer_value(&qualifier, None) {
-                    Value::Type(class) => this_ty(db, class),
+                    Value::Type(class) => match self.lexically_encloses(class) {
+                        Some(true) => this_ty(db, class),
+                        Some(false) => {
+                            // `B.this`：B 不是当前类的词法外层类（JLS 15.8.4）。类型给
+                            // `Unknown`，免得顺着它连锁报一堆不匹配
+                            self.diagnostic(
+                                qualifier.syntax().text_range(),
+                                InferDiagnosticKind::NotAnEnclosingClass {
+                                    name: qualifier_name(&qualifier),
+                                },
+                            );
+                            Ty::Unknown
+                        }
+                        // 外层链解析不了：不下结论，类型照旧
+                        None => this_ty(db, class),
+                    },
                     _ => Ty::Unknown,
                 },
                 None => self.this_ty(),
@@ -872,16 +887,71 @@ impl InferCtx<'_> {
                 .map(|t| self.lower_ty(&t)),
             _ => None,
         };
-        if let (Some(operand), Some(tested)) = (&operand, &tested) {
-            // 基本类型的 instanceof 是较新的语言特性，只看引用类型
-            if matched.is_reference() && tested.is_reference() {
-                self.check_castable(operand, &matched, tested);
+        if let Some(tested) = &tested {
+            if let Ty::TypeParam(target) = tested {
+                // `x instanceof T`：只有操作数的静态类型本身就是 T 或 T 的子类型变量
+                // （`U extends T`）才合法；具体类即使是 T 的上界也不行（javac 对
+                // `Integer instanceof N`、`Object instanceof T` 都报错）。
+                let target = *target;
+                let covered = match &matched {
+                    Ty::TypeParam(param) => self.type_param_covers(*param, target),
+                    _ => false,
+                };
+                // 类型变量之间拿不准的（`t instanceof U`）先放过，宁可漏报
+                let certain = !matched.contains_unknown() && !matches!(matched, Ty::TypeParam(_));
+                if !covered && certain && !self.suppress_unresolved {
+                    let range =
+                        it.ty()
+                            .map(|t| t.syntax().text_range())
+                            .or_else(|| match it.pattern() {
+                                Some(ast::Pattern::TypePattern(p)) => {
+                                    p.ty().map(|t| t.syntax().text_range())
+                                }
+                                _ => None,
+                            });
+                    if let Some(range) = range {
+                        self.diagnostic(
+                            range,
+                            InferDiagnosticKind::InstanceofTypeParam {
+                                ty: tested.display(self.db),
+                            },
+                        );
+                    }
+                }
+            } else if let Some(operand) = &operand {
+                // 基本类型的 instanceof 是较新的语言特性，只看引用类型
+                if matched.is_reference() && tested.is_reference() {
+                    self.check_castable(operand, &matched, tested);
+                }
             }
         }
         if let Some(pattern) = it.pattern() {
             self.bind_pattern(&pattern, &matched);
         }
         Ty::BOOLEAN
+    }
+
+    /// 类型变量 `param` 是不是 `target` 本身，或上界链上有 `target`（`U extends T`）。
+    /// 链太长（循环上界）时按“涵盖”处理，不下结论。
+    fn type_param_covers(&self, param: hir_def::TypeParamId, target: hir_def::TypeParamId) -> bool {
+        let mut current = param;
+        for _ in 0..16 {
+            if current == target {
+                return true;
+            }
+            let next = crate::lower::type_param_bounds(self.db, current)
+                .iter()
+                .find_map(|bound| match bound {
+                    Ty::TypeParam(p) => Some(*p),
+                    _ => None,
+                });
+            match next {
+                Some(next) if next != current => current = next,
+                Some(_) => return false,
+                None => return false,
+            }
+        }
+        true
     }
 
     #[inline(never)]
@@ -2824,9 +2894,18 @@ impl InferCtx<'_> {
             );
         // `<null>` 不是"简单类型"，但 `null + null`、`1 <= null` 之类同样能确定地判错，
         // 而 `null + "a"`、`null == null` 由 `binary_operands_ok` 照常放过
+        // `==` / `!=` 两边都是引用类型、至少有一个是数组：数组不是"简单类型"，单独按
+        // 引用类型的可比较性（JLS 15.21.3）判断。含基本类型的一侧仍走上面的 primitive_ref，
+        // 数组和基本类型的比较保持原来的行为（不在这里下结论）。
+        let array_ref_eq = matches!(op.kind(), SyntaxKind::EQ_EQ | SyntaxKind::NEQ)
+            && (matches!(lhs, Ty::Array(_)) || matches!(rhs, Ty::Array(_)))
+            && !lhs.is_primitive()
+            && !rhs.is_primitive();
         let operands_known = if primitive_ref {
             self.eq_operand_is_certain(lhs, expr.lhs())
                 && self.eq_operand_is_certain(rhs, expr.rhs())
+        } else if array_ref_eq {
+            self.eq_array_operand_is_certain(lhs) && self.eq_array_operand_is_certain(rhs)
         } else {
             (self.is_simple_ty(lhs) || matches!(lhs, Ty::Null))
                 && (self.is_simple_ty(rhs) || matches!(rhs, Ty::Null))
@@ -2861,6 +2940,16 @@ impl InferCtx<'_> {
         !ty.contains_unknown()
             && self.hierarchy_is_reliable(*class)
             && expr.is_some_and(|e| self.type_is_certain(&e))
+    }
+
+    /// `==` / `!=` 涉及数组时，操作数是否确定到可以判断引用类型的可比较性。
+    /// 数组按元素递归，元素和另一侧都必须是"简单类型"（基本类型或非泛型类）；
+    /// null、未知、类型变量、通配符、交叉类型和参数化类型都不下结论，避免误报。
+    fn eq_array_operand_is_certain(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Array(elem) => self.eq_array_operand_is_certain(elem),
+            _ => self.is_simple_ty(ty),
+        }
     }
 
     /// 两边都是简单类型（或 `<null>`）时，二元运算符能否用在这对操作数上。
@@ -2905,12 +2994,49 @@ impl InferCtx<'_> {
                             None => class_header(db, *class).is_none(),
                         }
                     }
+                    // 数组参与的引用类型比较（`Integer == int[]`）：按 JLS 15.21.3 的可转换性判断
+                    (Ty::Array(..), _) | (_, Ty::Array(..)) => self.eq_ref_comparable(lhs, rhs),
                     _ if is_concrete_class(lhs) && is_concrete_class(rhs) => {
                         is_subtype(db, lhs, rhs) || is_subtype(db, rhs, lhs)
                     }
                     _ => true,
                 }
             }
+            _ => true,
+        }
+    }
+
+    /// `==` / `!=` 两边都是引用类型、至少有一个是数组时，是否可比较（JLS 15.21.3）：
+    /// 两边都不能互相强制转换时返回 `false`（报"不可比较"）。数组只以 Object、
+    /// Cloneable、Serializable 为父类型，类/接口也不能转换成数组，所以只在这三个类型
+    /// （或可转换的数组）时兼容；这里不依赖未知的继承层次，拿不准的组合一律认为可比较。
+    fn eq_ref_comparable(&self, a: &Ty, b: &Ty) -> bool {
+        let db = self.db;
+        if a == b {
+            return true;
+        }
+        match (a, b) {
+            // 两个数组：按元素类型递归判断
+            (Ty::Array(x), Ty::Array(y)) => self.eq_array_components_comparable(x, y),
+            // 数组和类/接口：复用 is_subtype，它对数组 -> Object / Cloneable /
+            // Serializable 返回 true，其它类/接口都不行；反方向永远不成立
+            (Ty::Array(..), Ty::Class(..)) | (Ty::Class(..), Ty::Array(..)) => {
+                is_subtype(db, a, b) || is_subtype(db, b, a)
+            }
+            _ => true,
+        }
+    }
+
+    /// 两个数组的元素在 `==` / `!=` 下是否可比较（JLS 10.8 / 15.21.3）。元素是基本类型时
+    /// 只有完全相同才可比较，和引用元素混在一起也不可比较；两个引用元素之间总能互相强制
+    /// 转换（类/接口之间的收窄转换），认为可比较；嵌套数组继续递归。
+    fn eq_array_components_comparable(&self, x: &Ty, y: &Ty) -> bool {
+        if x == y {
+            return true;
+        }
+        match (x, y) {
+            (Ty::Primitive(_), _) | (_, Ty::Primitive(_)) => false,
+            (Ty::Array(a), Ty::Array(b)) => self.eq_array_components_comparable(a, b),
             _ => true,
         }
     }
@@ -2958,6 +3084,30 @@ impl InferCtx<'_> {
                     operands: format!("{}, {}", lhs.display(self.db), rhs.display(self.db)),
                 },
             );
+            return;
+        }
+        // JLS 15.26.2：`E1 op= E2` 等价于 `E1 = (T) ((E1) op (E2))`，T 是 E1 的类型。
+        // 左边是包装类时，这个转换只能把运算结果装箱（`Integer i; i += 1`），不能把更宽的
+        // 基本类型装箱成它（`Integer i; i += 1L`）；基本类型左边仍保留复合赋值的隐式收窄
+        // （`int x; x += 1L` 合法）。这里判断的是二元运算的结果，不是右边的表达式：
+        // 装箱变量上的复合赋值没有常量表达式那条收窄规则（`Short s; s += 1` javac 也拒绝）。
+        if matches!(lhs, Ty::Class(..)) && lhs.unboxed(self.db).is_some() && !lhs.contains_unknown()
+        {
+            let db = self.db;
+            let result = self.binary_result(Some(binary), lhs, rhs);
+            if !result.is_unknown()
+                && !result.contains_unknown()
+                && !crate::subtype::is_assignable(db, &result, lhs)
+            {
+                self.diagnostic(
+                    expr.rhs()
+                        .map_or(expr.syntax().text_range(), |e| e.syntax().text_range()),
+                    InferDiagnosticKind::TypeMismatch {
+                        expected: lhs.display(db),
+                        actual: result.display(db),
+                    },
+                );
+            }
         }
     }
 
@@ -3228,6 +3378,40 @@ impl InferCtx<'_> {
         false
     }
 
+    /// `B.this` 的 `B` 是不是当前所在类的词法外层类（JLS 15.8.4）。当前类从最里层的
+    /// 局部类 / 匿名类开始（它们的类体在所属的体里就地推断，各有一帧），往外是外层类链；
+    /// 只带类型限定不了没有登记成类的匿名类，跳过那一帧。
+    ///
+    /// `None`：链上有类的头解析不了，外层链不完整，不下结论（不能报"不是外层类"）。
+    fn lexically_encloses(&self, class: ClassId) -> Option<bool> {
+        for frame in self.frames.iter().rev() {
+            if frame.anonymous {
+                continue;
+            }
+            match &frame.this_ty {
+                Ty::Class(frame_class, _) => {
+                    if *frame_class == class {
+                        return Some(true);
+                    }
+                }
+                // 这一层的类降级不出来：链不完整
+                _ => return None,
+            }
+        }
+        let mut current = self.class;
+        loop {
+            if current == class {
+                return Some(true);
+            }
+            let data = class_header(self.db, current)?;
+            if data.outer.is_none() {
+                // 顶层类：外层链到此为止，`class` 不在链上
+                return Some(false);
+            }
+            current = self.outer_class(current)?;
+        }
+    }
+
     /// 待推断的类型参数里有当前作用域里也看得见的（递归调用自己、在类里面用菱形构造自己）：
     /// 这时形参类型里的类型参数分不清是待推断的还是作用域里确定的类型变量，不拿它下结论。
     fn inference_overlaps_scope(&self, owners: &[GenericOwner]) -> bool {
@@ -3299,14 +3483,17 @@ impl InferCtx<'_> {
                 },
                 None => false,
             },
-            (Ty::Class(..), Ty::Class(..)) => {
+            (Ty::Class(_, from_args), Ty::Class(_, to_args)) => {
                 let (Some(a), Some(b)) = (self.reliable_class(from), self.reliable_class(to))
                 else {
                     return false;
                 };
                 let (raw_a, raw_b) = (Ty::class(a), Ty::class(b));
                 if is_subtype(db, &raw_a, &raw_b) || is_subtype(db, &raw_b, &raw_a) {
-                    return false;
+                    // 同一个泛型类的两套类型实参：不变的位置上确定对不上时不可转换
+                    // （`List<String>` 和 `List<Integer>`）。通配符、未知类型、类型变量
+                    // 和原始类型都不下结论。
+                    return a == b && self.type_args_definitely_distinct(from_args, to_args);
                 }
                 let (Some(data_a), Some(data_b)) = (class_header(db, a), class_header(db, b))
                 else {
@@ -3321,6 +3508,27 @@ impl InferCtx<'_> {
             }
             _ => false,
         }
+    }
+
+    /// 同一个泛型类的两套类型实参确定互不相容：某个不变位置上两边都不是通配符，也没有
+    /// 未知类型或类型变量，并且谁也不包含谁（`String` 和 `Integer`）。有一边是另一边的
+    /// 子类型时仍然可能是合法的向下转换，不报。
+    fn type_args_definitely_distinct(&self, from: &[Ty], to: &[Ty]) -> bool {
+        if from.is_empty() || to.is_empty() || from.len() != to.len() {
+            // 原始类型：未经检查的转换
+            return false;
+        }
+        let db = self.db;
+        from.iter().zip(to).any(|(a, b)| {
+            !a.is_wildcard()
+                && !b.is_wildcard()
+                && !a.contains_unknown()
+                && !b.contains_unknown()
+                && !mentions_type_param(a)
+                && !mentions_type_param(b)
+                && !is_subtype(db, a, b)
+                && !is_subtype(db, b, a)
+        })
     }
 
     /// 引用的是 catch 形参：多重 catch 的形参类型是并集类型，推断里只用最小上界近似。
@@ -3819,6 +4027,17 @@ impl InferCtx<'_> {
             }
         }
     }
+}
+
+/// `B.this` 的限定符的简单名（javac 的 "not an enclosing class: In" 用最后一段）。
+fn qualifier_name(qualifier: &ast::Expr) -> Name {
+    let mut name = None;
+    for node in qualifier.syntax().descendants() {
+        if let Some(name_ref) = ast::NameRef::cast(node) {
+            name = Some(name_ref.text());
+        }
+    }
+    name.unwrap_or_else(|| qualifier.syntax().text().to_string().into())
 }
 
 /// 表达式的类型直接来自声明，不依赖推断：变量、字段、`this`、强制转换、显式写出类型实参
