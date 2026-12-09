@@ -3464,7 +3464,7 @@ impl InferCtx<'_> {
 
     /// `from` 类型的值确定不能强制转换成 `to`（JLS §5.5）。只对基本类型和类型完全已知的类下结论；
     /// 数组、类型变量、交叉类型一律放过。
-    fn cast_is_impossible(&self, from: &Ty, to: &Ty) -> bool {
+    pub(super) fn cast_is_impossible(&self, from: &Ty, to: &Ty) -> bool {
         let db = self.db;
         match (from, to) {
             (Ty::Primitive(a), Ty::Primitive(b)) => {
