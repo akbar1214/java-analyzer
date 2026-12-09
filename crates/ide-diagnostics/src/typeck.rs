@@ -1,6 +1,6 @@
 //! 声明层面和上下文相关的类型检查：
 //!
-//! - 给 `final` 变量 / 字段赋值；
+//! - 给 `final` 变量 / 字段赋值，以及给数组的 `length` 赋值；
 //! - 访问不到别的类的成员（private、跨包的包私有、不满足接收者规则的 protected）；
 //! - `void` 方法里 `return 值;`、非 `void` 方法里空的 `return;`；
 //! - 静态上下文里用简单名引用实例成员；
@@ -142,6 +142,20 @@ fn final_assignments(
         match result.resolution(range) {
             Some(Resolution::Local(id)) => {
                 local_targets.entry(*id as usize).or_default().insert(range);
+            }
+            // 数组的 `length` 是隐含的 final 成员，任何写都不合法（javac：
+            // cannot assign a value to final variable length）。只有写会走到这里，
+            // 读 `a.length` 或写数组元素 `a[0] = 1` 都不是赋值目标。
+            Some(Resolution::ArrayLength) => {
+                out.push(error(
+                    range,
+                    DiagnosticCode::AssignToFinal,
+                    base_db::tr!(
+                        "不能给 final 变量 `{}` 赋值",
+                        "Cannot assign a value to final variable `{}`",
+                        name.text()
+                    ),
+                ));
             }
             Some(Resolution::Field(field)) => {
                 if !field_flags(db, *field).is_some_and(|f| f.contains(Modifiers::FINAL)) {
@@ -783,6 +797,44 @@ fn misplaced_jumps(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
     }
 }
 
+/// `return` 不在方法、构造器或 lambda 体里（javac: return outside method）。
+/// 实例/静态初始化块、字段初值里的匿名类初始化块都直接落在类体里，要报错；
+/// 局部类的方法和 lambda 各自是边界，里面的 `return` 是合法的。
+fn misplaced_returns(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+    for ret in node
+        .descendants()
+        .filter(|n| n.kind() == SyntaxKind::RETURN_STMT)
+    {
+        let mut in_callable = false;
+        for ancestor in ret.ancestors().skip(1) {
+            match ancestor.kind() {
+                SyntaxKind::METHOD_DECL
+                | SyntaxKind::CONSTRUCTOR_DECL
+                | SyntaxKind::LAMBDA_EXPR => {
+                    in_callable = true;
+                    break;
+                }
+                // 类体/文件是边界：越过它还没找到方法、构造器或 lambda，
+                // 说明 `return` 直接写在初始化块或字段初值里
+                SyntaxKind::CLASS_BODY | SyntaxKind::COMPILATION_UNIT => break,
+                _ => {}
+            }
+        }
+        if in_callable {
+            continue;
+        }
+        out.push(error(
+            ret.text_range(),
+            DiagnosticCode::MisplacedReturn,
+            base_db::trs!(
+                "`return` 不在方法、构造器或 lambda 里",
+                "`return` outside method, constructor or lambda"
+            )
+            .to_owned(),
+        ));
+    }
+}
+
 /// 同一个 switch 里重复的常量标签（字面量、枚举常量、`default`）。
 fn duplicate_case_labels(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
     for block in node
@@ -823,6 +875,48 @@ fn duplicate_case_labels(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
                 } else {
                     seen.push(key);
                 }
+            }
+        }
+    }
+}
+
+/// JLS 14.7：标签的作用域是它所标注的语句，在嵌套的作用域里不能重新声明同名标签
+/// （javac：`label a already in use`）。lambda 体和 switch 表达式的规则块也在所标注的
+/// 语句里面，不算边界；遇到方法、构造器、初始化块、类体和字段声明才停下。
+fn duplicate_labels(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+    for descendant in node.descendants() {
+        if descendant.kind() != SyntaxKind::LABELED_STMT {
+            continue;
+        }
+        let Some(labeled) = ast::LabeledStmt::cast(descendant.clone()) else {
+            continue;
+        };
+        let Some(label) = labeled.label() else {
+            continue;
+        };
+        let text = label.text();
+        for ancestor in descendant.ancestors().skip(1) {
+            // 方法、构造器、初始化块、类体和字段声明之外的作用域互不影响
+            if matches!(
+                ancestor.kind(),
+                SyntaxKind::METHOD_DECL
+                    | SyntaxKind::CONSTRUCTOR_DECL
+                    | SyntaxKind::INITIALIZER_BLOCK
+                    | SyntaxKind::CLASS_BODY
+                    | SyntaxKind::FIELD_DECL
+            ) {
+                break;
+            }
+            let duplicate = ast::LabeledStmt::cast(ancestor.clone())
+                .and_then(|outer| outer.label())
+                .is_some_and(|outer| outer.text() == text);
+            if duplicate {
+                out.push(error(
+                    label.syntax().text_range(),
+                    DiagnosticCode::DuplicateLabel,
+                    base_db::tr!("标签 `{}` 已经被使用", "Label `{}` is already in use", text),
+                ));
+                break;
             }
         }
     }
@@ -1048,7 +1142,9 @@ fn return_values(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     None => continue,
                 }
             }
-            SyntaxKind::CONSTRUCTOR_DECL | SyntaxKind::INITIALIZER_BLOCK => false,
+            // 初始化块不是方法：里面的 `return`（带不带值）都由 `misplaced_returns`
+            // 统一报 `return outside method`，不在这里当成"方法没有返回类型"误报
+            SyntaxKind::CONSTRUCTOR_DECL => false,
             _ => continue,
         };
         for ret in own_returns(&node) {
@@ -3614,6 +3710,8 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                 let override_range = override_annotation_range(db, sema, file, &method);
                 override_checks(db, id, name.syntax().text_range(), override_range, out);
             }
+        } else if let Some(ctor) = ast::ConstructorDecl::cast(node.clone()) {
+            constructor_modifier_checks(&ctor, out);
         }
     }
 }
@@ -3777,6 +3875,39 @@ fn method_modifier_checks(method: &ast::MethodDecl, out: &mut Vec<Diagnostic>) {
             ),
         ));
     }
+}
+
+/// 构造器声明上的修饰符合法性（JLS 8.8.3）：只允许注解和访问修饰符，
+/// `static` / `final` / `native` / `strictfp` 都不合法。javac 一个构造器只报一条，多个
+/// 非法修饰符按 `static,final,native,strictfp` 的顺序拼在 `modifier ... not allowed here`
+/// 里，报在构造器名上。
+/// 泛型构造器、抽象类的构造器、枚举 / 记录 / 工具类里的私有构造器都不受影响。
+fn constructor_modifier_checks(ctor: &ast::ConstructorDecl, out: &mut Vec<Diagnostic>) {
+    let Some(list) = ctor.modifier_list() else {
+        return;
+    };
+    let illegal: Vec<&str> = [
+        (SyntaxKind::STATIC_KW, "static"),
+        (SyntaxKind::FINAL_KW, "final"),
+        (SyntaxKind::NATIVE_KW, "native"),
+        (SyntaxKind::STRICTFP_KW, "strictfp"),
+    ]
+    .into_iter()
+    .filter(|(kind, _)| list.has(*kind))
+    .map(|(_, modifier)| modifier)
+    .collect();
+    if illegal.is_empty() {
+        return;
+    }
+    let range = ctor
+        .name()
+        .map(|name| name.syntax().text_range())
+        .unwrap_or_else(|| list.syntax().text_range());
+    out.push(error(
+        range,
+        DiagnosticCode::IllegalModifiers,
+        modifier_not_allowed_message(&illegal.join(",")),
+    ));
 }
 
 fn illegal_combination_message(a: &str, b: &str) -> String {
@@ -4228,7 +4359,9 @@ fn body_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         type_qualified_instance_members(db, &node, &result, out);
         abstract_instantiations(db, &node, &result, out);
         misplaced_jumps(&node, out);
+        misplaced_returns(&node, out);
         duplicate_case_labels(&node, out);
+        duplicate_labels(&node, out);
         constant_case_labels(db, &node, &result, out);
         constructor_invocations(db, body, &node, &result, out);
         switch_exhaustiveness(db, sema, file, &node, &result, out);
