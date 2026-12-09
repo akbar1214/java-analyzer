@@ -85,10 +85,10 @@ impl Inference {
         }
         match formal {
             Ty::TypeParam(param) => {
+                // 类型实参不能是基本类型；通配符取它的界来近似捕获转换
+                let bound = actual.wildcard_bound(db).boxed(db);
                 if self.can_bind_from_arg(db, *param) {
-                    // 类型实参不能是基本类型；通配符取它的界来近似捕获转换
-                    self.bindings
-                        .set(*param, actual.wildcard_bound(db).boxed(db));
+                    self.bindings.set(*param, bound.clone());
                     if matches!(actual, Ty::Wildcard(_)) {
                         if !self.approximate.contains(param) {
                             self.approximate.push(*param);
@@ -102,6 +102,26 @@ impl Inference {
                         }
                     } else {
                         self.from_raw.retain(|p| p != param);
+                    }
+                } else if !self.approximate.contains(param) && !self.from_raw.contains(param) {
+                    // 同一个类型参数被多个实参约束（`choose(b ? i : l, i)`）：取公共父类型，
+                    // 两个实参都适用；算不出单个类型时保留原来的绑定
+                    if let Some(existing) = self.bindings.get(*param) {
+                        let mut merged =
+                            crate::subtype::lub(db, &[existing.clone(), bound.clone()]);
+                        // 两个装箱数值类型的 lub 是交集（`Integer` 和 `Long` 都有
+                        // `Comparable`），推断时用公共父类 `Number`：数值方法都在它上面，
+                        // 两个实参也都适用
+                        let both_numeric = existing.unboxed(db).is_some_and(|p| p.is_numeric())
+                            && bound.unboxed(db).is_some_and(|p| p.is_numeric());
+                        if merged.is_unknown() && both_numeric {
+                            if let Some(class) = common_superclass(db, existing, &bound) {
+                                merged = class;
+                            }
+                        }
+                        if !merged.is_unknown() {
+                            self.bindings.set(*param, merged);
+                        }
                     }
                 }
             }
@@ -582,6 +602,20 @@ pub(crate) fn mentions_type_param(ty: &Ty) -> bool {
         }
         _ => false,
     }
+}
+
+/// 两个类型最具体的公共父类（不算接口）；只有 `Object` 时返回 `None`。
+fn common_superclass(db: &dyn Db, a: &Ty, b: &Ty) -> Option<Ty> {
+    crate::subtype::all_super_tys(db, a)
+        .into_iter()
+        .find(|ty| match ty {
+            Ty::Class(class, _) => {
+                class.binary_name(db) != "java/lang/Object"
+                    && hir_def::class_header(db, *class).is_some_and(|data| !data.is_interface())
+                    && is_subtype(db, b, ty)
+            }
+            _ => false,
+        })
 }
 
 /// 方法自己的类型参数目前的绑定是否满足声明的上界（`<T extends Number>`）。
