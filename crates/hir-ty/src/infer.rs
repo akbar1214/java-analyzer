@@ -252,6 +252,10 @@ pub enum InferDiagnosticKind {
     PrimitiveLock {
         ty: String,
     },
+    /// `B.this` 的 `B` 不是当前类的词法外层类（JLS 15.8.4）
+    NotAnEnclosingClass {
+        name: Name,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -1147,7 +1151,8 @@ impl<'a> InferCtx<'a> {
             }
             return;
         }
-        // lambda、方法引用、switch、条件表达式等的类型取决于上下文，不在这里判断
+        // lambda、方法引用、switch、条件表达式等的类型取决于上下文，不在这里判断。
+        // `this` / `Outer.this` 的类型来自声明（JLS 15.8.3、15.8.4），和目标类型无关
         if !matches!(
             expr,
             ast::Expr::Literal(_)
@@ -1158,6 +1163,8 @@ impl<'a> InferCtx<'a> {
                 | ast::Expr::BinaryExpr(_)
                 | ast::Expr::CastExpr(_)
                 | ast::Expr::ArrayAccess(_)
+                | ast::Expr::ThisExpr(_)
+                | ast::Expr::SuperExpr(_)
         ) {
             return;
         }
