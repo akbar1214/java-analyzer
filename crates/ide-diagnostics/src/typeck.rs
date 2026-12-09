@@ -1630,10 +1630,6 @@ fn constructor_access(
         let Some(header) = class_header(db, ctor.class) else {
             continue;
         };
-        // Lombok 生成的构造器不在这里判断
-        if uses_lombok(db, ctor.class) {
-            continue;
-        }
         let Some(args) = new.arg_list() else {
             continue;
         };
