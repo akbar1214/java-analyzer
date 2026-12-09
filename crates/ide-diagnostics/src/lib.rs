@@ -4176,4 +4176,45 @@ class Outer {
             "{diags:?}"
         );
     }
+
+    /// catch 可能在 try 体执行到一半时进来：blank final 在 try 里赋过值之后，catch 里再
+    /// 赋值就是“可能已经被赋值”。只在一个分支里赋值、以及 finally 里的赋值不报。
+    #[test]
+    fn blank_final_assigned_in_try_and_catch() {
+        let diags = check(
+            r#"
+class Main {
+    static void mayThrow() throws Exception { }
+
+    static class Repro {
+        final int x;
+        Repro() {
+            try { x = 1; } catch (Exception e) { x = 2; }
+        }
+    }
+
+    static class CleanCatchOnly {
+        final int x;
+        CleanCatchOnly() {
+            try { mayThrow(); } catch (Exception e) { }
+            x = 1;
+        }
+    }
+
+    static class CleanFinally {
+        final int x;
+        CleanFinally() {
+            try { } finally { x = 1; }
+        }
+    }
+}
+"#,
+        );
+        let assigns: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::AssignToFinal)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(assigns, ["x"], "{diags:?}");
+    }
 }
