@@ -1,9 +1,9 @@
 //! 表达式的推断。
 
 use hir_def::{
-    all_supers, class_header, class_source_file, lookup_class, lower_type, member_type,
-    package_exists, resolve_qualified_class_from, resolve_simple_type, ClassId, GenericOwner,
-    MethodId, Modifiers, Name, PrimitiveType, TypeNs,
+    all_supers, class_data, class_header, class_source_file, lookup_class, lower_type, member_type,
+    package_exists, resolve_qualified_class_from, resolve_simple_type, ClassId, ClassKind,
+    GenericOwner, MethodId, Modifiers, Name, PrimitiveType, TypeNs,
 };
 use syntax::{
     ast::{self, AstNode},
@@ -374,6 +374,14 @@ fn hierarchy_reliable(db: &dyn base_db::Db, _ws: base_db::Workspace, class: Clas
                 None => true,
             }
         })
+}
+
+/// class 文件里的非静态成员类：它的构造器在字节码里带着合成的外层实例形参（源码里看不到），
+/// 参数个数对不上不能当作确定的不适用。静态成员类、顶层类和源码里的类都不算。
+fn binary_inner_instance_class(db: &dyn base_db::Db, class: ClassId) -> bool {
+    class_source_file(db, class).is_none()
+        && class_data(db, class)
+            .is_some_and(|data| data.outer.is_some() && !data.flags.contains(Modifiers::STATIC))
 }
 
 impl InferCtx<'_> {
@@ -1959,10 +1967,14 @@ impl InferCtx<'_> {
         // 菱形构造时，被构造类的类型参数也是待推断的
         let class_owner = [GenericOwner::Class(class)];
         let owners: &[GenericOwner] = if diamond { &class_owner } else { &[] };
-        // class 文件里内部类的构造器带着合成的外层实例形参，只对源码里的类下结论
-        let candidates_complete = !self.suppress_unresolved
-            && class_source_file(db, class).is_some()
-            && self.hierarchy_is_reliable(class);
+        // class 文件里非静态成员类的构造器带着合成的外层实例形参，枚举构造器里的
+        // `super(...)` 也带着编译器补上的 name / ordinal：这些只有源码看不到的形参，
+        // 参数个数对不上不能当作确定的不适用
+        let hidden_ctor_params = binary_inner_instance_class(db, class)
+            || (class.binary_name(db) == "java/lang/Enum"
+                && class_data(db, self.class).is_some_and(|data| data.kind == ClassKind::Enum));
+        let candidates_complete =
+            !self.suppress_unresolved && !hidden_ctor_params && self.hierarchy_is_reliable(class);
         self.report_inapplicable = candidates_complete
             .then(|| class_header(db, class).map(|d| d.name.clone()))
             .flatten();
@@ -2854,6 +2866,11 @@ impl InferCtx<'_> {
     fn erased_arg(&self, ty: &Ty, expr: &ast::Expr) -> Option<Ty> {
         match ty {
             Ty::Primitive(_) if self.has_target_free_type(expr) => Some(ty.clone()),
+            // 数组的擦除就是它自己：数组只和 Object、Cloneable、Serializable 以及数组类型相容，
+            // 元素类型确定时按原样比较（形参是数组时下面不会下结论）
+            Ty::Array(_) if !ty.contains_unknown() && self.has_target_free_type(expr) => {
+                Some(ty.clone())
+            }
             // `Object` 常常是推断不出来时的退路，不拿它下结论
             Ty::Class(class, _)
                 if !ty.contains_unknown()
@@ -3114,7 +3131,10 @@ impl InferCtx<'_> {
     /// 表达式的类型不依赖目标类型：声明出来的类型、字面量、运算结果、非泛型方法的调用。
     pub(super) fn has_target_free_type(&self, expr: &ast::Expr) -> bool {
         match expr {
-            ast::Expr::Literal(_) | ast::Expr::BinaryExpr(_) | ast::Expr::UnaryExpr(_) => true,
+            ast::Expr::Literal(_)
+            | ast::Expr::BinaryExpr(_)
+            | ast::Expr::UnaryExpr(_)
+            | ast::Expr::ArrayCreationExpr(_) => true,
             ast::Expr::ParenExpr(paren) => {
                 paren.expr().is_some_and(|e| self.has_target_free_type(&e))
             }
