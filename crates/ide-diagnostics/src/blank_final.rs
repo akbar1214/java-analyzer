@@ -42,13 +42,15 @@ impl MaybeState {
     }
 }
 
-/// 一层 `break` / `continue` 的目标。
+/// 一层 `break` / `continue` / `yield` 的目标。
 struct JumpContext {
     label: Option<SmolStr>,
     /// 不带标签的 `break` 可以跳到这里（循环、`switch`）
     break_target: bool,
     /// 不带标签的 `continue` 可以跳到这里（循环）
     continue_target: bool,
+    /// `yield` 可以跳到这里（最内层的 `switch` 表达式）
+    yield_target: bool,
     /// 跳转时是否可能已经赋值
     breaks: Vec<bool>,
     continues: Vec<bool>,
@@ -60,6 +62,7 @@ impl JumpContext {
             label,
             break_target,
             continue_target,
+            yield_target: false,
             breaks: Vec::new(),
             continues: Vec::new(),
         }
@@ -217,12 +220,39 @@ impl<'a> MaybeAssigned<'a> {
             }
             SyntaxKind::YIELD_STMT => {
                 let state = self.expr_children(node, state);
-                if let Some(context) = self.contexts.iter_mut().rev().find(|c| c.break_target) {
+                if let Some(context) = self.contexts.iter_mut().rev().find(|c| c.yield_target) {
                     context.breaks.push(state.assigned);
                 }
                 MaybeState {
                     reachable: false,
                     assigned: state.assigned,
+                }
+            }
+            SyntaxKind::ASSERT_STMT => {
+                // 断言可以被禁用：条件里的赋值只在启用时发生，之后的“可能已赋值”
+                // 按启用和禁用两条路径合并。消息只在条件为假时求值，随后抛出
+                // AssertionError，走不到后面的代码，所以它里面的赋值不参与合并
+                let Some(assert_stmt) = ast::AssertStmt::cast(node.clone()) else {
+                    return self.expr_children(node, state);
+                };
+                let entry = state;
+                let condition = assert_stmt.condition();
+                let constant = condition.clone().and_then(constant_condition);
+                let after_condition = match condition {
+                    Some(condition) => self.expr(condition.syntax(), state),
+                    None => state,
+                };
+                // 条件恒为真时消息不可达
+                if constant != Some(true) {
+                    if let Some(message) = assert_stmt.message() {
+                        self.expr(message.syntax(), after_condition);
+                    }
+                }
+                // 条件恒为假时，启用断言的路径一定抛出；只剩禁用断言的路径
+                if constant == Some(false) {
+                    entry
+                } else {
+                    entry.merge(after_condition)
                 }
             }
             // 局部类、匿名类里的代码有自己的规则，不进去
@@ -259,6 +289,8 @@ impl<'a> MaybeAssigned<'a> {
             SyntaxKind::UNARY_EXPR | SyntaxKind::POSTFIX_EXPR => self.mutating_unary(node, state),
             SyntaxKind::CONDITIONAL_EXPR => self.conditional(node, state),
             SyntaxKind::BINARY_EXPR => self.binary(node, state),
+            // switch 语句由 `stmt` 处理，switch 表达式出现在表达式位置
+            SyntaxKind::SWITCH_EXPR => self.switch(node, state),
             kind if ast::Stmt::can_cast(kind) => self.stmt(node, state),
             _ => self.expr_children(node, state),
         }
@@ -531,7 +563,9 @@ impl<'a> MaybeAssigned<'a> {
             return state;
         };
         let entry = state;
-        self.contexts.push(JumpContext::new(None, true, false));
+        let mut context = JumpContext::new(None, true, false);
+        context.yield_target = node.kind() == SyntaxKind::SWITCH_EXPR;
+        self.contexts.push(context);
         let cases: Vec<SyntaxNode> = block
             .children()
             .filter(|c| c.kind() == SyntaxKind::SWITCH_CASE)
@@ -550,7 +584,6 @@ impl<'a> MaybeAssigned<'a> {
         };
         let mut arrow_exit = fallthrough;
         let mut colon_exit = fallthrough;
-        let mut any_colon = false;
         for case in &cases {
             let arrow = ast::SwitchCase::cast(case.clone()).is_some_and(|c| c.is_arrow());
             let mut case_state = if !arrow && fallthrough.reachable {
@@ -571,13 +604,13 @@ impl<'a> MaybeAssigned<'a> {
                     assigned: false,
                 };
             } else {
-                any_colon = true;
                 fallthrough = case_state;
                 colon_exit = case_state;
             }
         }
         let context = self.contexts.pop().expect("switch context");
-        let mut exit = if any_colon { colon_exit } else { arrow_exit };
+        // 冒号形式与箭头形式的出口都算（合法的 switch 不会混用两种形式）
+        let mut exit = colon_exit.merge(arrow_exit);
         for assigned in context.breaks {
             exit = exit.merge(MaybeState::reachable(assigned));
         }
@@ -602,9 +635,12 @@ impl<'a> MaybeAssigned<'a> {
         };
         let mut merged = try_state;
         for catch in try_stmt.catch_clauses() {
+            // catch 可能在 try 体执行到一半时进来：入口状态要把 try 的“可能已赋值”并进来，
+            // 否则 `try { x = 1; } catch (...) { x = 2; }` 里的重复赋值会漏报
+            let catch_entry = entry.merge(try_state);
             let catch_state = match catch.body() {
-                Some(body) => self.stmt(body.syntax(), entry),
-                None => entry,
+                Some(body) => self.stmt(body.syntax(), catch_entry),
+                None => catch_entry,
             };
             merged = merged.merge(catch_state);
         }
