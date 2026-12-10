@@ -864,7 +864,7 @@ impl Session {
                                 // 重新安装的单步是从被过滤的方法里开始的，返回发起单步的那一行算新位置；
                                 // 用户的那次单步不会停在这里，接着走
                                 continue_step = Some(active);
-                            } else {
+                            } else if step_suspension_readable(vm, *thread) {
                                 merge(
                                     &mut stop,
                                     Stop {
@@ -875,6 +875,12 @@ impl Session {
                                         hit_breakpoints: Vec::new(),
                                     },
                                 );
+                            } else {
+                                // 事件送到时线程已经结束、或者已经被继续运行：它的挂起不在了，
+                                // 报停止只会让客户端读不到调用栈（INVALID_THREAD / THREAD_NOT_SUSPENDED）。
+                                // 丢掉这次单步，别让请求留着再报一次
+                                tracing::debug!("单步事件的线程已经不在挂起状态，忽略这次停止");
+                                self.clear_step_request();
                             }
                         }
                     }
@@ -957,6 +963,7 @@ impl Session {
                         self.step_request = Some(step);
                     } else if !vm.connection().is_closed()
                         && !jdwp::is_error(&err, jdwp::error_code::VM_DEAD)
+                        && step_suspension_readable(vm, thread)
                     {
                         stop = Some(Stop {
                             reason: "step",
@@ -1367,6 +1374,15 @@ fn is_synthetic_method(vm: &Vm, location: &Location) -> bool {
         .ok()
         .flatten()
         .is_some_and(|method| method.is_synthetic())
+}
+
+/// 单步事件对应的挂起是否还在：线程已经结束或已经被继续运行时它的栈读不出来，这时报
+/// `stopped` 只会让客户端拿到一个读不到调用栈的停点（INVALID_THREAD / THREAD_NOT_SUSPENDED）。
+fn step_suspension_readable(vm: &Vm, thread: u64) -> bool {
+    vm.thread_suspend_count(thread).is_ok_and(|count| count > 0)
+        && vm
+            .frames(thread, 0, 1)
+            .is_ok_and(|frames| !frames.is_empty())
 }
 
 #[cfg(test)]

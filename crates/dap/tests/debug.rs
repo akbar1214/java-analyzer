@@ -2088,6 +2088,105 @@ fn step_filters_stop_when_the_starting_method_is_entered_again() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+const VIRTUAL_STEP_MAIN_JAVA: &str = r#"package demo;
+
+import demo.filtered.Helper;
+
+public class VirtualStepMain {
+    public static void main(String[] args) throws Exception {
+        Thread thread = Thread.ofVirtual().start(VirtualStepMain::run);
+        thread.join();
+    }
+
+    static void run() {
+        int a = Helper.forward(5);
+        System.out.println("result=" + a);
+    }
+}
+"#;
+
+/// JDK 的特性版本号（8、11、17、21 …）。
+fn jdk_version(home: &Path) -> u32 {
+    project_model::discover_jdk(Some(home)).map_or(0, |jdk| jdk.version)
+}
+
+/// 虚拟线程上的单步：正常的步入照常停在目标、调用栈读得出来；过滤的类里条件断点调用方法
+/// 用掉了单步计数时，单步丢失，也不能再报一个读不到调用栈的停止（#250）。
+#[test]
+fn stepping_on_virtual_threads_stays_readable() {
+    let jdk = require_jdk!();
+    if jdk_version(&jdk) < 21 {
+        eprintln!("JDK 不支持虚拟线程，跳过");
+        return;
+    }
+    let dir = temp_dir("virtual-step");
+    let target = dir.join("src/demo/Target.java");
+    let helper = dir.join("src/demo/filtered/Helper.java");
+    let main = dir.join("src/demo/VirtualStepMain.java");
+    write(&target, STEP_FILTER_TARGET_JAVA);
+    write(&helper, STEP_FILTER_HELPER_JAVA);
+    write(&main, VIRTUAL_STEP_MAIN_JAVA);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&target, &helper, &main]);
+
+    // `condition`：过滤的类里那个断点的条件，None 时那里不断
+    let run = |condition: Option<&str>| {
+        let mut client = Client::start();
+        client.request(
+            "launch",
+            json!({
+                "mainClass": "demo.VirtualStepMain",
+                "projectRoot": dir,
+                "classPaths": [out],
+                "javaExec": java(&jdk),
+                "stepFilters": ["demo.filtered.*"],
+            }),
+        );
+        client.wait_event("initialized");
+        client.request(
+            "setBreakpoints",
+            json!({"source": {"path": main}, "breakpoints": [{"line": 12}]}),
+        );
+        let helper_breakpoints = match condition {
+            Some(condition) => json!([{"line": 7, "condition": condition}]),
+            None => json!([]),
+        };
+        client.request(
+            "setBreakpoints",
+            json!({"source": {"path": helper}, "breakpoints": helper_breakpoints}),
+        );
+        client.request("configurationDone", json!({}));
+        let thread = client.wait_stopped("breakpoint");
+        client.request("stepIn", json!({"threadId": thread}));
+
+        let mut stops = Vec::new();
+        loop {
+            let message = client.next();
+            match message["event"].as_str() {
+                Some("terminated") => break,
+                Some("stopped") => {
+                    let thread = message["body"]["threadId"].as_i64().unwrap();
+                    // 读不到调用栈时这里会失败，正是 #250 的现象
+                    let (_, name, line, _) = client.top_frame(thread);
+                    stops.push((name, line));
+                    client.request("continue", json!({"threadId": thread}));
+                }
+                _ => {}
+            }
+        }
+        assert!(client.output.contains("result=13"), "{}", client.output);
+        client.finish();
+        stops
+    };
+
+    // 没有条件断点：步入停在没被过滤的 Target.work
+    assert_eq!(run(None), vec![("Target.work".to_owned(), 5)]);
+    // 条件断点在过滤的类里、表达式调用了方法：虚拟线程上的单步会丢，可能不再停下，也可能停在
+    // 一个能读栈的位置；关键是不能再报读不到调用栈的 stopped（top_frame 读失败会让测试失败）
+    run(Some("demo.Target.work(0) < 0"));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 const BRIDGE_MAIN_JAVA: &str = r#"package demo;
 
 public class BridgeMain {
