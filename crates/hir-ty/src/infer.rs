@@ -280,6 +280,10 @@ pub enum InferDiagnosticKind {
         first: String,
         second: String,
     },
+    /// 方法引用的写法和被引用的方法对不上（静态与实例的查找、类型实参），`reason` 已经翻译好
+    InvalidMethodRef {
+        reason: String,
+    },
     /// lambda 的形参个数和目标函数式接口的方法对不上
     LambdaArity {
         target: String,
@@ -319,6 +323,24 @@ pub enum InferDiagnosticKind {
     },
     /// 整数（int / long）字面量的值超出该类型能表示的范围（JLS 3.10.1）
     IntegerLiteralOutOfRange,
+    /// `B.this` 的 `B` 不是当前类的词法外层类（JLS 15.8.4）
+    NotAnEnclosingClass {
+        name: Name,
+    },
+    /// `I.super.s()`：静态接口方法不能通过 super 调用（JLS 15.12.1）
+    StaticMethodViaSuper {
+        name: Name,
+        qualifier: Name,
+    },
+    /// `instanceof` 的测试类型是类型变量（`x instanceof T`）
+    InstanceofTypeParam {
+        ty: String,
+    },
+    /// `instanceof` 的类型模式需要未经检查的转换（`Object o; o instanceof List<String> l`）
+    InstanceofPatternUnchecked {
+        from: String,
+        to: String,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -812,7 +834,8 @@ impl<'a> InferCtx<'a> {
         let text = name.text();
         let decl_range = name.syntax().text_range();
         // 局部变量不能遮蔽同一个方法体里的另一个局部变量或形参（JLS §6.4）。
-        // 模式变量的作用域取决于控制流，这里不建模，不参与判断。
+        // 模式变量也是局部变量（JLS §6.3、§14.30），但它的作用域取决于控制流：
+        // 只在真正可见时才和别的声明算重名。
         let declares_variable = matches!(
             kind,
             LocalKind::Local
@@ -820,24 +843,37 @@ impl<'a> InferCtx<'a> {
                 | LocalKind::CatchParam
                 | LocalKind::ForeachVar
                 | LocalKind::Resource
+                | LocalKind::Pattern
         );
         if declares_variable && text != "_" {
+            let offset = decl_range.start();
             let base = self.frame_scope_base.last().copied().unwrap_or(0);
             let clash = self.scopes[base.min(self.scopes.len())..]
                 .iter()
                 .rev()
-                .find_map(|scope| scope.get(text.as_str()).copied())
-                .is_some_and(|existing| {
-                    matches!(
-                        self.result.locals[existing as usize].kind,
+                .filter_map(|scope| scope.get(text.as_str()).copied())
+                .find(|&existing| {
+                    let data = &self.result.locals[existing as usize];
+                    // 模式变量只在它的流作用域里可见：`if (o instanceof String s) { }`
+                    // 之后的 else 分支里可以再声明 `s`。
+                    if data.kind == LocalKind::Pattern
+                        && !pattern_scope::in_scope(&self.pattern_scopes, data.decl_range, offset)
+                    {
+                        return false;
+                    }
+                    match data.kind {
                         LocalKind::Param
-                            | LocalKind::Local
-                            | LocalKind::LambdaParam
-                            | LocalKind::CatchParam
-                            | LocalKind::ForeachVar
-                            | LocalKind::Resource
-                    )
-                });
+                        | LocalKind::Local
+                        | LocalKind::LambdaParam
+                        | LocalKind::CatchParam
+                        | LocalKind::ForeachVar
+                        | LocalKind::Resource => true,
+                        // 同一个条件里的两个模式变量重名由 `pattern_rules` 报（它懂匹配绑定）
+                        LocalKind::Pattern => kind != LocalKind::Pattern,
+                        LocalKind::LocalClassField | LocalKind::LocalClassMethod => false,
+                    }
+                })
+                .is_some();
             if clash {
                 self.diagnostic(
                     decl_range,
@@ -1217,6 +1253,7 @@ impl<'a> InferCtx<'a> {
         // lambda、方法引用、switch、条件表达式等的类型取决于上下文，不在这里判断；
         // 括号不改变表达式的类型，看剥掉括号后的那个表达式。一元表达式（`~0`、`-1`）
         // 的类型也是独立确定的，同样能下结论。
+        // `this` / `Outer.this` 的类型来自声明（JLS 15.8.3、15.8.4），和目标类型无关。
         if !matches!(
             inner,
             ast::Expr::Literal(_)
@@ -1228,6 +1265,8 @@ impl<'a> InferCtx<'a> {
                 | ast::Expr::UnaryExpr(_)
                 | ast::Expr::CastExpr(_)
                 | ast::Expr::ArrayAccess(_)
+                | ast::Expr::ThisExpr(_)
+                | ast::Expr::SuperExpr(_)
         ) {
             return;
         }
@@ -2221,7 +2260,8 @@ impl<'a> InferCtx<'a> {
                     self.bind_pattern(&pattern, scrutinee);
                 }
                 if let Some(guard) = label.guard().and_then(|g| g.expr()) {
-                    self.infer_expr(&guard, Some(&Ty::BOOLEAN));
+                    // guard 必须是 boolean（JLS 14.11.1）；和 if 条件一样检查，未知类型不报
+                    self.infer_condition(&guard);
                 }
             }
             let is_arrow = case.is_arrow();
