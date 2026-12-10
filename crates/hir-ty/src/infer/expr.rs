@@ -496,6 +496,77 @@ fn method_flags(cx: &InferCtx<'_>, method: MethodId) -> Modifiers {
     crate::lower::method_flags(cx.db, method).unwrap_or_default()
 }
 
+/// 注解名去掉 `@` 和参数后的路径：`@Getter(value=NONE)` → `Getter`，
+/// `@Builder.Default` → `Builder.Default`。
+fn annotation_path(annotation: &str) -> &str {
+    annotation
+        .strip_prefix('@')
+        .unwrap_or(annotation)
+        .split('(')
+        .next()
+        .unwrap_or(annotation)
+}
+
+/// 类自己的注解里有没有 Lombok 注解；`name` 给出时只算这个简单名的注解。
+/// 简单名按类所在文件的 import 解析（`@Data` + `import lombok.Data;` 是 Lombok 的）。
+fn has_lombok_annotation(db: &dyn base_db::Db, class: ClassId, name: Option<&str>) -> bool {
+    let Some(data) = class_header(db, class) else {
+        return false;
+    };
+    let scope = class_source_file(db, class).map(|file| hir_def::file_scope(db, file));
+    data.annotations.iter().any(|annotation| {
+        let path = annotation_path(annotation);
+        if name.is_some_and(|name| path.rsplit(['.', '/', '$']).next() != Some(name)) {
+            return false;
+        }
+        match &scope {
+            Some(scope) => scope.is_lombok_annotation(annotation),
+            // class 文件里的注解是二进制名，没有 import 可解析
+            None => path.split(['.', '/', '$']).next() == Some("lombok"),
+        }
+    })
+}
+
+/// 类或任一外层类的注解里有没有 Lombok 注解（`name` 给出时只算这个简单名）。
+/// Lombok 生成的构建器等成员类挂在外层类下面，外层类的注解也影响它们。
+pub(super) fn class_or_outer_has_lombok_annotation(
+    db: &dyn base_db::Db,
+    class: ClassId,
+    name: Option<&str>,
+) -> bool {
+    let mut current = Some(class);
+    while let Some(class) = current {
+        if has_lombok_annotation(db, class, name) {
+            return true;
+        }
+        current = hir_def::outer_class(db, class);
+    }
+    false
+}
+
+/// 类是否可能带 Lombok 生成的成员：类（或外层类）上有 Lombok 注解，或者是 Lombok 合成的类
+/// （构建器），或者文件 import 了 Lombok 且类里有源码里看不见的成员（字段 / 方法上的注解）。
+/// 隐式的无参构造器也是 `SYNTHETIC`，不算在内。
+fn class_may_have_lombok_members(db: &dyn base_db::Db, class: ClassId) -> bool {
+    if class_or_outer_has_lombok_annotation(db, class, None) {
+        return true;
+    }
+    let imports_lombok = class_source_file(db, class)
+        .is_some_and(|file| hir_def::file_scope(db, file).imports_lombok());
+    let Some(data) = class_header(db, class).filter(|_| imports_lombok) else {
+        return false;
+    };
+    data.flags.contains(Modifiers::SYNTHETIC)
+        || data.fields.iter().any(|field| {
+            field.flags.contains(Modifiers::SYNTHETIC)
+                || field.flags.contains(Modifiers::LOMBOK_DELEGATE)
+        })
+        || data
+            .methods
+            .iter()
+            .any(|method| !method.is_constructor && method.flags.contains(Modifiers::SYNTHETIC))
+}
+
 /// 类及其所有祖先的声明父类型是否都解析成功。
 /// 按类缓存：只读追踪查询（[`InferCtx::hierarchy_is_resolved`] 读它）。
 #[salsa::tracked]
@@ -523,16 +594,7 @@ fn hierarchy_reliable(db: &dyn base_db::Db, _ws: base_db::Workspace, class: Clas
                 return false;
             };
             let declared = data.superclass.iter().count() + data.interfaces.len();
-            if class_supertypes(db, c).len() != declared {
-                return false;
-            }
-            if data.annotations.iter().any(|a| a.contains("lombok")) {
-                return false;
-            }
-            match class_source_file(db, c) {
-                Some(file) => !hir_def::file_scope(db, file).imports_lombok(),
-                None => true,
-            }
+            class_supertypes(db, c).len() == declared && !class_may_have_lombok_members(db, c)
         })
 }
 
@@ -1587,7 +1649,7 @@ impl InferCtx<'_> {
     }
 
     fn can_report_missing_member(&self, receiver: &Ty) -> bool {
-        if self.suppress_unresolved || receiver.contains_unknown() {
+        if self.suppress_unresolved || self.extension_methods || receiver.contains_unknown() {
             return false;
         }
         match receiver {
@@ -1597,6 +1659,25 @@ impl InferCtx<'_> {
             // 类型变量的成员就是上界链上的类的成员：上界全部解析成可靠的类时才是完整的
             Ty::TypeParam(param) => self.type_param_bounds_are_certain(*param),
             _ => false,
+        }
+    }
+
+    /// 报"实参不匹配"时候选是否完整：继承关系都解析成功即可，Lombok 注解不阻止
+    /// （生成的方法带 `SYNTHETIC` 标志，选中的是它们时另外跳过）。`@ExtensionMethod`
+    /// 给任意接收者加方法，仍然不报。
+    fn can_report_inapplicable(&self, receiver: Option<&Ty>) -> bool {
+        if self.suppress_unresolved || self.extension_methods {
+            return false;
+        }
+        match receiver {
+            Some(ty) if self.in_local_class_with_this(ty) => false,
+            Some(ty) => match ty {
+                Ty::Class(class, _) => self.hierarchy_is_resolved(*class),
+                Ty::Array(_) => true,
+                Ty::TypeParam(param) => self.type_param_bounds_are_certain(*param),
+                _ => false,
+            },
+            None => self.can_report_unqualified(false),
         }
     }
 
@@ -1900,6 +1981,9 @@ impl InferCtx<'_> {
             None => self.can_report_unqualified(true),
         };
         self.report_inapplicable = candidates_complete.then(|| name.clone());
+        self.report_argument_mismatch = self
+            .can_report_inapplicable(receiver_ty.as_ref())
+            .then(|| name.clone());
         let call_receiver = match (&receiver_expr, &receiver_ty) {
             (None, _) => super::CallReceiver::Implicit,
             (Some(expr), Some(ty)) if self.type_is_certain(expr) => {
@@ -2449,6 +2533,12 @@ impl InferCtx<'_> {
         self.report_inapplicable = candidates_complete
             .then(|| class_header(db, class).map(|d| d.name.clone()))
             .flatten();
+        self.report_argument_mismatch = (!self.suppress_unresolved
+            && !self.extension_methods
+            && class_source_file(db, class).is_some()
+            && self.hierarchy_is_resolved(class))
+        .then(|| class_header(db, class).map(|d| d.name.clone()))
+        .flatten();
         self.call_receiver = if diamond {
             super::CallReceiver::Uncertain
         } else {
@@ -2467,16 +2557,60 @@ impl InferCtx<'_> {
                         Some(class),
                     );
                 }
-                if standalone && expected.is_none() {
+                let ty = if standalone && expected.is_none() {
                     let n_args = args.args().count();
-                    return resolved.finish_standalone(db, &this_ty(db, class), n_args);
-                }
-                resolved.finish_ty(db, &this_ty(db, class), expected)
+                    resolved.finish_standalone(db, &this_ty(db, class), n_args)
+                } else {
+                    resolved.finish_ty(db, &this_ty(db, class), expected)
+                };
+                self.record_constructor_subst(
+                    args,
+                    resolved.method,
+                    &ty,
+                    &resolved.inference.bindings,
+                );
+                ty
             }
             Some(_) => class_ty.clone(),
             None if diamond => diamond_fallback(),
             None => class_ty.clone(),
         }
+    }
+
+    /// 菱形构造的类型实参是在决议之后才由实参、目标类型定下来的，`finish_call` 记下的
+    /// 候选里还没有它们：补进选中的候选，悬停 / 签名帮助才能显示代入后的构造器签名。
+    /// 类型没定全（原始类型、带未知）时不补，保持原来的显示。
+    fn record_constructor_subst(
+        &mut self,
+        args: &ast::ArgList,
+        method: MethodId,
+        ty: &Ty,
+        bindings: &Subst,
+    ) {
+        let Ty::Class(actual_class, actual_args) = ty else {
+            return;
+        };
+        let n_class = class_data(self.db, method.class).map_or(0, |d| d.type_params.len());
+        if *actual_class != method.class
+            || actual_args.len() != n_class
+            || actual_args.iter().any(|arg| arg.contains_unknown())
+        {
+            return;
+        }
+        let Some(candidate) = self
+            .result
+            .calls
+            .get_mut(&args.syntax().text_range())
+            .and_then(|info| {
+                info.candidates
+                    .iter_mut()
+                    .find(|candidate| candidate.id == method)
+            })
+        else {
+            return;
+        };
+        candidate.subst = Subst::for_receiver(self.db, ty);
+        candidate.subst.extend(bindings);
     }
 
     /// 重载决议 + 实参推断。lambda 和方法引用延后到选定方法之后，以形参类型为目标类型来推断。
@@ -2492,6 +2626,7 @@ impl InferCtx<'_> {
         let db = self.db;
         // 先取走：推断实参时里面嵌套的调用会改写这两个字段
         let report_inapplicable = self.report_inapplicable.take();
+        let report_argument_mismatch = self.report_argument_mismatch.take();
         let accessible_ctors = self.accessible_ctors.take();
         let call_receiver = std::mem::take(&mut self.call_receiver);
         let arg_exprs: Vec<ast::Expr> = arg_list.args().map(unparen_lambda).collect();
@@ -2580,26 +2715,36 @@ impl InferCtx<'_> {
         // 错误（形参个数、体的形状、返回值类型），不再重复报"没有适用的重载"
         let lambda_reported =
             lambda_shapes_certain && args.iter().any(|arg| matches!(arg, Arg::Lambda { .. }));
-        if let Some(name) = &report_inapplicable {
-            if resolved.as_ref().is_some_and(|call| !call.applicable)
-                && !lambda_reported
-                && self.inapplicable_is_certain(&candidates, &args, &arg_exprs, &call_receiver)
-            {
-                let shown: Vec<String> = args
-                    .iter()
-                    .map(|arg| match arg {
-                        Arg::Ty(ty) => ty.display(db),
-                        Arg::Lambda { .. } => "lambda".to_owned(),
-                        Arg::MethodRef { .. } => base_db::tr!("方法引用", "method reference"),
-                    })
-                    .collect();
-                self.diagnostic(
-                    key.unwrap_or_else(|| arg_list.syntax().text_range()),
-                    InferDiagnosticKind::ArgumentMismatch {
-                        name: name.clone(),
-                        args: shown.join(", "),
-                    },
-                );
+        if let Some(name) = report_argument_mismatch {
+            if let Some(call) = &resolved {
+                // Lombok 生成的方法（以及合成类里的方法）签名可能不完整：选中的是它们时不报。
+                // 隐式的无参构造器也是 SYNTHETIC，但不算 Lombok 的。
+                let lombok_generated = method_flags(self, call.method)
+                    .contains(Modifiers::SYNTHETIC)
+                    && class_may_have_lombok_members(self.db, call.method.class);
+                if !call.applicable
+                    && !lombok_generated
+                    && !lambda_reported
+                    && self.inapplicable_is_certain(&candidates, &args, &arg_exprs, &call_receiver)
+                {
+                    let shown: Vec<String> = args
+                        .iter()
+                        .map(|arg| match arg {
+                            Arg::Ty(ty) => ty.display(db),
+                            Arg::Lambda { .. } => "lambda".to_owned(),
+                            Arg::MethodRef { .. } => {
+                                base_db::tr!("方法引用", "method reference")
+                            }
+                        })
+                        .collect();
+                    self.diagnostic(
+                        key.unwrap_or_else(|| arg_list.syntax().text_range()),
+                        InferDiagnosticKind::ArgumentMismatch {
+                            name,
+                            args: shown.join(", "),
+                        },
+                    );
+                }
             }
         }
         let throws = resolved
