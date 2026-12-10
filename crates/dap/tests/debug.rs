@@ -2,10 +2,15 @@
 //! 找不到带 javac 的 JDK 时跳过。
 
 use std::{
-    io::{BufRead, BufReader},
+    collections::VecDeque,
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+    },
     thread::JoinHandle,
     time::Duration,
 };
@@ -2385,6 +2390,150 @@ fn step_filters_reject_invalid_patterns() {
     client.finish();
 }
 
+/// JDWP 包头长度：`length:u32 id:u32 flags:u8 commandSet:u8 command:u8`
+const JDWP_HEADER_LEN: usize = 11;
+
+/// 转发 JDWP 的本地代理：适配器连它，它连目标 JVM。可以扣住目标发来的复合事件包，
+/// 由测试决定什么时候按顺序放行，用来复现“事件在 continue 之后才送到适配器”的时序。
+struct JdwpProxy {
+    port: u16,
+    hold: Arc<AtomicBool>,
+    /// 每扣住一个包发一条：是不是异常事件
+    arrivals: Receiver<bool>,
+    /// 放行全部扣住的包
+    releases: Sender<()>,
+}
+
+impl JdwpProxy {
+    fn start(jvm_port: u16) -> JdwpProxy {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hold = Arc::new(AtomicBool::new(false));
+        let (arrivals_tx, arrivals) = crossbeam_channel::unbounded();
+        let (releases, releases_rx) = crossbeam_channel::unbounded();
+        let hold_flag = Arc::clone(&hold);
+        std::thread::spawn(move || {
+            let Ok((adapter, _)) = listener.accept() else {
+                return;
+            };
+            let Ok(jvm) = TcpStream::connect(("127.0.0.1", jvm_port)) else {
+                return;
+            };
+            let (Ok(adapter_read), Ok(jvm_write)) = (adapter.try_clone(), jvm.try_clone()) else {
+                return;
+            };
+            // 适配器 → JVM 原样转发
+            std::thread::spawn(move || {
+                let mut from = adapter_read;
+                let mut to = jvm_write;
+                let _ = std::io::copy(&mut from, &mut to);
+            });
+            forward_events(jvm, adapter, hold_flag, arrivals_tx, releases_rx);
+        });
+        JdwpProxy {
+            port,
+            hold,
+            arrivals,
+            releases,
+        }
+    }
+
+    fn hold(&self) {
+        self.hold.store(true, Ordering::SeqCst);
+    }
+
+    /// 等下一个被扣住的异常事件包。
+    fn wait_exception(&self) {
+        while let Ok(exception) = self.arrivals.recv_timeout(TIMEOUT) {
+            if exception {
+                return;
+            }
+        }
+        panic!("没有等到被扣住的异常事件");
+    }
+
+    fn release_all(&self) {
+        self.hold.store(false, Ordering::SeqCst);
+        self.releases.send(()).unwrap();
+    }
+}
+
+fn read_jdwp_packet(reader: &mut impl Read) -> std::io::Result<Vec<u8>> {
+    let mut header = [0u8; JDWP_HEADER_LEN];
+    reader.read_exact(&mut header)?;
+    let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+    if !(JDWP_HEADER_LEN..=64 * 1024 * 1024).contains(&len) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "JDWP 包长度不对",
+        ));
+    }
+    let mut packet = vec![0; len];
+    packet[..JDWP_HEADER_LEN].copy_from_slice(&header);
+    reader.read_exact(&mut packet[JDWP_HEADER_LEN..])?;
+    Ok(packet)
+}
+
+/// 目标发来的复合事件（`Event.Composite`，命令集 64、命令 100）。
+fn is_event_composite(packet: &[u8]) -> bool {
+    packet[8] & 0x80 == 0 && packet[9] == 64 && packet[10] == 100
+}
+
+/// 复合事件里的第一个事件是异常。测试用的事件集每个只有一种事件。
+fn is_exception_composite(packet: &[u8]) -> bool {
+    // suspendPolicy u8、事件数 i32，然后是第一个事件的 kind
+    packet.get(JDWP_HEADER_LEN + 5) == Some(&4)
+}
+
+fn forward_events(
+    jvm: TcpStream,
+    mut adapter: TcpStream,
+    hold: Arc<AtomicBool>,
+    arrivals: Sender<bool>,
+    releases: Receiver<()>,
+) {
+    let mut reader = BufReader::new(jvm);
+    // 握手不是 JDWP 包：原样转给适配器
+    let mut handshake = [0u8; 14];
+    if reader.read_exact(&mut handshake).is_err() || adapter.write_all(&handshake).is_err() {
+        return;
+    }
+    let (packets_tx, packets) = crossbeam_channel::unbounded();
+    std::thread::spawn(move || {
+        while let Ok(packet) = read_jdwp_packet(&mut reader) {
+            if packets_tx.send(packet).is_err() {
+                break;
+            }
+        }
+    });
+    let mut held: VecDeque<Vec<u8>> = VecDeque::new();
+    'forward: loop {
+        crossbeam_channel::select! {
+            recv(packets) -> packet => {
+                let Ok(packet) = packet else { break 'forward };
+                if is_event_composite(&packet) && (hold.load(Ordering::SeqCst) || !held.is_empty()) {
+                    arrivals.send(is_exception_composite(&packet)).ok();
+                    held.push_back(packet);
+                } else if adapter.write_all(&packet).is_err() {
+                    break 'forward;
+                }
+            }
+            recv(releases) -> release => {
+                if release.is_err() {
+                    break 'forward;
+                }
+                while let Some(packet) = held.pop_front() {
+                    if adapter.write_all(&packet).is_err() {
+                        break 'forward;
+                    }
+                }
+            }
+        }
+    }
+    // JVM 那边的连接断了：让适配器也读到 EOF，否则它不知道目标已经退出
+    let _ = adapter.shutdown(std::net::Shutdown::Both);
+}
+
 const EXCEPTION_FILTER_JAVA: &str = r#"package demo;
 
 public class ExceptionFilter {
@@ -2636,6 +2785,95 @@ fn changing_exception_filters_follows_the_new_filters() {
     assert_eq!(info["breakMode"], json!("unhandled"), "{info}");
     client.request("continue", json!({"threadId": thread}));
     client.wait_event("terminated");
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+const EXCEPTION_RACE_JAVA: &str = r#"package demo;
+
+public class ExceptionRace {
+    static class First extends RuntimeException {
+        First(String msg) { super(msg); }
+    }
+
+    static class Second extends RuntimeException {
+        Second(String msg) { super(msg); }
+    }
+
+    public static void main(String[] args) {
+        try {
+            throw new First("first");
+        } catch (First ignored) {}
+        try {
+            throw new Second("second");
+        } catch (Second ignored) {}
+        System.out.println("done");
+    }
+}
+"#;
+
+/// 换掉的异常请求已经发出的事件，在 `continue` 取消了它的挂起之后才送到适配器：线程这时可能
+/// 被之后的异常 B 挂起，不能再把 A 按 B 的位置报出来（#180）。
+#[test]
+fn replaced_exception_event_does_not_stop_at_a_later_exception() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("exception-race");
+    let source = dir.join("src/demo/ExceptionRace.java");
+    write(&source, EXCEPTION_RACE_JAVA);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+
+    let (mut child, port) = spawn_suspended(&jdk, &out, "demo.ExceptionRace");
+    let proxy = JdwpProxy::start(port);
+    let mut client = Client::start();
+    client.request(
+        "attach",
+        json!({
+            "hostName": "127.0.0.1",
+            "port": proxy.port,
+            "projectRoot": dir,
+        }),
+    );
+    client.wait_event("initialized");
+    client.request("setExceptionBreakpoints", json!({ "filters": ["caught"] }));
+    proxy.hold();
+    client.request("configurationDone", json!({}));
+
+    // 第一个异常 A 的事件扣在代理里，还没有报给客户端
+    proxy.wait_exception();
+    // 换过滤器：A 的请求被换掉
+    client.request(
+        "setExceptionBreakpoints",
+        json!({ "filters": ["caught", "uncaught"] }),
+    );
+    let threads = client.request("threads", json!({}));
+    let thread = threads["threads"][0]["id"].as_i64().unwrap();
+    // 继续运行：A 的挂起被这次恢复抵掉，之后抛出第二个异常 B，B 又挂起线程
+    client.request("continue", json!({ "threadId": thread }));
+    proxy.wait_exception();
+    // 先放 A、再放 B
+    proxy.release_all();
+
+    // 只报 B：A 的挂起已经不在了
+    let body = client.wait_event("stopped");
+    assert_eq!(body["reason"], json!("exception"), "{body}");
+    // 第一个 stopped 必须是 B 自己的：不能是 A 的事件带着 B 的位置
+    assert!(
+        body["description"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Second"),
+        "{body}"
+    );
+    let thread = body["threadId"].as_i64().unwrap();
+    let info = client.request("exceptionInfo", json!({ "threadId": thread }));
+    assert_eq!(info["description"], json!("second"), "{info}");
+    let (_, name, line, _) = client.top_frame(thread);
+    assert_eq!((name.as_str(), line), ("ExceptionRace.main", 17));
+    client.request("continue", json!({ "threadId": thread }));
+    client.wait_event("terminated");
+    child.kill().ok();
+    child.wait().ok();
     client.finish();
     std::fs::remove_dir_all(&dir).ok();
 }
