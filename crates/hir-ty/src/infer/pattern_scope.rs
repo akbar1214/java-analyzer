@@ -38,6 +38,19 @@ pub(super) fn pattern_scopes(body: &SyntaxNode) -> PatternScopes {
             }
         }
     }
+    // switch 标签里的模式变量只在它所在的分支里有效（JLS §6.3.1）：旧式 `case X:` 的各组
+    // 语句共用一个块作用域，但不同组的模式变量互不可见。
+    for label in body.descendants().filter_map(ast::SwitchLabel::cast) {
+        let Some(case) = label.syntax().ancestors().find_map(ast::SwitchCase::cast) else {
+            continue;
+        };
+        let region = case.syntax().text_range();
+        for pattern in label.patterns() {
+            for name in pattern_names(&pattern) {
+                scopes.entry(name).or_default().push(region);
+            }
+        }
+    }
     if scopes.is_empty() {
         return scopes;
     }
@@ -230,8 +243,8 @@ fn rest_after(stmt: &SyntaxNode) -> TextRange {
 }
 
 /// 语句能否正常结束（JLS §14.22）：`Some(false)` 表示一定不能（`return`、`throw` …），
-/// `None` 表示这里判断不了。
-fn can_complete_normally(stmt: &ast::Stmt) -> Option<bool> {
+/// `None` 表示这里判断不了。lambda 体的值兼容性也用它。
+pub(super) fn can_complete_normally(stmt: &ast::Stmt) -> Option<bool> {
     match stmt {
         ast::Stmt::ReturnStmt(_)
         | ast::Stmt::ThrowStmt(_)
