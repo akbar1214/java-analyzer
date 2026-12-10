@@ -1274,19 +1274,34 @@ fn import_diagnostics(
     let mut single_type: FxHashMap<String, String> = FxHashMap::default();
 
     let graph = hir::module_graph(db);
-    let access = module_access::ModuleAccess::for_file(db, file, &graph);
+    let access = module_access::module_access(db, file);
     for import in cu.imports() {
         let Some(name) = import.name() else { continue };
-        // 模块导入：模块不存在时报错（类路径上一个模块也没有时说明没找到 JDK，不报）；不提示"未使用"
+        // 模块导入：模块不存在、或者当前模块没有读取它时报错（类路径上一个模块也没有时说明没找到
+        // JDK，不报）；不提示"未使用"
         if import.is_module() {
-            if graph.get(&name.text()).is_none() && !graph.is_empty() {
+            let module = name.text();
+            if graph.get(&module).is_none() && !graph.is_empty() {
                 out.push(Diagnostic {
                     range: name.syntax().text_range(),
-                    message: base_db::tr!("找不到模块 `{}`", "Module `{}` not found", name.text()),
+                    message: base_db::tr!("找不到模块 `{}`", "Module `{}` not found", module),
                     severity: Severity::Error,
                     code: DiagnosticCode::UnresolvedImport,
                     unused: false,
                 });
+            } else if !graph.is_empty() {
+                if let Some(message) = access
+                    .as_ref()
+                    .and_then(|access| access.check_module_import(&module))
+                {
+                    out.push(Diagnostic {
+                        range: name.syntax().text_range(),
+                        message,
+                        severity: Severity::Error,
+                        code: DiagnosticCode::UnresolvedImport,
+                        unused: false,
+                    });
+                }
             }
             continue;
         }
@@ -1420,6 +1435,113 @@ fn import_diagnostics(
             });
         }
     }
+}
+
+/// 命名模块里，声明和表达式里提到的类型也必须在读得到、并且导出了的包里（JLS §7.7）。
+///
+/// 处理 [`ast::ClassType`]（字段 / 形参 / 类型实参 / 强制转换 / extends / implements / throws /
+/// catch / 记录组件等所有写类型的位置）、注解类型和 lambda 的目标函数式接口。import 行由
+/// [`import_diagnostics`] 负责，这里跳过。只在没有语法错误时调用。
+fn module_type_visibility_diagnostics(db: &dyn Db, file: SourceFile, out: &mut Vec<Diagnostic>) {
+    let Some(access) = module_access::module_access(db, file) else {
+        return;
+    };
+    let graph = hir::module_graph(db);
+    let sema = Semantics::new(db);
+    let root = base_db::parse(db, file).syntax_node();
+    // 同一个成员里已经写出来的类型：那里已经报过，lambda 的目标类型不再重复报。javac 也只在
+    // 目标类型没写出来时（`api.setFn(x -> x)`）报 `Fn is not visible`。
+    let mut mentioned: FxHashSet<(TextRange, hir::ClassId)> = FxHashSet::default();
+    let mut lambdas: Vec<(ast::LambdaExpr, TextRange)> = Vec::new();
+    for node in root.descendants() {
+        if node
+            .ancestors()
+            .any(|ancestor| ancestor.kind() == SyntaxKind::IMPORT_DECL)
+        {
+            continue;
+        }
+        if let Some(class_ty) = ast::ClassType::cast(node.clone()) {
+            // 限定名逐段展开成嵌套的 ClassType，只看最外层：类型实参是独立的节点
+            if node
+                .parent()
+                .is_some_and(|parent| parent.kind() == SyntaxKind::CLASS_TYPE)
+            {
+                continue;
+            }
+            let ty = sema.resolve_type(file, &ast::Type::ClassType(class_ty.clone()));
+            let hir::Ty::Class(class, _) = ty else {
+                continue;
+            };
+            mentioned.insert((member_range(&node), class));
+            if let Some(message) = access.check_class(db, &graph, class) {
+                out.push(Diagnostic {
+                    range: class_ty.syntax().text_range(),
+                    message,
+                    severity: Severity::Error,
+                    code: DiagnosticCode::InaccessibleMember,
+                    unused: false,
+                });
+            }
+        } else if let Some(annotation) = ast::Annotation::cast(node.clone()) {
+            let Some(name) = annotation.name() else {
+                continue;
+            };
+            let scope = sema.type_scope(file, annotation.syntax());
+            let Some(hir::TypeNs::Class(class)) =
+                hir::resolve_type_path(db, &scope, &name.segments())
+            else {
+                continue;
+            };
+            mentioned.insert((member_range(&node), class));
+            if let Some(message) = access.check_class(db, &graph, class) {
+                out.push(Diagnostic {
+                    range: name.syntax().text_range(),
+                    message,
+                    severity: Severity::Error,
+                    code: DiagnosticCode::InaccessibleMember,
+                    unused: false,
+                });
+            }
+        } else if let Some(lambda) = ast::LambdaExpr::cast(node.clone()) {
+            lambdas.push((lambda, member_range(&node)));
+        }
+    }
+    // lambda 的目标函数式接口：写在别处的目标类型已经报过时不重复
+    for (lambda, member) in lambdas {
+        let expr = ast::Expr::LambdaExpr(lambda.clone());
+        let Some(hir::Ty::Class(class, _)) = sema.type_of_expr(file, &expr) else {
+            continue;
+        };
+        if mentioned.contains(&(member, class)) {
+            continue;
+        }
+        if let Some(message) = access.check_class(db, &graph, class) {
+            out.push(Diagnostic {
+                range: lambda.syntax().text_range(),
+                message,
+                severity: Severity::Error,
+                code: DiagnosticCode::InaccessibleMember,
+                unused: false,
+            });
+        }
+    }
+}
+
+/// 节点所在的成员声明（方法、构造器、字段、枚举常量、初始化块）的范围；不在这样的成员里时
+/// 用节点自己的范围。用来把同一个成员里写出来的类型归到一起。
+fn member_range(node: &SyntaxNode) -> TextRange {
+    node.ancestors()
+        .find(|ancestor| {
+            matches!(
+                ancestor.kind(),
+                SyntaxKind::METHOD_DECL
+                    | SyntaxKind::CONSTRUCTOR_DECL
+                    | SyntaxKind::FIELD_DECL
+                    | SyntaxKind::ENUM_CONSTANT
+                    | SyntaxKind::INITIALIZER_BLOCK
+            )
+        })
+        .map_or_else(|| node.text_range(), |member| member.text_range())
 }
 
 /// 单个静态导入 `import static Type.member;` 的成员检查：成员必须存在，并且至少有一个
@@ -1948,6 +2070,11 @@ fn compute_diagnostics(
         timing::timed("import_diagnostics", || {
             import_diagnostics(db, file, config, &mut res)
         });
+        if syntax_ok {
+            timing::timed("module_type_visibility", || {
+                module_type_visibility_diagnostics(db, file, &mut res)
+            });
+        }
         module_info_diagnostics(db, file, &mut res);
         compact_source_diagnostics(db, file, &mut res);
         duplicate_class::duplicate_class_diagnostics(db, file, &mut res);
@@ -2284,8 +2411,8 @@ mod tests {
     use std::sync::Arc;
 
     use base_db::{
-        salsa::Setter, workspace, FileEntry, FileKind, ModuleData, ModuleId, ProjectGraph,
-        SourceRootKind,
+        salsa::Setter, workspace, Dependency, DependencyTarget, FileEntry, FileKind, ModuleData,
+        ModuleId, ProjectGraph, Scope, SourceRootKind,
     };
     use test_fixture::fixture;
 
@@ -2806,8 +2933,14 @@ class F implements K { public void g() { K.super.g(); } }
             encoding: None,
             transitive_dependencies: false,
         };
+        let count = roots
+            .iter()
+            .map(|(_, module, _)| *module as usize + 1)
+            .max()
+            .unwrap_or(0)
+            .max(2);
         let project = ProjectGraph {
-            modules: vec![module("a"), module("b")],
+            modules: (0..count).map(|i| module(&format!("m{i}"))).collect(),
             ..ProjectGraph::default()
         };
         let db = &mut fx.db;
@@ -2817,6 +2950,23 @@ class F implements K { public void g() { K.super.g(); } }
             all.insert(file_id, entry);
         }
         ws.set_files(db).to(Arc::new(all));
+        ws.set_project(db).to(Arc::new(project));
+    }
+
+    /// 给 [`assign_modules`] 装好的工程模块加依赖（模块 -> 依赖的模块）。名字解析看的是工程
+    /// 模型的依赖；`module-info.java` 的 `requires` 只影响模块可见性检查。
+    fn assign_module_dependencies(fx: &mut test_fixture::Fixture, deps: &[(u32, u32)]) {
+        let db = &mut fx.db;
+        let ws = workspace(db);
+        let mut project = (**ws.project(db)).clone();
+        for (module, dependency) in deps {
+            project.modules[*module as usize]
+                .dependencies
+                .push(Dependency {
+                    target: DependencyTarget::Module(ModuleId(*dependency)),
+                    scope: Scope::Compile,
+                });
+        }
         ws.set_project(db).to(Arc::new(project));
     }
 
@@ -2897,6 +3047,301 @@ class F implements K { public void g() { K.super.g(); } }
                 (d.code, source[range].to_owned())
             })
             .collect()
+    }
+
+    /// 多文件模块 fixture：按 `roots`（路径 -> 工程模块）和 `deps`（模块 -> 依赖的模块）装好
+    /// 文件，检查 `path` 文件的诊断。
+    fn check_path_in_modules(
+        text: &str,
+        roots: &[(&str, u32)],
+        deps: &[(u32, u32)],
+        path: &str,
+    ) -> Vec<(DiagnosticCode, String)> {
+        let mut fx = fixture(text);
+        let roots: Vec<(&str, u32, SourceRootKind)> = roots
+            .iter()
+            .map(|(path, module)| (*path, *module, SourceRootKind::Main))
+            .collect();
+        assign_modules(&mut fx, &roots);
+        assign_module_dependencies(&mut fx, deps);
+        let file = fx.file_by_path(path).source;
+        let source: &str = file.text(&fx.db);
+        let diags = diagnostics(&fx.db, file, &DiagnosticsConfig::default());
+        assert_eq!(
+            diags,
+            whole_file_diagnostics(&fx.db, file, &DiagnosticsConfig::default())
+        );
+        diags
+            .into_iter()
+            .map(|d| {
+                let range = usize::from(d.range.start())..usize::from(d.range.end());
+                (d.code, source[range].to_owned())
+            })
+            .collect()
+    }
+
+    /// 模块可见性不止在 import 上检查：字段类型、形参（含类型实参）、强制转换、extends、
+    /// implements、注解和 lambda 的目标接口都要在可读且导出的包里（#537）。
+    #[test]
+    fn module_visibility_outside_imports() {
+        let text = r#"
+//- /app/src/main/java/module-info.java
+module m.app {
+    requires m.core;
+}
+//- /app/src/main/java/app/Main.java
+package app;
+
+@core.internal.Ann
+public class Main {
+    other.api.T t = null;
+    void f(java.util.List<other.api.T> p) { p.get(0); }
+    int g() { Object o = (other.api.T) null; return o == null ? 1 : 2; }
+    int h(core.api.Api api) { api.setFn(x -> x + 1); return 1; }
+}
+//- /app/src/main/java/app/Sub.java
+package app;
+
+public class Sub extends other.api.Nx { }
+//- /app/src/main/java/app/Intf.java
+package app;
+
+public class Intf implements other.api.Itf {
+    public int m() { return 1; }
+}
+//- /app/src/main/java/app/Imported.java
+package app;
+
+import other.api.Nx;
+
+public class Imported { }
+//- /core/src/main/java/module-info.java
+module m.core {
+    exports core.api;
+}
+//- /core/src/main/java/core/api/Api.java
+package core.api;
+
+public class Api {
+    public void setFn(core.internal.Fn f) { }
+}
+//- /core/src/main/java/core/internal/Fn.java
+package core.internal;
+
+public interface Fn {
+    int f(int x);
+}
+//- /core/src/main/java/core/internal/Ann.java
+package core.internal;
+
+import java.lang.annotation.ElementType;
+import java.lang.annotation.Target;
+
+@Target(ElementType.TYPE)
+public @interface Ann { }
+//- /other/src/main/java/module-info.java
+module m.other {
+    exports other.api;
+}
+//- /other/src/main/java/other/api/T.java
+package other.api;
+
+public class T { }
+//- /other/src/main/java/other/api/Nx.java
+package other.api;
+
+public class Nx { }
+//- /other/src/main/java/other/api/Itf.java
+package other.api;
+
+public interface Itf {
+    int m();
+}
+"#;
+        let roots = [
+            ("/app/src/main/java/module-info.java", 0),
+            ("/app/src/main/java/app/Main.java", 0),
+            ("/app/src/main/java/app/Sub.java", 0),
+            ("/app/src/main/java/app/Intf.java", 0),
+            ("/app/src/main/java/app/Imported.java", 0),
+            ("/core/src/main/java/module-info.java", 1),
+            ("/core/src/main/java/core/api/Api.java", 1),
+            ("/core/src/main/java/core/internal/Fn.java", 1),
+            ("/core/src/main/java/core/internal/Ann.java", 1),
+            ("/other/src/main/java/module-info.java", 2),
+            ("/other/src/main/java/other/api/T.java", 2),
+            ("/other/src/main/java/other/api/Nx.java", 2),
+            ("/other/src/main/java/other/api/Itf.java", 2),
+        ];
+        let inaccessible = |path: &str| -> Vec<String> {
+            check_path_in_modules(text, &roots, &[(0, 1), (0, 2)], path)
+                .into_iter()
+                .filter(|(code, _)| *code == DiagnosticCode::InaccessibleMember)
+                .map(|(_, text)| text)
+                .collect()
+        };
+        // 七种位置：注解、字段类型、形参里的类型实参、强制转换、lambda 的目标接口、extends、implements
+        assert_eq!(
+            inaccessible("/app/src/main/java/app/Main.java"),
+            [
+                "core.internal.Ann",
+                "other.api.T",
+                "other.api.T",
+                "other.api.T",
+                "x -> x + 1",
+            ]
+        );
+        assert_eq!(
+            inaccessible("/app/src/main/java/app/Sub.java"),
+            ["other.api.Nx"]
+        );
+        assert_eq!(
+            inaccessible("/app/src/main/java/app/Intf.java"),
+            ["other.api.Itf"]
+        );
+        // import 行由 import 检查负责，类型检查不再重复
+        let imported = check_path_in_modules(
+            text,
+            &roots,
+            &[(0, 1), (0, 2)],
+            "/app/src/main/java/app/Imported.java",
+        );
+        let inaccessible_imports: Vec<&String> = imported
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InaccessibleMember)
+            .map(|(_, text)| text)
+            .collect();
+        assert_eq!(inaccessible_imports, ["other.api.Nx"], "{imported:?}");
+    }
+
+    /// 可读且导出的包、java.base、本模块里的类型不报；import 行的检查保持不变。
+    #[test]
+    fn module_visibility_accepted_forms() {
+        let text = r#"
+//- /app/src/main/java/module-info.java
+module m.app {
+    requires m.core;
+    requires m.other;
+}
+//- /app/src/main/java/app/Main.java
+package app;
+
+import other.api.T;
+import core.api.Api;
+
+public class Main {
+    T t;
+    Api api;
+    Local local;
+    java.util.List<String> list;
+    Runnable runnable = () -> { };
+    void f() { api.setFn(x -> x + 1); }
+}
+//- /app/src/main/java/app/Local.java
+package app;
+
+public class Local { }
+//- /core/src/main/java/module-info.java
+module m.core {
+    exports core.api;
+}
+//- /core/src/main/java/core/api/Api.java
+package core.api;
+
+public class Api {
+    public void setFn(core.api.Fn f) { }
+}
+//- /core/src/main/java/core/api/Fn.java
+package core.api;
+
+public interface Fn {
+    int f(int x);
+}
+//- /core/src/main/java/core/internal/Fn.java
+package core.internal;
+
+public interface Fn {
+    int f(int x);
+}
+//- /other/src/main/java/module-info.java
+module m.other {
+    exports other.api;
+}
+//- /other/src/main/java/other/api/T.java
+package other.api;
+
+public class T { }
+"#;
+        let roots = [
+            ("/app/src/main/java/module-info.java", 0),
+            ("/app/src/main/java/app/Main.java", 0),
+            ("/app/src/main/java/app/Local.java", 0),
+            ("/core/src/main/java/module-info.java", 1),
+            ("/core/src/main/java/core/api/Api.java", 1),
+            ("/core/src/main/java/core/api/Fn.java", 1),
+            ("/core/src/main/java/core/internal/Fn.java", 1),
+            ("/other/src/main/java/module-info.java", 2),
+            ("/other/src/main/java/other/api/T.java", 2),
+        ];
+        let diags = check_path_in_modules(
+            text,
+            &roots,
+            &[(0, 1), (0, 2)],
+            "/app/src/main/java/app/Main.java",
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    /// `import module M;` 要求当前模块读取 M（#538）。
+    #[test]
+    fn module_import_requires_readability() {
+        let text = r#"
+//- /app/src/main/java/module-info.java
+module m.app {
+}
+//- /app/src/main/java/app/Main.java
+package app;
+
+import module m.other;
+import module java.base;
+
+public class Main { }
+//- /other/src/main/java/module-info.java
+module m.other {
+    exports other.api;
+}
+//- /other/src/main/java/other/api/T.java
+package other.api;
+
+public class T { }
+//- /java-base/module-info.java
+module java.base {
+    exports java.util;
+}
+"#;
+        let roots = [
+            ("/app/src/main/java/module-info.java", 0),
+            ("/app/src/main/java/app/Main.java", 0),
+            ("/other/src/main/java/module-info.java", 1),
+            ("/other/src/main/java/other/api/T.java", 1),
+            ("/java-base/module-info.java", 2),
+        ];
+        let diags =
+            check_path_in_modules(text, &roots, &[(0, 1)], "/app/src/main/java/app/Main.java");
+        assert_eq!(
+            diags,
+            [(DiagnosticCode::UnresolvedImport, "m.other".to_owned())],
+            "{diags:?}"
+        );
+
+        // requires 之后同一个 import 是合法的
+        let text = text.replace(
+            "module m.app {\n}",
+            "module m.app {\n    requires m.other;\n}",
+        );
+        let diags =
+            check_path_in_modules(&text, &roots, &[(0, 1)], "/app/src/main/java/app/Main.java");
+        assert!(diags.is_empty(), "{diags:?}");
     }
 
     /// 同一个类体里直接声明两个同名字段，javac 报 `already.defined`；嵌套类、匿名类和
@@ -10442,6 +10887,128 @@ public class Main {
         assert!(mismatches.is_empty(), "{diags:?}");
     }
 
+    /// #110：构造器重载决议只在调用点可访问的构造器里选（JLS 15.9.3 / 15.12.2.1）。
+    /// 别的顶层类的私有构造器即使形参更具体也不能被选中；`super(...)` 同样如此。
+    #[test]
+    fn constructor_resolution_skips_inaccessible_overloads() {
+        let text = r#"
+class C {
+    private C(String s) {}
+    public C(Object o) {}
+}
+class Sub extends C {
+    Sub() { super("x"); }
+}
+class D {
+    private D(int i) {}
+    public D(long l) {}
+}
+class V {
+    private V() {}
+    public V(int... xs) {}
+}
+class Use {
+    Object a = new C("x");
+    Object b = new D(1);
+    Object c = new V();
+}
+"#;
+        let diags = check(text);
+        assert!(diags.is_empty(), "{diags:?}");
+
+        let fx = fixture(text);
+        let file = fx.file().source;
+        let sema = hir::Semantics::new(&fx.db);
+        let root = base_db::parse(&fx.db, file).syntax_node();
+        // 声明里的构造器：按类和形参声明文本找
+        let declared = |class: &str, param: &str| -> hir::Definition {
+            let decl = root
+                .descendants()
+                .filter_map(ast::ConstructorDecl::cast)
+                .find(|ctor| {
+                    ctor.name().is_some_and(|name| name.text() == class)
+                        && ctor
+                            .param_list()
+                            .is_some_and(|list| list.params().any(|p| p.syntax().text() == param))
+                })
+                .unwrap_or_else(|| panic!("没有 {class}({param})"));
+            hir::Definition::Method(
+                sema.method_of_decl(file, decl.syntax())
+                    .unwrap_or_else(|| panic!("{class}({param}) 不是方法声明")),
+            )
+        };
+        // `new C("x")` 里类名引用的解析结果
+        let selected = |class: &str| -> hir::Definition {
+            let new = root
+                .descendants()
+                .filter_map(ast::NewExpr::cast)
+                .find(|new| {
+                    matches!(new.ty(), Some(ast::Type::ClassType(ty)) if ty
+                        .name_ref()
+                        .is_some_and(|name| name.text() == class))
+                })
+                .unwrap_or_else(|| panic!("没有 new {class}"));
+            let Some(ast::Type::ClassType(ty)) = new.ty() else {
+                panic!("不是类类型");
+            };
+            let name = ty.name_ref().expect("类名");
+            sema.classify_name_ref(file, &name)
+                .unwrap_or_else(|| panic!("new {class} 没有解析结果"))
+        };
+
+        assert_eq!(selected("C"), declared("C", "Object o"));
+        assert_eq!(selected("D"), declared("D", "long l"));
+        assert_eq!(selected("V"), declared("V", "int... xs"));
+
+        let super_call = root
+            .descendants()
+            .filter_map(ast::ExplicitConstructorCall::cast)
+            .find(ast::ExplicitConstructorCall::is_super)
+            .expect("没有 super(...)");
+        let target = super_call.target().expect("super 目标");
+        assert_eq!(
+            sema.explicit_constructor_target(file, target.syntax()),
+            Some(declared("C", "Object o"))
+        );
+    }
+
+    /// #150：`var e = new BEnt<>(...)` 里只被自引用上界（`P extends Prop<P>`）约束的类型参数
+    /// 不能留成未知：后面的泛型调用要按 `BEnt<Person, ?>` 推出 `Person` 而不是 `Object`。
+    #[test]
+    fn self_referential_diamond_parameter_is_bounded() {
+        let text = r#"
+interface Prop<P extends Prop<P>> {}
+interface Ent<T, P extends Prop<P>> {}
+class TI<S> { static <S> TI<S> of(Class<S> c) { return null; } }
+class BEnt<T, P extends Prop<P>> implements Ent<T, P> { BEnt(TI<T> t) {} }
+class Person { String name; }
+interface Inst { <T, E extends Ent<? extends T, P>, P extends Prop<P>> T create(E e); }
+
+class Use {
+    String f(Inst i) {
+        var e = new BEnt<>(TI.of(Person.class));
+        return i.create(e).name;
+    }
+}
+"#;
+        let diags = check(text);
+        assert!(diags.is_empty(), "{diags:?}");
+
+        let fx = fixture(text);
+        let file = fx.file().source;
+        let sema = hir::Semantics::new(&fx.db);
+        let root = base_db::parse(&fx.db, file).syntax_node();
+        let create = root
+            .descendants()
+            .filter_map(ast::MethodCall::cast)
+            .find(|call| call.name_ref().is_some_and(|name| name.text() == "create"))
+            .expect("没有 i.create(e)");
+        let ty = sema
+            .type_of_expr(file, &ast::Expr::MethodCall(create))
+            .expect("i.create(e) 没有类型");
+        assert_eq!(ty.display(&fx.db).to_string(), "Person");
+    }
+
     /// `Consumer<?>` 交给 `Consumer<? super K1>`（`K1` 是被调用方法还没推断的类型变量）：
     /// JLS 18.2.3 由 `CAP#1 <: ? super K1` 得到 `K1 <: CAP#1`，取 `K1 = CAP#1` 就适用。javac 编译通过。
     /// 只看和类型、重载决议有关的诊断，忽略未使用变量之类的风格提示。
@@ -10935,6 +11502,123 @@ public class Custom {
             ],
             "{errors:?}"
         );
+    }
+
+    /// 只 import 了 Lombok、没有 Lombok 注解的文件照常报无法解析的成员和实参不匹配（#106）。
+    #[test]
+    fn lombok_import_only_does_not_suppress_unrelated_checks() {
+        let diags = check(
+            r#"
+//- /app/Main.java
+package app;
+import lombok.Getter;
+class Main {
+    String helper(int x) { return "" + x; }
+    void run() {
+        Class<?> marker = Getter.class;
+        System.out.println(marker);
+        "abc".noSuchMethod();
+        helper(1, 2);
+        new Other().noSuch2();
+    }
+}
+//- /app/Other.java
+package app;
+class Other {}
+//- /lombok/Getter.java
+package lombok;
+public @interface Getter {}
+"#,
+        );
+        assert_eq!(
+            diags,
+            [
+                (DiagnosticCode::UnresolvedMethod, "noSuchMethod".to_owned()),
+                (DiagnosticCode::ArgumentMismatch, "helper".to_owned()),
+                (DiagnosticCode::UnresolvedMethod, "noSuch2".to_owned()),
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// Lombok 注解的类（简单名通过 import 解析）里，生成成员的查找仍然保持安静；
+    /// 但成员访问的接收者是别的类时照常检查。
+    #[test]
+    fn lombok_annotated_class_keeps_member_suppression() {
+        let diags = check(
+            r#"
+//- /app/User.java
+package app;
+import lombok.*;
+import lombok.extern.slf4j.Slf4j;
+@Data
+@Slf4j
+class User {
+    private int age;
+    String helper(int x) { return "" + x; }
+    int run() {
+        log.info("x");
+        setAge(1);
+        int a = getAge();
+        unmodelledLombokMember();
+        "abc".noSuchMethod();
+        helper(1, 2);
+        setAge("not an int");
+        return a + hashCode() + toString().length() + (equals(this) ? 1 : 0);
+    }
+}
+//- /lombok/Data.java
+package lombok;
+public @interface Data {}
+//- /lombok/extern/slf4j/Slf4j.java
+package lombok.extern.slf4j;
+public @interface Slf4j {}
+//- /org/slf4j/Logger.java
+package org.slf4j;
+public interface Logger { void info(String message); }
+"#,
+        );
+        assert_eq!(
+            diags,
+            [
+                (DiagnosticCode::UnresolvedMethod, "noSuchMethod".to_owned()),
+                (DiagnosticCode::ArgumentMismatch, "helper".to_owned()),
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// `@ExtensionMethod` 给任意接收者类型加方法：带它的类（以及嵌套在里面的类）里不报找不到成员。
+    #[test]
+    fn lombok_extension_method_keeps_member_suppression() {
+        let diags = check(
+            r#"
+//- /app/Main.java
+package app;
+import lombok.experimental.ExtensionMethod;
+@ExtensionMethod(Utils.class)
+class Main {
+    void run() {
+        "a".twice();
+        new Main().generatedExtension();
+    }
+    static class Nested {
+        void run() {
+            "a".twice();
+        }
+    }
+}
+//- /app/Utils.java
+package app;
+class Utils {
+    public static String twice(String s) { return s + s; }
+}
+//- /lombok/experimental/ExtensionMethod.java
+package lombok.experimental;
+public @interface ExtensionMethod { Class<?>[] value() default {}; }
+"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
     }
 
     /// 括号里的 lambda 实参和不带括号的一样：同参数个数的重载不止一个时目标类型不确定，
@@ -12487,6 +13171,135 @@ class Dia {
         );
     }
 
+    /// 包声明和文件在源码根下的目录不一致：IDEA 报，javac 不报。
+    #[test]
+    fn package_declaration_must_match_the_source_root_directory() {
+        let mut fx = fixture(
+            r#"
+//- /app/src/main/java/com/example/Wrong.java
+package com.bbb.demo;
+
+class Wrong {}
+"#,
+        );
+        assign_source_roots(&mut fx, &[("/app/src/main/java", SourceRootKind::Main)]);
+        assert_eq!(
+            check_fixture(fx),
+            [(
+                DiagnosticCode::PackageMismatch,
+                "package com.bbb.demo;".to_owned()
+            )]
+        );
+    }
+
+    /// 目录和包声明一致（包括文件就在源码根下、用默认包）时不报。
+    #[test]
+    fn matching_package_and_default_package_are_clean() {
+        let mut fx = fixture(
+            r#"
+//- /app/src/main/java/com/example/Ok.java
+package com.example;
+
+class Ok {}
+//- /app/src/main/java/Main.java
+class Main {}
+"#,
+        );
+        assign_source_roots(&mut fx, &[("/app/src/main/java", SourceRootKind::Main)]);
+        // check_path 不装工程，这里直接看第一个文件之外的：整个 fixture 一起检查
+        for path in [
+            "/app/src/main/java/com/example/Ok.java",
+            "/app/src/main/java/Main.java",
+        ] {
+            let file = fx.file_by_path(path).source;
+            let diags = diagnostics(&fx.db, file, &DiagnosticsConfig::default());
+            assert!(diags.is_empty(), "{path}: {diags:?}");
+        }
+    }
+
+    /// test 源码根也按它自己的目录检查（同一个相对路径，main 和 test 是两棵树）。
+    #[test]
+    fn package_declaration_is_checked_in_test_source_roots() {
+        let mut fx = fixture(
+            r#"
+//- /app/src/test/java/com/example/WrongTest.java
+package com.bbb.test;
+
+class WrongTest {}
+"#,
+        );
+        assign_source_roots(
+            &mut fx,
+            &[
+                ("/app/src/main/java", SourceRootKind::Main),
+                ("/app/src/test/java", SourceRootKind::Test),
+            ],
+        );
+        assert_eq!(
+            check_fixture(fx),
+            [(
+                DiagnosticCode::PackageMismatch,
+                "package com.bbb.test;".to_owned()
+            )]
+        );
+    }
+
+    /// 生成代码的目录结构不可靠，不检查。
+    #[test]
+    fn generated_source_roots_are_skipped() {
+        let mut fx = fixture(
+            r#"
+//- /app/target/generated-sources/com/example/Gen.java
+package com.bbb.gen;
+
+class Gen {}
+"#,
+        );
+        assign_source_roots(
+            &mut fx,
+            &[("/app/target/generated-sources", SourceRootKind::Generated)],
+        );
+        assert!(check_fixture(fx).is_empty());
+    }
+
+    /// 散落文件（不属于任何源码根）没有目录可核对，相信声明。
+    #[test]
+    fn package_outside_a_source_root_is_not_checked() {
+        let diags = check(
+            r#"
+package com.bbb.demo;
+
+class Main {}
+"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    /// 报文同时给出声明的包和文件实际所在的包。
+    #[test]
+    fn package_mismatch_message_names_both_packages() {
+        let mut fx = fixture(
+            r#"
+//- /app/src/main/java/com/example/Wrong.java
+package com.bbb.demo;
+
+class Wrong {}
+"#,
+        );
+        assign_source_roots(&mut fx, &[("/app/src/main/java", SourceRootKind::Main)]);
+        let file = fx.file().source;
+        let diags = diagnostics(&fx.db, file, &DiagnosticsConfig::default());
+        let message = diags
+            .iter()
+            .find(|d| d.code == DiagnosticCode::PackageMismatch)
+            .map(|d| d.message.as_str())
+            .unwrap_or_else(|| panic!("没有 package-mismatch: {diags:?}"));
+        assert!(
+            message.contains("com.bbb.demo") && message.contains("com.example"),
+            "{message}"
+        );
+    }
+
     /// #406：泛型方法的擦除和继承来的（或同一个类里的）方法相同、又互不覆写时是
     /// name clash（JLS 8.4.8.3）。合法的泛型覆写、按擦除覆写泛型方法不报。
     #[test]
@@ -13161,132 +13974,59 @@ class Main {
         );
     }
 
-    /// 包声明和文件在源码根下的目录不一致：IDEA 报，javac 不报。
     #[test]
-    fn package_declaration_must_match_the_source_root_directory() {
-        let mut fx = fixture(
+    fn lombok_enum_required_args_constructor_with_varargs_overload() {
+        let errors = errors_in_all_files(
             r#"
-//- /app/src/main/java/com/example/Wrong.java
-package com.bbb.demo;
+//- /lombok/Getter.java
+package lombok;
+public @interface Getter {}
+//- /lombok/RequiredArgsConstructor.java
+package lombok;
+public @interface RequiredArgsConstructor {}
+//- /java/util/Set.java
+package java.util;
+public interface Set<E> {}
+//- /java/util/HashSet.java
+package java.util;
+public class HashSet<E> implements Set<E> {}
+//- /java/util/Collections.java
+package java.util;
+public class Collections {
+    public static <T> Set<T> emptySet() { return null; }
+}
+//- /app/Sets.java
+package app;
+import java.util.HashSet;
+public class Sets {
+    public static <E> HashSet<E> newHashSet(E... elements) { return null; }
+}
+//- /app/OrderStatus.java
+package app;
+import lombok.Getter;
+import lombok.RequiredArgsConstructor;
+import java.util.Collections;
+import java.util.Set;
 
-class Wrong {}
-"#,
-        );
-        assign_source_roots(&mut fx, &[("/app/src/main/java", SourceRootKind::Main)]);
-        assert_eq!(
-            check_fixture(fx),
-            [(
-                DiagnosticCode::PackageMismatch,
-                "package com.bbb.demo;".to_owned()
-            )]
-        );
+@Getter
+@RequiredArgsConstructor
+public enum OrderStatus {
+    CREATED(1, "created", 10, 20),
+    AUDIT_PASS(2, "pass");
+    private final Integer code;
+    private final String name;
+    private final Set<Integer> useList;
+
+    OrderStatus(Integer code, String name) {
+        this(code, name, Collections.emptySet());
     }
 
-    /// 目录和包声明一致（包括文件就在源码根下、用默认包）时不报。
-    #[test]
-    fn matching_package_and_default_package_are_clean() {
-        let mut fx = fixture(
-            r#"
-//- /app/src/main/java/com/example/Ok.java
-package com.example;
-
-class Ok {}
-//- /app/src/main/java/Main.java
-class Main {}
-"#,
-        );
-        assign_source_roots(&mut fx, &[("/app/src/main/java", SourceRootKind::Main)]);
-        // check_path 不装工程，这里直接看第一个文件之外的：整个 fixture 一起检查
-        for path in [
-            "/app/src/main/java/com/example/Ok.java",
-            "/app/src/main/java/Main.java",
-        ] {
-            let file = fx.file_by_path(path).source;
-            let diags = diagnostics(&fx.db, file, &DiagnosticsConfig::default());
-            assert!(diags.is_empty(), "{path}: {diags:?}");
-        }
+    OrderStatus(Integer code, String name, Integer... useType) {
+        this(code, name, Sets.newHashSet(useType));
     }
-
-    /// test 源码根也按它自己的目录检查（同一个相对路径，main 和 test 是两棵树）。
-    #[test]
-    fn package_declaration_is_checked_in_test_source_roots() {
-        let mut fx = fixture(
-            r#"
-//- /app/src/test/java/com/example/WrongTest.java
-package com.bbb.test;
-
-class WrongTest {}
+}
 "#,
         );
-        assign_source_roots(
-            &mut fx,
-            &[
-                ("/app/src/main/java", SourceRootKind::Main),
-                ("/app/src/test/java", SourceRootKind::Test),
-            ],
-        );
-        assert_eq!(
-            check_fixture(fx),
-            [(
-                DiagnosticCode::PackageMismatch,
-                "package com.bbb.test;".to_owned()
-            )]
-        );
-    }
-
-    /// 生成代码的目录结构不可靠，不检查。
-    #[test]
-    fn generated_source_roots_are_skipped() {
-        let mut fx = fixture(
-            r#"
-//- /app/target/generated-sources/com/example/Gen.java
-package com.bbb.gen;
-
-class Gen {}
-"#,
-        );
-        assign_source_roots(
-            &mut fx,
-            &[("/app/target/generated-sources", SourceRootKind::Generated)],
-        );
-        assert!(check_fixture(fx).is_empty());
-    }
-
-    /// 散落文件（不属于任何源码根）没有目录可核对，相信声明。
-    #[test]
-    fn package_outside_a_source_root_is_not_checked() {
-        let diags = check(
-            r#"
-package com.bbb.demo;
-
-class Main {}
-"#,
-        );
-        assert!(diags.is_empty(), "{diags:?}");
-    }
-
-    /// 报文同时给出声明的包和文件实际所在的包。
-    #[test]
-    fn package_mismatch_message_names_both_packages() {
-        let mut fx = fixture(
-            r#"
-//- /app/src/main/java/com/example/Wrong.java
-package com.bbb.demo;
-
-class Wrong {}
-"#,
-        );
-        assign_source_roots(&mut fx, &[("/app/src/main/java", SourceRootKind::Main)]);
-        let file = fx.file().source;
-        let diags = diagnostics(&fx.db, file, &DiagnosticsConfig::default());
-        let message = diags
-            .iter()
-            .find(|d| d.code == DiagnosticCode::PackageMismatch)
-            .map(|d| d.message.as_str())
-            .unwrap_or_else(|| panic!("没有 package-mismatch: {diags:?}"));
-        assert!(
-            message.contains("com.bbb.demo") && message.contains("com.example"),
-            "{message}"
-        );
+        assert!(errors.is_empty(), "{errors:?}");
     }
 }
