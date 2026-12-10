@@ -5,7 +5,7 @@
 
 use base_db::{Db, SourceFile};
 use hir::{ClassId, ModuleGraph};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use syntax::{
     ast::{self, AstNode},
     TextRange,
@@ -14,75 +14,235 @@ use syntax::{
 use crate::module_access::ModuleAccess;
 use crate::{Diagnostic, DiagnosticCode, Severity};
 
-/// `module-info.java` 里的模块声明。
+/// `module-info.java` 里的模块声明：`requires` 的模块必须存在、不成环、不重复，
+/// `exports` 的包必须有类（`opens` 不要求，JLS 7.7.2），各指令不能重复，`uses` / `provides` 的类型必须存在并且可读。
 pub(crate) fn module_info_diagnostics(db: &dyn Db, file: SourceFile, out: &mut Vec<Diagnostic>) {
-    if hir::item_tree(db, file).module.is_none() {
+    let is_module_info = file.name(db) == "module-info";
+    if !is_module_info && hir::item_tree(db, file).module.is_none() {
         return;
     }
     let cu = base_db::parse(db, file).tree();
+    let mut report = |range: TextRange, code: DiagnosticCode, message: String| {
+        out.push(Diagnostic {
+            range,
+            message,
+            severity: Severity::Error,
+            code,
+            unused: false,
+        });
+    };
     let Some(module) = cu.module() else {
         return;
     };
+    if is_module_info {
+        // 有模块声明时，同一个文件里不能再有包声明（javac 只在此时报错）
+        if let Some(package) = cu.package() {
+            report(
+                package.syntax().text_range(),
+                DiagnosticCode::SyntaxError,
+                base_db::trs!(
+                    "module-info.java 里不能声明包",
+                    "Package declarations are not allowed in module-info.java"
+                )
+                .to_owned(),
+            );
+        }
+    }
     let Some(body) = module.body() else {
         return;
     };
     let graph = hir::module_graph(db);
     let own = module.name().map(|name| name.text());
-    if let Some(own) = &own {
+    let mut required: FxHashSet<String> = FxHashSet::default();
+    for requires in body.requires() {
+        let Some(name) = requires.name() else {
+            continue;
+        };
+        let text = name.text();
+        // JLS 7.7.1：java.base 不能是 requires static（requires transitive 是合法的）
+        if requires.is_static() && text == "java.base" {
+            let range = requires.static_token().map_or_else(
+                || requires.syntax().text_range(),
+                |token| token.text_range(),
+            );
+            report(
+                range,
+                DiagnosticCode::IllegalModifiers,
+                base_db::tr!(
+                    "这里不允许 `static` 修饰符",
+                    "modifier `static` not allowed here"
+                ),
+            );
+        }
         if !graph.is_empty() {
-            for requires in body.requires() {
-                let Some(name) = requires.name() else {
-                    continue;
-                };
-                let required = name.text();
-                let range = name.syntax().text_range();
-                if graph.get(&required).is_none() {
-                    out.push(Diagnostic {
-                        range,
-                        message: base_db::tr!("找不到模块 `{}`", "Module `{}` not found", required),
-                        severity: Severity::Error,
-                        code: DiagnosticCode::UnresolvedModule,
-                        unused: false,
-                    });
-                } else if reaches(&graph, &required, own) {
-                    out.push(Diagnostic {
-                        range,
-                        message: base_db::tr!(
-                            "模块 `{own}` 的依赖成环（经由 `{required}`）",
-                            "Cyclic dependence involving `{own}` (via `{required}`)"
+            if graph.get(&text).is_none() {
+                report(
+                    name.syntax().text_range(),
+                    DiagnosticCode::UnresolvedModule,
+                    base_db::tr!("找不到模块 `{}`", "Module `{}` not found", text),
+                );
+            } else if let Some(own) = &own {
+                if reaches(&graph, &text, own) {
+                    report(
+                        name.syntax().text_range(),
+                        DiagnosticCode::CyclicModuleDependence,
+                        base_db::tr!(
+                            "模块 `{own}` 的依赖成环（经由 `{text}`）",
+                            "Cyclic dependence involving `{own}` (via `{text}`)"
                         ),
-                        severity: Severity::Error,
-                        code: DiagnosticCode::CyclicModuleDependence,
-                        unused: false,
-                    });
+                    );
                 }
             }
         }
+        // 修饰符不同也算重复：javac 按模块名比较
+        if !required.insert(text.to_string()) {
+            report(
+                name.syntax().text_range(),
+                DiagnosticCode::DuplicateModuleDirective,
+                base_db::tr!("重复的 requires：`{}`", "duplicate requires: {}", text),
+            );
+        }
     }
     let index = hir::source_class_index(db);
-    let packages = body
-        .exports()
-        .filter_map(|e| e.name())
-        .chain(body.opens().filter_map(|o| o.name()));
-    for name in packages {
+    let mut exported: FxHashSet<String> = FxHashSet::default();
+    for exports in body.exports() {
+        let Some(name) = exports.name() else {
+            continue;
+        };
+        let text = name.text();
         let package = name.segments().join("/");
-        if hir::package_classes(db, &package)
+        if !hir::package_classes(db, &package)
             .iter()
             .any(|class| index.get(&format!("{package}/{class}")).is_some())
         {
-            continue;
+            report(
+                name.syntax().text_range(),
+                DiagnosticCode::UnresolvedModule,
+                base_db::tr!(
+                    "包 `{}` 是空的或者不存在",
+                    "Package `{}` is empty or does not exist",
+                    text
+                ),
+            );
         }
-        out.push(Diagnostic {
-            range: name.syntax().text_range(),
-            message: base_db::tr!(
-                "包 `{}` 是空的或者不存在",
-                "Package `{}` is empty or does not exist",
-                name.text()
-            ),
-            severity: Severity::Error,
-            code: DiagnosticCode::UnresolvedModule,
-            unused: false,
-        });
+        if !exported.insert(text.to_string()) {
+            report(
+                name.syntax().text_range(),
+                DiagnosticCode::DuplicateModuleDirective,
+                base_db::tr!(
+                    "重复或冲突的 exports：`{}`",
+                    "duplicate or conflicting exports: {}",
+                    text
+                ),
+            );
+        }
+        let mut targets: FxHashSet<String> = FxHashSet::default();
+        for target in exports.targets() {
+            let text = target.text();
+            if !targets.insert(text.to_string()) {
+                report(
+                    target.syntax().text_range(),
+                    DiagnosticCode::DuplicateModuleDirective,
+                    base_db::tr!(
+                        "重复或冲突的 exports 目标模块：`{}`",
+                        "duplicate or conflicting exports to module: {}",
+                        text
+                    ),
+                );
+            }
+        }
+    }
+    let mut opened: FxHashSet<String> = FxHashSet::default();
+    for opens in body.opens() {
+        let Some(name) = opens.name() else {
+            continue;
+        };
+        if module.is_open() {
+            report(
+                opens.syntax().text_range(),
+                DiagnosticCode::IllegalModifiers,
+                base_db::tr!(
+                    "`opens` 只能出现在强模块里",
+                    "`opens` only allowed in strong modules"
+                ),
+            );
+        }
+        let text = name.text();
+        if !opened.insert(text.to_string()) {
+            report(
+                name.syntax().text_range(),
+                DiagnosticCode::DuplicateModuleDirective,
+                base_db::tr!(
+                    "重复或冲突的 opens：`{}`",
+                    "duplicate or conflicting opens: {}",
+                    text
+                ),
+            );
+        }
+        let mut targets: FxHashSet<String> = FxHashSet::default();
+        for target in opens.targets() {
+            let text = target.text();
+            if !targets.insert(text.to_string()) {
+                report(
+                    target.syntax().text_range(),
+                    DiagnosticCode::DuplicateModuleDirective,
+                    base_db::tr!(
+                        "重复或冲突的 opens 目标模块：`{}`",
+                        "duplicate or conflicting opens to module: {}",
+                        text
+                    ),
+                );
+            }
+        }
+    }
+    let mut used: FxHashSet<String> = FxHashSet::default();
+    for uses in body.uses() {
+        let Some(name) = uses.name() else {
+            continue;
+        };
+        let text = name.text();
+        if !used.insert(text.to_string()) {
+            report(
+                name.syntax().text_range(),
+                DiagnosticCode::DuplicateModuleDirective,
+                base_db::tr!("重复的 uses：`{}`", "duplicate uses: {}", text),
+            );
+        }
+    }
+    let mut services: FxHashSet<String> = FxHashSet::default();
+    let mut providers: FxHashMap<String, FxHashSet<String>> = FxHashMap::default();
+    for provides in body.provides() {
+        let Some(service) = provides.service() else {
+            continue;
+        };
+        let service_text = service.text();
+        if !services.insert(service_text.to_string()) {
+            report(
+                service.syntax().text_range(),
+                DiagnosticCode::DuplicateModuleDirective,
+                base_db::tr!(
+                    "同一个服务有多个 provides：`{}`",
+                    "multiple 'provides' for service {}",
+                    service_text
+                ),
+            );
+        }
+        let seen = providers.entry(service_text.to_string()).or_default();
+        for provider in provides.providers() {
+            let provider_text = provider.text();
+            if !seen.insert(provider_text.to_string()) {
+                report(
+                    provider.syntax().text_range(),
+                    DiagnosticCode::DuplicateModuleDirective,
+                    base_db::tr!(
+                        "重复的 provides：服务 `{}`，实现 `{}`",
+                        "duplicate provides: service {}, implementation {}",
+                        service_text,
+                        provider_text
+                    ),
+                );
+            }
+        }
     }
 
     let access = ModuleAccess::for_file(db, file, &graph);
@@ -225,7 +385,7 @@ fn check_provides(
     provides: &ast::ProvidesDirective,
     out: &mut Vec<Diagnostic>,
 ) {
-    let Some(service_name) = provides.name() else {
+    let Some(service_name) = provides.service() else {
         return;
     };
     let Some(service) = resolve_type(db, file, &service_name) else {
@@ -238,7 +398,7 @@ fn check_provides(
             return;
         }
     }
-    for provider_name in provides.targets() {
+    for provider_name in provides.providers() {
         let Some(provider) = resolve_type(db, file, &provider_name) else {
             unresolved_type(&provider_name, out);
             continue;
