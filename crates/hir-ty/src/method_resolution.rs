@@ -15,7 +15,7 @@ use hir_def::{GenericOwner, MethodId, TypeParamId};
 use crate::{
     lower::{method_sig, type_param_bounds, MethodSig},
     members::{functional_method, MethodCandidate},
-    subtype::{find_super, find_super_keeping_raw, is_assignable, is_subtype},
+    subtype::{find_super, find_super_keeping_raw, is_assignable, is_subtype, lub},
     ty::{Subst, Ty},
 };
 
@@ -55,6 +55,9 @@ pub struct Inference {
     /// 目标类型可以把变量定成它的参数化父类型（`T data` 接收 `new TreeList()`，目标要求
     /// `T = List<String>`，靠未经检查的转换适用）
     pub from_raw: Vec<TypeParamId>,
+    /// 由 `? super T` 形参得到的上界 `(T, 上界)`：`T` 必须是它们的子类型。先记下来，
+    /// 等别的约束（下界、目标类型）都试过之后再取，免得把 `T` 定得太宽。
+    pub upper_bounds: Vec<(TypeParamId, Ty)>,
 }
 
 impl Inference {
@@ -64,6 +67,29 @@ impl Inference {
             bindings: Subst::empty(),
             approximate: Vec::new(),
             from_raw: Vec::new(),
+            upper_bounds: Vec::new(),
+        }
+    }
+
+    /// 别的约束都没定下来的类型参数按 `? super T` 给出的上界定下来（取最具体的那个）。
+    pub fn resolve_upper_bounds(&mut self, db: &dyn Db) {
+        let uppers = self.upper_bounds.clone();
+        for (param, _) in &uppers {
+            if self.bindings.contains(*param) {
+                continue;
+            }
+            let all: Vec<Ty> = uppers
+                .iter()
+                .filter(|(p, _)| p == param)
+                .map(|(_, ty)| ty.subst(&self.bindings))
+                .filter(|ty| !ty.contains_unknown() && !mentions_type_param(ty))
+                .collect();
+            if let Some(best) = all
+                .iter()
+                .find(|candidate| all.iter().all(|other| is_subtype(db, candidate, other)))
+            {
+                self.bindings.set(*param, best.clone());
+            }
         }
     }
 
@@ -71,14 +97,14 @@ impl Inference {
         self.owners.contains(&param.owner) && !self.bindings.contains(param)
     }
 
-    /// 实参给出的绑定能否写入：还没有绑定，或者现有的绑定只是 `Object`
-    /// （多半来自 `Class<?>` 这类不带信息的实参）或者还不完整，后面更具体的实参可以覆盖它。
-    fn can_bind_from_arg(&self, db: &dyn Db, param: TypeParamId) -> bool {
+    /// 实参给出的绑定能否直接写入：还没有绑定，或者现有的绑定来自通配符实参
+    /// （`Class<?>` 这类不带信息的实参）或者还不完整，后面更具体的实参可以覆盖它。
+    fn can_bind_from_arg(&self, param: TypeParamId) -> bool {
         self.owners.contains(&param.owner)
             && self
                 .bindings
                 .get(param)
-                .is_none_or(|bound| *bound == Ty::object(db) || bound.contains_unknown())
+                .is_none_or(|bound| bound.contains_unknown() || self.approximate.contains(&param))
     }
 
     /// 让形参类型 `formal` 去匹配实参类型 `actual`，记录由此得到的类型参数绑定。
@@ -88,7 +114,7 @@ impl Inference {
         }
         match formal {
             Ty::TypeParam(param) => {
-                if self.can_bind_from_arg(db, *param) {
+                if self.can_bind_from_arg(*param) {
                     // 类型实参不能是基本类型；通配符取它的界来近似捕获转换
                     self.bindings
                         .set(*param, actual.wildcard_bound(db).boxed(db));
@@ -106,7 +132,75 @@ impl Inference {
                     } else {
                         self.from_raw.retain(|p| p != param);
                     }
+                } else if self.owners.contains(&param.owner)
+                    && !self.approximate.contains(param)
+                    && !self.from_raw.contains(param)
+                {
+                    // 同一个类型参数被多个实参约束：JLS §18 把它们都当作下界，取最小上界
+                    // （`asList(a, b)` 里 `T` 是 `lub(A, B)`，`choose(b ? i : l, i)`）。合并不出
+                    // 确定的单个类型时保留已有的绑定；任一侧带着类型变量时也不合并
+                    // （`lub` 对类型变量只能按声明的上界近似，可能丢信息）。
+                    let Some(existing) = self.bindings.get(*param).cloned() else {
+                        return;
+                    };
+                    if mentions_type_param(&existing) || mentions_type_param(actual) {
+                        return;
+                    }
+                    let actual = actual.wildcard_bound(db).boxed(db);
+                    let mut combined = lub(db, &[existing.clone(), actual.clone()]);
+                    // 两个装箱数值类型的 lub 是交集（`Integer` 和 `Long` 都有
+                    // `Comparable`），推断时用公共父类 `Number`：数值方法都在它上面，
+                    // 两个实参也都适用
+                    let both_numeric = existing.unboxed(db).is_some_and(|p| p.is_numeric())
+                        && actual.unboxed(db).is_some_and(|p| p.is_numeric());
+                    if combined.is_unknown() && both_numeric {
+                        if let Some(class) = common_superclass(db, &existing, &actual) {
+                            combined = class;
+                        }
+                    }
+                    if !combined.contains_unknown() {
+                        self.bindings.set(*param, combined);
+                    }
                 }
+            }
+            Ty::Wildcard(crate::ty::Wildcard::Super(bound)) => {
+                // `? super X` 要求 actual 是 `X` 的超类型：`X <: actual`。
+                // actual 是待推断的类型参数时把它定成 `X`（最小的解，和 javac 由
+                // `Stream<String>` 的下游 `Collector<? super T, ..>` 取 `T = String` 一样）。
+                if let Ty::TypeParam(param) = actual {
+                    if self.can_bind_from_arg(*param) && !bound.contains_unknown() {
+                        self.bindings.set(*param, (**bound).clone());
+                    } else if let Ty::TypeParam(bound_param) = &**bound {
+                        if self.owners.contains(&bound_param.owner)
+                            && !self
+                                .upper_bounds
+                                .iter()
+                                .any(|(p, ty)| p == bound_param && ty == &Ty::TypeParam(*param))
+                        {
+                            self.upper_bounds
+                                .push((*bound_param, Ty::TypeParam(*param)));
+                        }
+                    }
+                    return;
+                }
+                // `X` 本身待推断时不急着定成 actual：那只是上界，后面可能有更具体的下界
+                // （`groupingBy(s -> ..., joining())` 里 `T` 不能定成 `CharSequence`）。
+                // 先记下来，等这次调用的其它约束都试过之后再取（见 `resolve_upper_bounds`）。
+                if let Ty::TypeParam(param) = &**bound {
+                    if self.owners.contains(&param.owner) {
+                        let upper = actual.wildcard_bound(db);
+                        if !upper.contains_unknown()
+                            && !self
+                                .upper_bounds
+                                .iter()
+                                .any(|(p, ty)| p == param && ty == &upper)
+                        {
+                            self.upper_bounds.push((*param, upper));
+                        }
+                        return;
+                    }
+                }
+                self.unify(db, bound, &actual.wildcard_bound(db));
             }
             Ty::Wildcard(_) => {
                 // `?` 不提供任何信息
@@ -387,15 +481,20 @@ impl Call {
                 }
                 let bounds = type_param_bounds(db, id);
                 let mut parts = Vec::new();
+                let mut self_referential = false;
                 for bound in bounds.iter() {
                     let bound = bound.subst(&self.receiver_subst).subst(&bindings);
-                    if bound.contains_unknown()
-                        || self
-                            .inference
-                            .owners
-                            .iter()
-                            .any(|owner| bound.mentions_params_of(*owner))
+                    if bound.contains_unknown() {
+                        parts.clear();
+                        break;
+                    }
+                    if self
+                        .inference
+                        .owners
+                        .iter()
+                        .any(|owner| bound.mentions_params_of(*owner))
                     {
+                        self_referential = true;
                         parts.clear();
                         break;
                     }
@@ -403,6 +502,44 @@ impl Call {
                 }
                 let filled = match (bounds.is_empty(), parts.len()) {
                     (true, _) => Ty::object(db),
+                    // 上界只提到还在推断的类型参数（`P extends Prop<P>`）：javac 把 P 定成
+                    // 上界为这个上界的新类型变量（JLS 18.4）。这里近似：作为结果的类型实参时
+                    // 用无界通配符（`BEnt<Person, ?>`），作为结果类型本身时用把自引用换成
+                    // `?` 的上界（`Prop<?>`）。比 `Unknown` 保守：后面的调用能按上界继续推。
+                    (false, 0) if self_referential => {
+                        let mut unresolved = Subst::empty();
+                        for owner in &self.inference.owners {
+                            for idx in 0..n_type_params_of(db, *owner, &self.sig) {
+                                let param = TypeParamId { owner: *owner, idx };
+                                if !bindings.contains(param) {
+                                    unresolved.insert(
+                                        param,
+                                        Ty::Wildcard(crate::ty::Wildcard::Unbounded),
+                                    );
+                                }
+                            }
+                        }
+                        if mentions_as_type_arg(ty, id) {
+                            Ty::Wildcard(crate::ty::Wildcard::Unbounded)
+                        } else {
+                            let replaced: Vec<Ty> = bounds
+                                .iter()
+                                .map(|bound| {
+                                    bound
+                                        .subst(&self.receiver_subst)
+                                        .subst(&bindings)
+                                        .subst(&unresolved)
+                                })
+                                .collect();
+                            match replaced.len() {
+                                1 => replaced
+                                    .into_iter()
+                                    .next()
+                                    .unwrap_or_else(|| Ty::object(db)),
+                                _ => Ty::Intersection(replaced.into()),
+                            }
+                        }
+                    }
                     (false, 0) => continue,
                     (false, 1) => parts.pop().unwrap_or_else(|| Ty::object(db)),
                     (false, _) => Ty::Intersection(parts.into()),
@@ -428,6 +565,22 @@ impl Call {
             res = res.erase_params_of(*owner);
         }
         res
+    }
+}
+
+/// `ty` 是否在类型实参的位置提到 `id`（`List<P>`、`Map<String, P[]>`）。`P` 本身和
+/// `P[]` 不算：那里 P 是结果类型的一部分，可以用带 `?` 的上界近似。
+fn mentions_as_type_arg(ty: &Ty, id: TypeParamId) -> bool {
+    match ty {
+        Ty::Class(_, args) => args.iter().any(|arg| {
+            arg.mentions_params_where(&|param| param == id) || mentions_as_type_arg(arg, id)
+        }),
+        Ty::Array(element) => mentions_as_type_arg(element, id),
+        Ty::Wildcard(crate::ty::Wildcard::Extends(bound) | crate::ty::Wildcard::Super(bound)) => {
+            mentions_as_type_arg(bound, id)
+        }
+        Ty::Intersection(parts) => parts.iter().any(|part| mentions_as_type_arg(part, id)),
+        _ => false,
     }
 }
 
@@ -601,10 +754,25 @@ pub(crate) fn mentions_type_param(ty: &Ty) -> bool {
     }
 }
 
+/// 两个类型最具体的公共父类（不算接口）；只有 `Object` 时返回 `None`。
+fn common_superclass(db: &dyn Db, a: &Ty, b: &Ty) -> Option<Ty> {
+    crate::subtype::all_super_tys(db, a)
+        .into_iter()
+        .find(|ty| match ty {
+            Ty::Class(class, _) => {
+                class.binary_name(db) != "java/lang/Object"
+                    && hir_def::class_header(db, *class).is_some_and(|data| !data.is_interface())
+                    && is_subtype(db, b, ty)
+            }
+            _ => false,
+        })
+}
+
 /// 方法自己的类型参数目前的绑定是否满足声明的上界（`<T extends Number>`）。
 ///
-/// 绑定或上界里有推断不出来的部分、绑定本身是（外层的）类型变量、绑定是由通配符实参近似
-/// 得到的时候从宽，视为满足。
+/// 绑定或上界里有推断不出来的部分、绑定是由通配符实参近似得到的时候从宽，视为满足。
+/// 绑定里带着（外层的）类型变量时仍按 [`is_subtype`] 检查：它本身对未知的类型参数从宽，
+/// 但 `Iterable<X>` 不可能满足 `T extends Throwable`，这样的候选不适用。
 fn bounds_satisfied(db: &dyn Db, call: &Call) -> bool {
     bound_violation(db, call).is_none()
 }
@@ -618,7 +786,7 @@ fn bound_violation(db: &dyn Db, call: &Call) -> Option<(Ty, Ty)> {
             return None;
         }
         let binding = call.inference.bindings.get(param)?;
-        if binding.contains_unknown() || mentions_type_param(binding) {
+        if binding.contains_unknown() {
             return None;
         }
         type_param_bounds(db, param).iter().find_map(|bound| {

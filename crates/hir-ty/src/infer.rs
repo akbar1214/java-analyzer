@@ -30,9 +30,19 @@ use syntax::{
 use crate::{
     lower::{class_supertypes, field_ty, lower_type_ref, method_sig, this_ty},
     members::MethodCandidate,
-    subtype::{find_super, is_assignable, lub},
+    subtype::{find_super, is_assignable, is_subtype, lub},
     ty::Ty,
 };
+
+/// 类型里有没有通配符（任何深度）。
+fn contains_wildcard(ty: &Ty) -> bool {
+    match ty {
+        Ty::Wildcard(_) => true,
+        Ty::Class(_, args) | Ty::Intersection(args) => args.iter().any(contains_wildcard),
+        Ty::Array(element) => contains_wildcard(element),
+        _ => false,
+    }
+}
 
 /// int 字面量（可以带一元负号）的值。
 fn int_literal_value(expr: &ast::Expr) -> Option<i64> {
@@ -313,6 +323,16 @@ pub enum InferDiagnosticKind {
         target: String,
         expected: String,
     },
+    /// lambda 的目标类型不是函数式接口（类、没有抽象方法的接口、有多个抽象方法的接口）
+    NotFunctionalInterface {
+        target: String,
+    },
+    /// 显式写出的 lambda 形参类型和函数式方法的形参类型不兼容
+    LambdaParameterMismatch {
+        target: String,
+        expected: String,
+        found: String,
+    },
     /// 在基本类型或 void 的值上访问成员（`x.foo()`、`voidCall().toString()`）
     PrimitiveDereference {
         ty: String,
@@ -346,6 +366,13 @@ pub enum InferDiagnosticKind {
         name: Name,
         qualifier: Name,
     },
+    /// 限定符的类型里没有要创建的成员类（`a.new I()`，但 `A` 里没有 `I`）
+    MissingMemberType {
+        name: Name,
+        outer: String,
+    },
+    /// 交叉类型里非首位组件是类（JLS 4.4 / 15.16：其余组件必须是接口）
+    InterfaceExpected,
     /// `instanceof` 的测试类型是类型变量（`x instanceof T`）
     InstanceofTypeParam {
         ty: String,
@@ -359,6 +386,14 @@ pub enum InferDiagnosticKind {
     RecordPatternArity {
         required: String,
         found: String,
+    },
+    /// `new T()`：用类型变量创建实例（JLS 15.9 要求类型是类类型）
+    NewTypeVariable {
+        ty: String,
+    },
+    /// `T.class`：在类型变量上取类字面量（JLS 15.8.2 要求是可具体化的类型）
+    ClassLiteralTypeVariable {
+        ty: String,
     },
 }
 
@@ -585,6 +620,21 @@ impl BodySource {
             .find(|(k, r, _)| *k == kind && *r == range)
             .map(|(_, _, idx)| *idx)
     }
+
+    /// 子树里的位置对应的声明下标界限（不含）：局部类只在声明之后可见。
+    fn decl_limit(&self, offset: TextSize) -> DeclIdx {
+        let first = self
+            .decls
+            .partition_point(|(_, range, _)| range.start() <= offset);
+        match self.decls.get(first) {
+            Some((_, _, idx)) => *idx,
+            // 没有更靠后的声明：子树里的声明都可见，子树之外的都不可见
+            None => self
+                .decls
+                .last()
+                .map_or(DeclIdx::MAX, |(_, _, idx)| idx + 1),
+        }
+    }
 }
 
 #[salsa::tracked]
@@ -668,6 +718,9 @@ pub(crate) struct InferCtx<'a> {
     frame_scope_base: Vec<usize>,
     /// 下一次重载决议失败时可以报"实参不匹配"的方法名（由调用方在确认候选完整之后设置）
     pub(crate) report_inapplicable: Option<Name>,
+    /// 下一次重载决议失败时可以报"实参不匹配"的方法名：比 [`Self::report_inapplicable`]
+    /// 宽松，Lombok 注解不影响（选中的是 Lombok 生成的方法时另外跳过）
+    pub(crate) report_argument_mismatch: Option<Name>,
     /// 下一次 `finish_call` 的构造器候选里访问得到的那些（由 `infer_constructor_call` 设置）
     pub(crate) accessible_ctors: Option<Vec<crate::members::MethodCandidate>>,
     /// 当前函数体（方法或 lambda）里各 `return` 的类型
@@ -676,12 +729,17 @@ pub(crate) struct InferCtx<'a> {
     ret_expected: Vec<Option<Ty>>,
     /// 当前 switch 表达式各分支的结果
     yield_tys: Vec<Vec<ResultTy>>,
-    /// 是否抑制"无法解析"类诊断（没有 JDK、文件用了 Lombok 等会凭空生成成员的工具）
+    /// 是否抑制"无法解析"类诊断（没有 JDK 时什么都解析不了）。Lombok 不再按文件整体抑制：
+    /// 成员查找看接收者所属的类是否带 Lombok 注解（见 `hierarchy_is_reliable`）。
     suppress_unresolved: bool,
+    /// 当前类或外层类带了 Lombok 的 `@ExtensionMethod`：它给任意接收者类型加方法，
+    /// 成员查找不完整。
+    extension_methods: bool,
     /// 没有 JDK：连不带限定的简单名也不报"无法解析"（见 `can_report_unqualified`）
     no_jdk: bool,
-    /// 体里声明的局部类 / 记录 / 接口 / 枚举的名字
-    local_type_names: FxHashSet<Name>,
+    /// 体里声明的局部类 / 记录 / 接口 / 枚举的名字，以及在体里的最早声明位置：
+    /// 只有在这个位置之后名字才在作用域里。
+    local_type_names: FxHashMap<Name, TextSize>,
     /// `instanceof` 模式变量的作用域
     pattern_scopes: pattern_scope::PatternScopes,
     /// 类型来自推断、可能不准的局部变量（`var`、隐式类型的 lambda 形参、`var` 模式等），
@@ -725,7 +783,6 @@ impl<'a> InferCtx<'a> {
         };
         let no_jdk = Ty::object(db).is_unknown();
         let file_scope = file_scope(db, source.file);
-        let generated_members = file_scope.imports_lombok();
         InferCtx {
             db,
             source,
@@ -740,13 +797,19 @@ impl<'a> InferCtx<'a> {
             scopes: vec![FxHashMap::default()],
             frame_scope_base: vec![0],
             report_inapplicable: None,
+            report_argument_mismatch: None,
             accessible_ctors: None,
             return_tys: Vec::new(),
             ret_expected: Vec::new(),
             yield_tys: Vec::new(),
-            suppress_unresolved: no_jdk || generated_members,
+            suppress_unresolved: no_jdk,
+            extension_methods: expr::class_or_outer_has_lombok_annotation(
+                db,
+                class,
+                Some("ExtensionMethod"),
+            ),
             no_jdk,
-            local_type_names: FxHashSet::default(),
+            local_type_names: FxHashMap::default(),
             pattern_scopes: pattern_scope::PatternScopes::default(),
             uncertain_locals: FxHashSet::default(),
             target_uncertain: false,
@@ -765,9 +828,16 @@ impl<'a> InferCtx<'a> {
             .descendants()
             .filter(|n| *n != *node)
             .filter_map(ast::TypeDecl::cast)
-            .filter_map(|decl| decl.name())
-            .map(|name| name.text())
-            .collect();
+            .filter_map(|decl| {
+                let name = decl.name()?;
+                Some((name.text(), decl.syntax().text_range().start()))
+            })
+            .fold(FxHashMap::default(), |mut map, (name, start)| {
+                map.entry(name)
+                    .and_modify(|earliest: &mut TextSize| *earliest = (*earliest).min(start))
+                    .or_insert(start);
+                map
+            });
         self.pattern_scopes = pattern_scope::pattern_scopes(node);
         match body {
             BodyId::Method(method) => {
@@ -968,7 +1038,11 @@ impl<'a> InferCtx<'a> {
     // ---- 类型 ----
 
     fn lower_ty(&self, ty: &ast::Type) -> Ty {
-        self.lower_ref(&lower_type(ty))
+        // 子树里的位置换成声明下标界限，才能和局部类的声明下标比较
+        self.lower_ref_at(
+            &lower_type(ty),
+            Some(self.source.decl_limit(ty.syntax().text_range().start())),
+        )
     }
 
     /// 局部变量的类型要从初值推断：`var`，或者 Lombok 的 `val` / `var`（`lombok.val` 相当于 `final var`）。
@@ -991,6 +1065,10 @@ impl<'a> InferCtx<'a> {
     }
 
     fn lower_ref(&self, type_ref: &hir_def::TypeRef) -> Ty {
+        self.lower_ref_at(type_ref, None)
+    }
+
+    fn lower_ref_at(&self, type_ref: &hir_def::TypeRef, limit: Option<DeclIdx>) -> Ty {
         // 匿名类 / 局部类的类体里，简单名可以指向从父类型继承来的成员类型
         if self.frames.len() > 1 {
             if let hir_def::TypeRef::Path(segments) = type_ref {
@@ -1012,7 +1090,11 @@ impl<'a> InferCtx<'a> {
                 }
             }
         }
-        lower_type_ref(self.db, &self.scope, type_ref)
+        let mut scope = self.scope;
+        if limit.is_some() {
+            scope.decl_limit = limit;
+        }
+        lower_type_ref(self.db, &scope, type_ref)
     }
 
     fn this_ty(&self) -> Ty {
@@ -1095,17 +1177,36 @@ impl<'a> InferCtx<'a> {
         }
     }
 
+    /// 赋值检查里能下结论的类型：在 [`Self::is_simple_ty`] 的基础上，元素也满足的类型数组
+    /// 也算（`int[]`、`String[]`）。数组的赋值规则是确定的（JLS §5.2），只有元素类型也确定
+    /// 时才拿它下结论。
+    fn is_definite_assign_ty(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Array(element) => self.is_definite_assign_ty(element),
+            _ => self.is_simple_ty(ty),
+        }
+    }
+
     /// 推断条件表达式，类型确定不是 boolean 时报错。
     pub(crate) fn infer_condition(&mut self, cond: &ast::Expr) {
         let ty = self.infer_expr(cond, Some(&Ty::BOOLEAN));
+        // 括号不改变表达式的类型（`if ((x = 1))`）
+        let mut inner = cond.clone();
+        while let ast::Expr::ParenExpr(paren) = &inner {
+            match paren.expr() {
+                Some(e) => inner = e,
+                None => break,
+            }
+        }
         let definite = matches!(
-            cond,
+            inner,
             ast::Expr::Literal(_)
                 | ast::Expr::NameExpr(_)
                 | ast::Expr::FieldAccess(_)
                 | ast::Expr::MethodCall(_)
                 | ast::Expr::NewExpr(_)
                 | ast::Expr::BinaryExpr(_)
+                | ast::Expr::AssignExpr(_)
         );
         if definite
             && self.is_simple_ty(&ty)
@@ -1178,7 +1279,7 @@ impl<'a> InferCtx<'a> {
         // `T t = 1;`、`return "x";`（返回类型是 `T`）：具体类型的值不是任何类型变量的子类型
         if let Ty::TypeParam(param) = to {
             let concrete = from.is_primitive()
-                || self.is_simple_ty(from)
+                || self.is_definite_assign_ty(from)
                     && from
                         .as_class()
                         .is_some_and(|class| class.binary_name(self.db) != "java/lang/Object");
@@ -1197,7 +1298,31 @@ impl<'a> InferCtx<'a> {
             }
             return;
         }
-        if !self.is_simple_ty(from) || !self.is_simple_ty(to) {
+        // 数组类型没有类型实参：两边的类型都完全确定时，能否赋值直接由元素类型决定
+        // （`int[]` 不能赋给 `int` 或 `String[]`，可以赋给 `Object`、`Object[]`、`Cloneable`）。
+        // 泛型方法的结果也可能推成确定的数组类型（`<T> T[] id(T[])` 收 `int[]` 推出 `Integer[]`）。
+        if matches!(from, Ty::Array(_)) || matches!(to, Ty::Array(_)) {
+            let certain = !from.contains_unknown()
+                && !to.contains_unknown()
+                && !crate::method_resolution::mentions_type_param(from)
+                && !crate::method_resolution::mentions_type_param(to)
+                && !matches!(from, Ty::Wildcard(_))
+                && !matches!(to, Ty::Wildcard(_));
+            let impossible = matches!(from, Ty::Array(_)) && to.is_primitive()
+                || from.is_primitive() && matches!(to, Ty::Array(_))
+                || self.certainly_incompatible(from, to);
+            if certain && impossible {
+                self.diagnostic(
+                    range,
+                    InferDiagnosticKind::TypeMismatch {
+                        expected: to.display(self.db),
+                        actual: from.display(self.db),
+                    },
+                );
+                return;
+            }
+        }
+        if !self.is_definite_assign_ty(from) || !self.is_definite_assign_ty(to) {
             // 带类型实参的类型只在 `new Foo<A>(..)`（写明了类型实参，不是菱形、不是匿名类）
             // 赋给已知的参数化类型时检查：这时两边都不依赖推断
             let explicit_new =
@@ -1213,10 +1338,31 @@ impl<'a> InferCtx<'a> {
             let declared = expr::has_declared_type(expr)
                 || matches!(expr, ast::Expr::Literal(_) | ast::Expr::BinaryExpr(_))
                 || self.is_non_generic_call(expr);
-            let one_side_simple =
-                (self.is_simple_ty(from) && known(to)) || (self.is_simple_ty(to) && known(from));
+            let one_side_simple = (self.is_definite_assign_ty(from) && known(to))
+                || (self.is_definite_assign_ty(to) && known(from));
             let certain = explicit_new && known(from) && known(to) || declared && one_side_simple;
             if certain && !is_assignable(self.db, from, to) || self.generic_mismatch(from, to, expr)
+            {
+                self.diagnostic(
+                    range,
+                    InferDiagnosticKind::TypeMismatch {
+                        expected: to.display(self.db),
+                        actual: from.display(self.db),
+                    },
+                );
+                return;
+            }
+            // 结果类型完全已知、但来自带泛型方法的调用链（`stream().collect(toList())`）：
+            // 目标类型可能通过调整链上的推断变量来兼容，只在确定没有共同的实例化时才报。
+            // 推断时已经按目标类型报过冲突的（见 `target_conflict`）不再重复报
+            let reported = self.result.diagnostics.iter().any(|d| {
+                d.range == range && matches!(d.kind, InferDiagnosticKind::TypeMismatch { .. })
+            });
+            if matches!(inner, ast::Expr::MethodCall(_))
+                && !self.target_uncertain
+                && !reported
+                && !self.type_is_certain(&inner)
+                && self.certainly_unadaptable(from, to, &inner)
             {
                 self.diagnostic(
                     range,
@@ -1283,6 +1429,7 @@ impl<'a> InferCtx<'a> {
                 | ast::Expr::FieldAccess(_)
                 | ast::Expr::MethodCall(_)
                 | ast::Expr::NewExpr(_)
+                | ast::Expr::ArrayCreationExpr(_)
                 | ast::Expr::BinaryExpr(_)
                 | ast::Expr::UnaryExpr(_)
                 | ast::Expr::CastExpr(_)
@@ -1330,6 +1477,87 @@ impl<'a> InferCtx<'a> {
         crate::subtype::Incompatibility::new(self.db, &reliable, &in_scope)
             .with_inferred(inferred)
             .not_assignable(from, to)
+    }
+
+    /// `from` 确定不能赋给 `to`，即使调用链上的泛型方法推断还可以调整类型实参：两边的类型
+    /// 完全已知，并且某个不变位置的类型实参互不为子类型（`List<String>` 和 `List<Integer>`）。
+    /// `List<String>` 和 `List<Object>` 不算：把推断变量定成 `Object` 就兼容了
+    /// （`List<Object> x = strings.stream().collect(Collectors.toList())` javac 接受）。
+    fn certainly_unadaptable(&self, from: &Ty, to: &Ty, expr: &ast::Expr) -> bool {
+        let db = self.db;
+        if self.suppress_unresolved || is_assignable(db, from, to) || self.chain_involves_raw(expr)
+        {
+            return false;
+        }
+        let mention = crate::method_resolution::mentions_type_param;
+        if from.contains_unknown()
+            || to.contains_unknown()
+            || contains_wildcard(from)
+            || contains_wildcard(to)
+            || mention(from)
+            || mention(to)
+        {
+            return false;
+        }
+        let (Ty::Class(from_class, from_args), Ty::Class(to_class, to_args)) = (from, to) else {
+            return false;
+        };
+        if !self.hierarchy_is_reliable(*from_class) || !self.hierarchy_is_reliable(*to_class) {
+            return false;
+        }
+        let distinct = |a: &Ty, b: &Ty| !is_subtype(db, a, b) && !is_subtype(db, b, a);
+        if from_class == to_class {
+            return !from_args.is_empty()
+                && from_args.len() == to_args.len()
+                && from_args
+                    .iter()
+                    .zip(to_args.iter())
+                    .any(|(a, b)| distinct(a, b));
+        }
+        // 不同的类：from 确实沿父类型链到达 to 时，才谈得上调整链上的类型实参；
+        // 到不了就是确定不兼容
+        let Some(lifted) = crate::subtype::find_super_keeping_raw(db, from, *to_class) else {
+            return true;
+        };
+        let lifted_args = lifted.type_args();
+        !lifted_args.is_empty()
+            && lifted_args.len() == to_args.len()
+            && lifted_args
+                .iter()
+                .zip(to_args.iter())
+                .any(|(a, b)| distinct(a, b))
+    }
+
+    /// 调用的接收者链上有没有原始类型。原始类型上的成员类型是擦除后的
+    /// （`rawMap.entrySet()` 是 `Set<Entry<Object, Object>>`），实参可以靠未经检查的转换传进去，
+    /// 不能拿来下"不兼容"的结论。
+    fn chain_involves_raw(&self, expr: &ast::Expr) -> bool {
+        let mut current = expr.clone();
+        loop {
+            let receiver = match &current {
+                ast::Expr::ParenExpr(paren) => match paren.expr() {
+                    Some(inner) => inner,
+                    None => return false,
+                },
+                ast::Expr::MethodCall(call) => match call.receiver() {
+                    Some(receiver) => receiver,
+                    None => return false,
+                },
+                ast::Expr::FieldAccess(access) => match access.receiver() {
+                    Some(receiver) => receiver,
+                    None => return false,
+                },
+                _ => return false,
+            };
+            if self
+                .result
+                .type_of(receiver.syntax().text_range())
+                .is_some_and(|ty| self.mentions_raw(ty))
+            {
+                return true;
+            }
+            current = receiver;
+        }
     }
 
     /// 类型变量属于当前方法，或者当前类及其外层类（不是某个函数式接口等别处的类型参数）。
@@ -1751,6 +1979,8 @@ impl<'a> InferCtx<'a> {
             return;
         };
         let wrong = match ty {
+            // `for (int i : null)`：null 既不是数组也不是 Iterable
+            Ty::Null => true,
             Ty::Primitive(_) => true,
             Ty::Class(..) => self.reliable_class(ty).is_some_and(|class| {
                 !is_assignable(self.db, &Ty::class(class), &Ty::class(iterable))
@@ -2528,6 +2758,7 @@ impl<'a> InferCtx<'a> {
                 class: Some(class),
                 method: None,
                 in_class_header: false,
+                decl_limit: Some(self.source.decl_limit(body.syntax().text_range().start())),
             };
         }
         self.frames.push(Frame {
