@@ -18,7 +18,7 @@ use std::sync::Arc;
 use base_db::{Db, SourceFile};
 use hir_def::{
     class_data, class_decl_file, class_header, file_scope, lower_type, source_map, ClassId,
-    DeclIdx, FieldId, FileScope, MethodId, Name, TypeParamId, TypeScope,
+    ClassKind, DeclIdx, FieldId, FileScope, MethodId, Name, TypeParamId, TypeScope,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
@@ -30,9 +30,19 @@ use syntax::{
 use crate::{
     lower::{class_supertypes, field_ty, lower_type_ref, method_sig, this_ty},
     members::MethodCandidate,
-    subtype::{find_super, is_assignable, lub},
+    subtype::{find_super, is_assignable, is_subtype, lub},
     ty::Ty,
 };
+
+/// 类型里有没有通配符（任何深度）。
+fn contains_wildcard(ty: &Ty) -> bool {
+    match ty {
+        Ty::Wildcard(_) => true,
+        Ty::Class(_, args) | Ty::Intersection(args) => args.iter().any(contains_wildcard),
+        Ty::Array(element) => contains_wildcard(element),
+        _ => false,
+    }
+}
 
 /// int 字面量（可以带一元负号）的值。
 fn int_literal_value(expr: &ast::Expr) -> Option<i64> {
@@ -136,6 +146,16 @@ fn is_unary_minus_operand(lit: &ast::Literal) -> bool {
                 .op_token()
                 .is_some_and(|op| op.kind() == SyntaxKind::MINUS)
         })
+}
+
+/// 模式里写的类型（`var` 也照写），用于记录模式个数不对的提示。
+fn pattern_written_type(pattern: &ast::Pattern) -> String {
+    let ty = match pattern {
+        ast::Pattern::TypePattern(it) => it.ty(),
+        ast::Pattern::RecordPattern(it) => it.ty(),
+        ast::Pattern::UnnamedPattern(_) => None,
+    };
+    ty.map_or_else(|| "_".to_owned(), |t| t.syntax().text().to_string())
 }
 
 /// 常量值能否不丢失地收窄成 byte / short / char。
@@ -280,6 +300,14 @@ pub enum InferDiagnosticKind {
         first: String,
         second: String,
     },
+    /// 方法引用的写法和被引用的方法对不上（静态与实例的查找、类型实参），`reason` 已经翻译好
+    InvalidMethodRef {
+        reason: String,
+    },
+    /// 两条按需静态导入带进了不同的同名成员（JLS §6.5.5.1）
+    AmbiguousImport {
+        name: Name,
+    },
     /// lambda 的形参个数和目标函数式接口的方法对不上
     LambdaArity {
         target: String,
@@ -294,6 +322,16 @@ pub enum InferDiagnosticKind {
     LambdaMissingValue {
         target: String,
         expected: String,
+    },
+    /// lambda 的目标类型不是函数式接口（类、没有抽象方法的接口、有多个抽象方法的接口）
+    NotFunctionalInterface {
+        target: String,
+    },
+    /// 显式写出的 lambda 形参类型和函数式方法的形参类型不兼容
+    LambdaParameterMismatch {
+        target: String,
+        expected: String,
+        found: String,
     },
     /// 在基本类型或 void 的值上访问成员（`x.foo()`、`voidCall().toString()`）
     PrimitiveDereference {
@@ -323,6 +361,11 @@ pub enum InferDiagnosticKind {
     NotAnEnclosingClass {
         name: Name,
     },
+    /// `I.super.s()`：静态接口方法不能通过 super 调用（JLS 15.12.1）
+    StaticMethodViaSuper {
+        name: Name,
+        qualifier: Name,
+    },
     /// 限定符的类型里没有要创建的成员类（`a.new I()`，但 `A` 里没有 `I`）
     MissingMemberType {
         name: Name,
@@ -332,6 +375,24 @@ pub enum InferDiagnosticKind {
     InterfaceExpected,
     /// `instanceof` 的测试类型是类型变量（`x instanceof T`）
     InstanceofTypeParam {
+        ty: String,
+    },
+    /// `instanceof` 的类型模式需要未经检查的转换（`Object o; o instanceof List<String> l`）
+    InstanceofPatternUnchecked {
+        from: String,
+        to: String,
+    },
+    /// 记录模式的嵌套模式个数和记录的组件个数对不上
+    RecordPatternArity {
+        required: String,
+        found: String,
+    },
+    /// `new T()`：用类型变量创建实例（JLS 15.9 要求类型是类类型）
+    NewTypeVariable {
+        ty: String,
+    },
+    /// `T.class`：在类型变量上取类字面量（JLS 15.8.2 要求是可具体化的类型）
+    ClassLiteralTypeVariable {
         ty: String,
     },
 }
@@ -347,6 +408,9 @@ pub struct InferDiagnostic {
 pub struct CallInfo {
     pub candidates: Vec<MethodCandidate>,
     pub chosen: Option<MethodId>,
+    /// 选中的方法在这次调用里抛出的异常：接收者和推断出的类型实参已经代换进去，
+    /// 还没定下来的类型参数原样保留。调用不可用或有歧义、确定不了时为 `None`。
+    pub throws: Option<Vec<Ty>>,
 }
 
 /// 一个体的推断结果，范围都相对于推断时用的子树（见 [`BodySource`]）：体之外的编辑
@@ -556,6 +620,21 @@ impl BodySource {
             .find(|(k, r, _)| *k == kind && *r == range)
             .map(|(_, _, idx)| *idx)
     }
+
+    /// 子树里的位置对应的声明下标界限（不含）：局部类只在声明之后可见。
+    fn decl_limit(&self, offset: TextSize) -> DeclIdx {
+        let first = self
+            .decls
+            .partition_point(|(_, range, _)| range.start() <= offset);
+        match self.decls.get(first) {
+            Some((_, _, idx)) => *idx,
+            // 没有更靠后的声明：子树里的声明都可见，子树之外的都不可见
+            None => self
+                .decls
+                .last()
+                .map_or(DeclIdx::MAX, |(_, _, idx)| idx + 1),
+        }
+    }
 }
 
 #[salsa::tracked]
@@ -651,8 +730,9 @@ pub(crate) struct InferCtx<'a> {
     suppress_unresolved: bool,
     /// 没有 JDK：连不带限定的简单名也不报"无法解析"（见 `can_report_unqualified`）
     no_jdk: bool,
-    /// 体里声明的局部类 / 记录 / 接口 / 枚举的名字
-    local_type_names: FxHashSet<Name>,
+    /// 体里声明的局部类 / 记录 / 接口 / 枚举的名字，以及在体里的最早声明位置：
+    /// 只有在这个位置之后名字才在作用域里。
+    local_type_names: FxHashMap<Name, TextSize>,
     /// `instanceof` 模式变量的作用域
     pattern_scopes: pattern_scope::PatternScopes,
     /// 类型来自推断、可能不准的局部变量（`var`、隐式类型的 lambda 形参、`var` 模式等），
@@ -717,7 +797,7 @@ impl<'a> InferCtx<'a> {
             yield_tys: Vec::new(),
             suppress_unresolved: no_jdk || generated_members,
             no_jdk,
-            local_type_names: FxHashSet::default(),
+            local_type_names: FxHashMap::default(),
             pattern_scopes: pattern_scope::PatternScopes::default(),
             uncertain_locals: FxHashSet::default(),
             target_uncertain: false,
@@ -736,9 +816,16 @@ impl<'a> InferCtx<'a> {
             .descendants()
             .filter(|n| *n != *node)
             .filter_map(ast::TypeDecl::cast)
-            .filter_map(|decl| decl.name())
-            .map(|name| name.text())
-            .collect();
+            .filter_map(|decl| {
+                let name = decl.name()?;
+                Some((name.text(), decl.syntax().text_range().start()))
+            })
+            .fold(FxHashMap::default(), |mut map, (name, start)| {
+                map.entry(name)
+                    .and_modify(|earliest: &mut TextSize| *earliest = (*earliest).min(start))
+                    .or_insert(start);
+                map
+            });
         self.pattern_scopes = pattern_scope::pattern_scopes(node);
         match body {
             BodyId::Method(method) => {
@@ -827,7 +914,8 @@ impl<'a> InferCtx<'a> {
         let text = name.text();
         let decl_range = name.syntax().text_range();
         // 局部变量不能遮蔽同一个方法体里的另一个局部变量或形参（JLS §6.4）。
-        // 模式变量的作用域取决于控制流，这里不建模，不参与判断。
+        // 模式变量也是局部变量（JLS §6.3、§14.30），但它的作用域取决于控制流：
+        // 只在真正可见时才和别的声明算重名。
         let declares_variable = matches!(
             kind,
             LocalKind::Local
@@ -835,24 +923,37 @@ impl<'a> InferCtx<'a> {
                 | LocalKind::CatchParam
                 | LocalKind::ForeachVar
                 | LocalKind::Resource
+                | LocalKind::Pattern
         );
         if declares_variable && text != "_" {
+            let offset = decl_range.start();
             let base = self.frame_scope_base.last().copied().unwrap_or(0);
             let clash = self.scopes[base.min(self.scopes.len())..]
                 .iter()
                 .rev()
-                .find_map(|scope| scope.get(text.as_str()).copied())
-                .is_some_and(|existing| {
-                    matches!(
-                        self.result.locals[existing as usize].kind,
+                .filter_map(|scope| scope.get(text.as_str()).copied())
+                .find(|&existing| {
+                    let data = &self.result.locals[existing as usize];
+                    // 模式变量只在它的流作用域里可见：`if (o instanceof String s) { }`
+                    // 之后的 else 分支里可以再声明 `s`。
+                    if data.kind == LocalKind::Pattern
+                        && !pattern_scope::in_scope(&self.pattern_scopes, data.decl_range, offset)
+                    {
+                        return false;
+                    }
+                    match data.kind {
                         LocalKind::Param
-                            | LocalKind::Local
-                            | LocalKind::LambdaParam
-                            | LocalKind::CatchParam
-                            | LocalKind::ForeachVar
-                            | LocalKind::Resource
-                    )
-                });
+                        | LocalKind::Local
+                        | LocalKind::LambdaParam
+                        | LocalKind::CatchParam
+                        | LocalKind::ForeachVar
+                        | LocalKind::Resource => true,
+                        // 同一个条件里的两个模式变量重名由 `pattern_rules` 报（它懂匹配绑定）
+                        LocalKind::Pattern => kind != LocalKind::Pattern,
+                        LocalKind::LocalClassField | LocalKind::LocalClassMethod => false,
+                    }
+                })
+                .is_some();
             if clash {
                 self.diagnostic(
                     decl_range,
@@ -925,7 +1026,11 @@ impl<'a> InferCtx<'a> {
     // ---- 类型 ----
 
     fn lower_ty(&self, ty: &ast::Type) -> Ty {
-        self.lower_ref(&lower_type(ty))
+        // 子树里的位置换成声明下标界限，才能和局部类的声明下标比较
+        self.lower_ref_at(
+            &lower_type(ty),
+            Some(self.source.decl_limit(ty.syntax().text_range().start())),
+        )
     }
 
     /// 局部变量的类型要从初值推断：`var`，或者 Lombok 的 `val` / `var`（`lombok.val` 相当于 `final var`）。
@@ -948,6 +1053,10 @@ impl<'a> InferCtx<'a> {
     }
 
     fn lower_ref(&self, type_ref: &hir_def::TypeRef) -> Ty {
+        self.lower_ref_at(type_ref, None)
+    }
+
+    fn lower_ref_at(&self, type_ref: &hir_def::TypeRef, limit: Option<DeclIdx>) -> Ty {
         // 匿名类 / 局部类的类体里，简单名可以指向从父类型继承来的成员类型
         if self.frames.len() > 1 {
             if let hir_def::TypeRef::Path(segments) = type_ref {
@@ -969,7 +1078,11 @@ impl<'a> InferCtx<'a> {
                 }
             }
         }
-        lower_type_ref(self.db, &self.scope, type_ref)
+        let mut scope = self.scope;
+        if limit.is_some() {
+            scope.decl_limit = limit;
+        }
+        lower_type_ref(self.db, &scope, type_ref)
     }
 
     fn this_ty(&self) -> Ty {
@@ -1052,17 +1165,36 @@ impl<'a> InferCtx<'a> {
         }
     }
 
+    /// 赋值检查里能下结论的类型：在 [`Self::is_simple_ty`] 的基础上，元素也满足的类型数组
+    /// 也算（`int[]`、`String[]`）。数组的赋值规则是确定的（JLS §5.2），只有元素类型也确定
+    /// 时才拿它下结论。
+    fn is_definite_assign_ty(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Array(element) => self.is_definite_assign_ty(element),
+            _ => self.is_simple_ty(ty),
+        }
+    }
+
     /// 推断条件表达式，类型确定不是 boolean 时报错。
     pub(crate) fn infer_condition(&mut self, cond: &ast::Expr) {
         let ty = self.infer_expr(cond, Some(&Ty::BOOLEAN));
+        // 括号不改变表达式的类型（`if ((x = 1))`）
+        let mut inner = cond.clone();
+        while let ast::Expr::ParenExpr(paren) = &inner {
+            match paren.expr() {
+                Some(e) => inner = e,
+                None => break,
+            }
+        }
         let definite = matches!(
-            cond,
+            inner,
             ast::Expr::Literal(_)
                 | ast::Expr::NameExpr(_)
                 | ast::Expr::FieldAccess(_)
                 | ast::Expr::MethodCall(_)
                 | ast::Expr::NewExpr(_)
                 | ast::Expr::BinaryExpr(_)
+                | ast::Expr::AssignExpr(_)
         );
         if definite
             && self.is_simple_ty(&ty)
@@ -1135,7 +1267,7 @@ impl<'a> InferCtx<'a> {
         // `T t = 1;`、`return "x";`（返回类型是 `T`）：具体类型的值不是任何类型变量的子类型
         if let Ty::TypeParam(param) = to {
             let concrete = from.is_primitive()
-                || self.is_simple_ty(from)
+                || self.is_definite_assign_ty(from)
                     && from
                         .as_class()
                         .is_some_and(|class| class.binary_name(self.db) != "java/lang/Object");
@@ -1154,7 +1286,31 @@ impl<'a> InferCtx<'a> {
             }
             return;
         }
-        if !self.is_simple_ty(from) || !self.is_simple_ty(to) {
+        // 数组类型没有类型实参：两边的类型都完全确定时，能否赋值直接由元素类型决定
+        // （`int[]` 不能赋给 `int` 或 `String[]`，可以赋给 `Object`、`Object[]`、`Cloneable`）。
+        // 泛型方法的结果也可能推成确定的数组类型（`<T> T[] id(T[])` 收 `int[]` 推出 `Integer[]`）。
+        if matches!(from, Ty::Array(_)) || matches!(to, Ty::Array(_)) {
+            let certain = !from.contains_unknown()
+                && !to.contains_unknown()
+                && !crate::method_resolution::mentions_type_param(from)
+                && !crate::method_resolution::mentions_type_param(to)
+                && !matches!(from, Ty::Wildcard(_))
+                && !matches!(to, Ty::Wildcard(_));
+            let impossible = matches!(from, Ty::Array(_)) && to.is_primitive()
+                || from.is_primitive() && matches!(to, Ty::Array(_))
+                || self.certainly_incompatible(from, to);
+            if certain && impossible {
+                self.diagnostic(
+                    range,
+                    InferDiagnosticKind::TypeMismatch {
+                        expected: to.display(self.db),
+                        actual: from.display(self.db),
+                    },
+                );
+                return;
+            }
+        }
+        if !self.is_definite_assign_ty(from) || !self.is_definite_assign_ty(to) {
             // 带类型实参的类型只在 `new Foo<A>(..)`（写明了类型实参，不是菱形、不是匿名类）
             // 赋给已知的参数化类型时检查：这时两边都不依赖推断
             let explicit_new =
@@ -1170,10 +1326,26 @@ impl<'a> InferCtx<'a> {
             let declared = expr::has_declared_type(expr)
                 || matches!(expr, ast::Expr::Literal(_) | ast::Expr::BinaryExpr(_))
                 || self.is_non_generic_call(expr);
-            let one_side_simple =
-                (self.is_simple_ty(from) && known(to)) || (self.is_simple_ty(to) && known(from));
+            let one_side_simple = (self.is_definite_assign_ty(from) && known(to))
+                || (self.is_definite_assign_ty(to) && known(from));
             let certain = explicit_new && known(from) && known(to) || declared && one_side_simple;
             if certain && !is_assignable(self.db, from, to) || self.generic_mismatch(from, to, expr)
+            {
+                self.diagnostic(
+                    range,
+                    InferDiagnosticKind::TypeMismatch {
+                        expected: to.display(self.db),
+                        actual: from.display(self.db),
+                    },
+                );
+                return;
+            }
+            // 结果类型完全已知、但来自带泛型方法的调用链（`stream().collect(toList())`）：
+            // 目标类型可能通过调整链上的推断变量来兼容，只在确定没有共同的实例化时才报。
+            if matches!(inner, ast::Expr::MethodCall(_))
+                && !self.target_uncertain
+                && !self.type_is_certain(&inner)
+                && self.certainly_unadaptable(from, to, &inner)
             {
                 self.diagnostic(
                     range,
@@ -1240,6 +1412,7 @@ impl<'a> InferCtx<'a> {
                 | ast::Expr::FieldAccess(_)
                 | ast::Expr::MethodCall(_)
                 | ast::Expr::NewExpr(_)
+                | ast::Expr::ArrayCreationExpr(_)
                 | ast::Expr::BinaryExpr(_)
                 | ast::Expr::UnaryExpr(_)
                 | ast::Expr::CastExpr(_)
@@ -1287,6 +1460,87 @@ impl<'a> InferCtx<'a> {
         crate::subtype::Incompatibility::new(self.db, &reliable, &in_scope)
             .with_inferred(inferred)
             .not_assignable(from, to)
+    }
+
+    /// `from` 确定不能赋给 `to`，即使调用链上的泛型方法推断还可以调整类型实参：两边的类型
+    /// 完全已知，并且某个不变位置的类型实参互不为子类型（`List<String>` 和 `List<Integer>`）。
+    /// `List<String>` 和 `List<Object>` 不算：把推断变量定成 `Object` 就兼容了
+    /// （`List<Object> x = strings.stream().collect(Collectors.toList())` javac 接受）。
+    fn certainly_unadaptable(&self, from: &Ty, to: &Ty, expr: &ast::Expr) -> bool {
+        let db = self.db;
+        if self.suppress_unresolved || is_assignable(db, from, to) || self.chain_involves_raw(expr)
+        {
+            return false;
+        }
+        let mention = crate::method_resolution::mentions_type_param;
+        if from.contains_unknown()
+            || to.contains_unknown()
+            || contains_wildcard(from)
+            || contains_wildcard(to)
+            || mention(from)
+            || mention(to)
+        {
+            return false;
+        }
+        let (Ty::Class(from_class, from_args), Ty::Class(to_class, to_args)) = (from, to) else {
+            return false;
+        };
+        if !self.hierarchy_is_reliable(*from_class) || !self.hierarchy_is_reliable(*to_class) {
+            return false;
+        }
+        let distinct = |a: &Ty, b: &Ty| !is_subtype(db, a, b) && !is_subtype(db, b, a);
+        if from_class == to_class {
+            return !from_args.is_empty()
+                && from_args.len() == to_args.len()
+                && from_args
+                    .iter()
+                    .zip(to_args.iter())
+                    .any(|(a, b)| distinct(a, b));
+        }
+        // 不同的类：from 确实沿父类型链到达 to 时，才谈得上调整链上的类型实参；
+        // 到不了就是确定不兼容
+        let Some(lifted) = crate::subtype::find_super_keeping_raw(db, from, *to_class) else {
+            return true;
+        };
+        let lifted_args = lifted.type_args();
+        !lifted_args.is_empty()
+            && lifted_args.len() == to_args.len()
+            && lifted_args
+                .iter()
+                .zip(to_args.iter())
+                .any(|(a, b)| distinct(a, b))
+    }
+
+    /// 调用的接收者链上有没有原始类型。原始类型上的成员类型是擦除后的
+    /// （`rawMap.entrySet()` 是 `Set<Entry<Object, Object>>`），实参可以靠未经检查的转换传进去，
+    /// 不能拿来下"不兼容"的结论。
+    fn chain_involves_raw(&self, expr: &ast::Expr) -> bool {
+        let mut current = expr.clone();
+        loop {
+            let receiver = match &current {
+                ast::Expr::ParenExpr(paren) => match paren.expr() {
+                    Some(inner) => inner,
+                    None => return false,
+                },
+                ast::Expr::MethodCall(call) => match call.receiver() {
+                    Some(receiver) => receiver,
+                    None => return false,
+                },
+                ast::Expr::FieldAccess(access) => match access.receiver() {
+                    Some(receiver) => receiver,
+                    None => return false,
+                },
+                _ => return false,
+            };
+            if self
+                .result
+                .type_of(receiver.syntax().text_range())
+                .is_some_and(|ty| self.mentions_raw(ty))
+            {
+                return true;
+            }
+            current = receiver;
+        }
     }
 
     /// 类型变量属于当前方法，或者当前类及其外层类（不是某个函数式接口等别处的类型参数）。
@@ -1708,6 +1962,8 @@ impl<'a> InferCtx<'a> {
             return;
         };
         let wrong = match ty {
+            // `for (int i : null)`：null 既不是数组也不是 Iterable
+            Ty::Null => true,
             Ty::Primitive(_) => true,
             Ty::Class(..) => self.reliable_class(ty).is_some_and(|class| {
                 !is_assignable(self.db, &Ty::class(class), &Ty::class(iterable))
@@ -2239,7 +2495,8 @@ impl<'a> InferCtx<'a> {
                     self.bind_pattern(&pattern, scrutinee);
                 }
                 if let Some(guard) = label.guard().and_then(|g| g.expr()) {
-                    self.infer_expr(&guard, Some(&Ty::BOOLEAN));
+                    // guard 必须是 boolean（JLS 14.11.1）；和 if 条件一样检查，未知类型不报
+                    self.infer_condition(&guard);
                 }
             }
             let is_arrow = case.is_arrow();
@@ -2320,39 +2577,121 @@ impl<'a> InferCtx<'a> {
             }
             ast::Pattern::RecordPattern(it) => {
                 let record_ty = it.ty().map_or(Ty::Unknown, |t| self.lower_ty(&t));
-                // 记录组件 = 该类按声明顺序的实例字段
-                let components: Vec<Ty> = match &record_ty {
-                    Ty::Class(class, args) => {
-                        let subst = crate::ty::Subst::for_class(self.db, *class, args);
-                        class_data(self.db, *class)
-                            .map(|data| {
-                                data.fields
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(_, f)| !f.flags.is_static())
-                                    .map(|(idx, _)| {
-                                        field_ty(
-                                            self.db,
-                                            FieldId {
-                                                class: *class,
-                                                idx: idx as u32,
-                                            },
-                                        )
-                                        .subst(&subst)
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default()
+                // 记录组件 = 该类按声明顺序的实例字段。模式写成原始类型（没写类型实参）时，
+                // 组件类型按选择器到该记录类的父类型的类型实参算：
+                // `Box<String> b instanceof Box(var v)` 里的 `v` 是 String。
+                let mut components: Vec<Ty> = Vec::new();
+                let mut is_record = false;
+                if let Ty::Class(class, args) = &record_ty {
+                    if let Some(data) = class_data(self.db, *class) {
+                        if data.kind == ClassKind::Record {
+                            is_record = true;
+                            let selector_super = if args.is_empty() {
+                                find_super(self.db, matched, *class)
+                            } else {
+                                None
+                            };
+                            let effective: &[Ty] = if args.is_empty() {
+                                selector_super.as_ref().map_or(&[], |ty| ty.type_args())
+                            } else {
+                                args
+                            };
+                            let subst = crate::ty::Subst::for_class(self.db, *class, effective);
+                            components = data
+                                .fields
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, f)| !f.flags.is_static())
+                                .map(|(idx, _)| {
+                                    field_ty(
+                                        self.db,
+                                        FieldId {
+                                            class: *class,
+                                            idx: idx as u32,
+                                        },
+                                    )
+                                    .subst(&subst)
+                                })
+                                .collect();
+                        }
                     }
-                    _ => Vec::new(),
-                };
-                for (i, sub) in it.patterns().enumerate() {
+                }
+                let nested: Vec<ast::Pattern> = it.patterns().collect();
+                let type_range = it
+                    .ty()
+                    .map(|t| t.syntax().text_range())
+                    .unwrap_or_else(|| it.syntax().text_range());
+                if is_record {
+                    // 模式类型和选择器（或外层组件）的类型必须能相互转换（JLS 14.30.3）：
+                    // 类型实参对不上（`Box<String> b instanceof Box<Integer>(...)`）也在这里报
+                    if !self.suppress_unresolved
+                        && !matched.contains_unknown()
+                        && self.cast_is_impossible(matched, &record_ty)
+                    {
+                        self.diagnostic(
+                            type_range,
+                            InferDiagnosticKind::TypeMismatch {
+                                expected: record_ty.display(self.db),
+                                actual: matched.display(self.db),
+                            },
+                        );
+                    }
+                    if nested.len() != components.len() {
+                        let required = components
+                            .iter()
+                            .map(|ty| ty.display(self.db))
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        let found = nested
+                            .iter()
+                            .map(pattern_written_type)
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        self.diagnostic(
+                            type_range,
+                            InferDiagnosticKind::RecordPatternArity { required, found },
+                        );
+                    }
+                }
+                for (i, sub) in nested.into_iter().enumerate() {
                     let component = components.get(i).cloned().unwrap_or(Ty::Unknown);
+                    if is_record {
+                        self.check_component_pattern(&sub, &component);
+                    }
                     self.bind_pattern(&sub, &component);
                 }
             }
             ast::Pattern::UnnamedPattern(_) => {}
         }
+    }
+
+    /// 记录模式的分量模式写了明确的类型时，它必须和组件类型能相互转换：
+    /// `Point(String x, int y)` 里 int 组件配 String 模式。
+    fn check_component_pattern(&mut self, pattern: &ast::Pattern, component: &Ty) {
+        let ast::Pattern::TypePattern(it) = pattern else {
+            return;
+        };
+        let Some(t) = it.ty() else {
+            return;
+        };
+        if lower_type(&t).is_var() {
+            return;
+        }
+        let pattern_ty = self.lower_ty(&t);
+        if self.suppress_unresolved
+            || component.contains_unknown()
+            || pattern_ty.contains_unknown()
+            || !self.cast_is_impossible(component, &pattern_ty)
+        {
+            return;
+        }
+        self.diagnostic(
+            t.syntax().text_range(),
+            InferDiagnosticKind::TypeMismatch {
+                expected: pattern_ty.display(self.db),
+                actual: component.display(self.db),
+            },
+        );
     }
 
     /// 体里的类（局部类、它的成员类和匿名类）的声明节点对应的类。
@@ -2402,6 +2741,7 @@ impl<'a> InferCtx<'a> {
                 class: Some(class),
                 method: None,
                 in_class_header: false,
+                decl_limit: Some(self.source.decl_limit(body.syntax().text_range().start())),
             };
         }
         self.frames.push(Frame {
