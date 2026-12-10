@@ -25,6 +25,7 @@ pub use redundancy::{redundancy_fixes, RedundancyFix};
 pub use spring::config_file_diagnostics;
 pub use suppress::suppression_key;
 mod annotation_targets;
+mod annotation_use;
 mod arrays;
 mod blank_final;
 mod boxing;
@@ -32,6 +33,7 @@ mod bug_patterns;
 mod collections;
 mod constructor_rules;
 mod dead_stores;
+mod declaration_syntax;
 mod diamond;
 mod duplicate_class;
 mod empty_blocks;
@@ -42,6 +44,8 @@ mod jumps;
 mod lambda_rules;
 mod lambdas;
 mod language_level;
+mod literals;
+mod lombok_rules;
 mod loops;
 mod map_api;
 mod may_be_static;
@@ -50,6 +54,7 @@ mod nullness;
 mod optionals;
 mod pattern_rules;
 mod pattern_vars;
+mod placement;
 mod probable_bugs;
 mod raw_types;
 mod recursion;
@@ -62,6 +67,7 @@ mod suspicious_calls;
 mod switch_rules;
 pub mod timing;
 mod try_resources;
+mod type_declarations;
 mod typeck;
 mod unchecked;
 mod var_usage;
@@ -95,6 +101,8 @@ pub enum DiagnosticCode {
     TypeMismatch,
     ArgumentMismatch,
     AmbiguousCall,
+    /// 两条按需静态导入带进不同的同名成员
+    AmbiguousImport,
     TypeArgOutOfBounds,
     BadOperand,
     DuplicateVariable,
@@ -106,8 +114,22 @@ pub enum DiagnosticCode {
     StaticContext,
     MissingImplementation,
     InvalidOverride,
+    /// 继承来的默认方法之间有冲突，或者默认方法和抽象方法冲突（JLS §8.4.8.4、§9.4.1）
+    IncompatibleDefaults,
     /// 非法的修饰符组合，或在不允许的位置用了修饰符
     IllegalModifiers,
+    /// 字面量的词法错误：下划线位置、转义字符、二进制字面量没有数字等
+    IllegalLiteral,
+    /// 语法树接受、javac 拒绝的声明写法：没有返回类型的方法、参数表的写法、缺少方法体等
+    InvalidDeclaration,
+    /// 声明放在 javac 不接受的位置：if 分支、循环体里的声明，局部注解类型，接口里的初始化块
+    NotAllowedHere,
+    /// 数组创建或数组初始化器的写法不对
+    InvalidArrayCreation,
+    /// 公共顶层类型和文件名不一致
+    PublicTypeFileName,
+    /// import 之间多余的分号（Java 21 起）
+    ExtraneousSemicolon,
     /// 两个方法的形参擦除之后相同，但互不覆写
     NameClash,
     /// 记录体里的实例字段（JLS 8.10.1：记录里的字段必须是 static）
@@ -124,6 +146,8 @@ pub enum DiagnosticCode {
     NonExhaustiveSwitch,
     DominatedCase,
     UnresolvedImport,
+    /// 单类型 import 的简单名和本文件的顶层类型或另一个单类型 import 冲突（JLS 7.5.1）
+    ConflictingImport,
     UnresolvedModule,
     CompactSourceFile,
     FeatureNotAvailable,
@@ -142,6 +166,8 @@ pub enum DiagnosticCode {
     ExceptionNeverThrown,
     /// 前面的 catch 已经接住了这个异常
     UnreachableCatch,
+    /// `try` 既没有 catch、finally，也没有资源声明
+    TryWithoutCatchOrFinally,
     /// `final` 字段没有被初值、初始化块或构造器赋值
     UninitializedFinalField,
     /// 初始化式里读取后面才声明的字段，或者读取正在初始化的字段自己
@@ -200,6 +226,8 @@ pub enum DiagnosticCode {
     DuplicateCaseLabel,
     /// `case` 标签不是常量表达式
     NonConstantCaseLabel,
+    /// `case` 常量标签的类型不能转换成 switch 选择器的类型
+    IncompatibleCaseLabel,
     /// JLS 14.7：嵌套作用域里重复声明的同名标签
     DuplicateLabel,
     /// `this(...)` / `super(...)` 在构造器里重复出现
@@ -229,6 +257,13 @@ pub enum DiagnosticCode {
     DuplicateCondition,
     /// 注解的 `@Target` 不允许用在这种声明上
     AnnotationNotApplicable,
+    /// 注解的使用方式或声明方式不对：元素名不存在、重复、缺少默认值、值的类型不兼容、
+    /// 单元素简写用错，元素类型 / 形参 / 循环类型 / 默认值 / @Repeatable 容器不合法
+    /// 注解的使用方式或声明方式不对：元素名不存在、重复、缺少默认值、值的类型不兼容、
+    /// 单元素简写用错，元素类型 / 形参 / 循环类型 / 默认值 / @Repeatable 容器不合法
+    InvalidAnnotation,
+    /// Lombok 注解用在它不支持的声明上、参数互相冲突，或者 `val` 推断不出类型
+    InvalidLombok,
     /// lambda 写在了没有目标类型的位置（运算符的操作数、调用的接收者等）
     MisplacedLambda,
     /// 未经检查的转换、调用和强制转换（javac 的 `-Xlint:unchecked`）
@@ -244,12 +279,16 @@ pub enum DiagnosticCode {
     /// 多 catch 的备选类型有子类关系（JLS 14.20）
     MulticatchSubclass,
     /// `extends` / `implements` 里的类型类别不对：类写在 `implements` 里、类写在接口的
-    /// `extends` 里、接口写在类的 `extends` 里、继承枚举
+    /// `extends` 里、接口写在类的 `extends` 里、继承枚举，以及重复的接口
     InvalidSupertype,
     /// `B.this` 的 `B` 不是当前类的词法外层类（JLS 15.8.4）
     NotEnclosingClass,
     /// 同一个包里（同一个编译单元或同一编译上下文的两个文件）声明了同名的顶层类型
     DuplicateClass,
+    /// `_` 用在无名变量 / 模式不允许的位置（读、赋值目标、方法形参等）
+    UnderscoreNotAllowed,
+    /// 声明写在了不允许的位置（目前是方法里的注解类型声明）
+    MisplacedDeclaration,
 }
 
 impl DiagnosticCode {
@@ -263,6 +302,7 @@ impl DiagnosticCode {
             DiagnosticCode::TypeMismatch => "type-mismatch",
             DiagnosticCode::ArgumentMismatch => "argument-mismatch",
             DiagnosticCode::AmbiguousCall => "ambiguous-call",
+            DiagnosticCode::AmbiguousImport => "ambiguous-import",
             DiagnosticCode::TypeArgOutOfBounds => "type-arg-out-of-bounds",
             DiagnosticCode::BadOperand => "bad-operand",
             DiagnosticCode::DuplicateVariable => "duplicate-variable",
@@ -273,7 +313,14 @@ impl DiagnosticCode {
             DiagnosticCode::StaticContext => "static-context",
             DiagnosticCode::MissingImplementation => "missing-implementation",
             DiagnosticCode::InvalidOverride => "invalid-override",
+            DiagnosticCode::IncompatibleDefaults => "incompatible-defaults",
             DiagnosticCode::IllegalModifiers => "illegal-modifiers",
+            DiagnosticCode::IllegalLiteral => "illegal-literal",
+            DiagnosticCode::InvalidDeclaration => "invalid-declaration",
+            DiagnosticCode::NotAllowedHere => "not-allowed-here",
+            DiagnosticCode::InvalidArrayCreation => "invalid-array-creation",
+            DiagnosticCode::PublicTypeFileName => "public-type-file-name",
+            DiagnosticCode::ExtraneousSemicolon => "extraneous-semicolon",
             DiagnosticCode::NameClash => "name-clash",
             DiagnosticCode::InvalidRecordField => "invalid-record-field",
             DiagnosticCode::IllegalRecordComponentName => "illegal-record-component-name",
@@ -284,6 +331,7 @@ impl DiagnosticCode {
             DiagnosticCode::NonExhaustiveSwitch => "non-exhaustive-switch",
             DiagnosticCode::DominatedCase => "dominated-case",
             DiagnosticCode::UnresolvedImport => "unresolved-import",
+            DiagnosticCode::ConflictingImport => "conflicting-import",
             DiagnosticCode::UnresolvedModule => "unresolved-module",
             DiagnosticCode::CompactSourceFile => "compact-source-file",
             DiagnosticCode::FeatureNotAvailable => "feature-not-available",
@@ -300,6 +348,7 @@ impl DiagnosticCode {
             DiagnosticCode::UnhandledException => "unhandled-exception",
             DiagnosticCode::ExceptionNeverThrown => "exception-never-thrown",
             DiagnosticCode::UnreachableCatch => "unreachable-catch",
+            DiagnosticCode::TryWithoutCatchOrFinally => "try-without-catch-or-finally",
             DiagnosticCode::UninitializedFinalField => "uninitialized-final-field",
             DiagnosticCode::IllegalForwardReference => "illegal-forward-reference",
             DiagnosticCode::IllegalEnumStaticReference => "illegal-enum-static-reference",
@@ -350,6 +399,7 @@ impl DiagnosticCode {
             DiagnosticCode::MisplacedReturn => "misplaced-return",
             DiagnosticCode::DuplicateCaseLabel => "duplicate-case-label",
             DiagnosticCode::NonConstantCaseLabel => "non-constant-case-label",
+            DiagnosticCode::IncompatibleCaseLabel => "incompatible-case-label",
             DiagnosticCode::DuplicateLabel => "duplicate-label",
             DiagnosticCode::RedundantConstructorCall => "redundant-constructor-call",
             DiagnosticCode::MisplacedConstructorCall => "misplaced-constructor-call",
@@ -373,6 +423,8 @@ impl DiagnosticCode {
             DiagnosticCode::DuplicateBranches => "duplicate-branches",
             DiagnosticCode::DuplicateCondition => "duplicate-condition",
             DiagnosticCode::AnnotationNotApplicable => "annotation-not-applicable",
+            DiagnosticCode::InvalidAnnotation => "invalid-annotation",
+            DiagnosticCode::InvalidLombok => "invalid-lombok",
             DiagnosticCode::MisplacedLambda => "misplaced-lambda",
             DiagnosticCode::Unchecked => "unchecked",
             DiagnosticCode::CyclicInheritance => "cyclic-inheritance",
@@ -383,6 +435,8 @@ impl DiagnosticCode {
             DiagnosticCode::InvalidSupertype => "invalid-supertype",
             DiagnosticCode::NotEnclosingClass => "not-enclosing-class",
             DiagnosticCode::DuplicateClass => "duplicate-class",
+            DiagnosticCode::UnderscoreNotAllowed => "underscore-not-allowed",
+            DiagnosticCode::MisplacedDeclaration => "misplaced-declaration",
         }
     }
 }
@@ -601,6 +655,17 @@ fn infer_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     ),
                     DiagnosticCode::AmbiguousCall,
                 ),
+                InferDiagnosticKind::InvalidMethodRef { reason } => (
+                    base_db::tr!("方法引用不合法：{reason}", "Invalid method reference: {reason}"),
+                    DiagnosticCode::TypeMismatch,
+                ),
+                InferDiagnosticKind::AmbiguousImport { name } => (
+                    base_db::tr!(
+                        "引用 {name} 有歧义",
+                        "reference to {name} is ambiguous"
+                    ),
+                    DiagnosticCode::AmbiguousImport,
+                ),
                 InferDiagnosticKind::LambdaArity {
                     target,
                     expected,
@@ -623,6 +688,24 @@ fn infer_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     base_db::tr!(
                         "lambda 体缺少返回值：`{target}` 的方法要返回 `{expected}`",
                         "Lambda body is missing a return value: the method of `{target}` returns `{expected}`"
+                    ),
+                    DiagnosticCode::TypeMismatch,
+                ),
+                InferDiagnosticKind::NotFunctionalInterface { target } => (
+                    base_db::tr!(
+                        "`{target}` 不是函数式接口",
+                        "`{target}` is not a functional interface"
+                    ),
+                    DiagnosticCode::TypeMismatch,
+                ),
+                InferDiagnosticKind::LambdaParameterMismatch {
+                    target,
+                    expected,
+                    found,
+                } => (
+                    base_db::tr!(
+                        "lambda 形参类型不兼容：`{target}` 的方法需要 `{expected}`，实际是 `{found}`",
+                        "Incompatible parameter types in lambda expression: `{target}` expects `{expected}`, found `{found}`"
                     ),
                     DiagnosticCode::TypeMismatch,
                 ),
@@ -673,12 +756,33 @@ fn infer_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     base_db::tr!("`{name}` 不是外层类", "`{name}` is not an enclosing class"),
                     DiagnosticCode::NotEnclosingClass,
                 ),
+                InferDiagnosticKind::StaticMethodViaSuper { name, qualifier } => (
+                    base_db::tr!(
+                        "`{qualifier}` 的静态接口方法 `{name}` 不能通过 super 调用",
+                        "Static interface method `{name}` of `{qualifier}` cannot be invoked via super"
+                    ),
+                    DiagnosticCode::StaticContext,
+                ),
                 InferDiagnosticKind::InstanceofTypeParam { ty } => (
                     base_db::tr!(
                         "`instanceof` 后面需要具体类型，不能是类型变量 `{ty}`",
                         "Unexpected type for `instanceof`: type variable `{ty}`"
                     ),
                     DiagnosticCode::TypeMismatch,
+                ),
+                InferDiagnosticKind::InstanceofPatternUnchecked { from, to } => (
+                    base_db::tr!(
+                        "`{from}` 不能安全地转换成 `{to}`：模式里不允许未经检查的转换",
+                        "`{from}` cannot be safely cast to `{to}`: unchecked conversion is not allowed in a pattern"
+                    ),
+                    DiagnosticCode::TypeMismatch,
+                ),
+                InferDiagnosticKind::RecordPatternArity { required, found } => (
+                    base_db::tr!(
+                        "记录模式的嵌套模式个数不对：需要 {required}，实际是 {found}",
+                        "Incorrect number of nested patterns (required: {required}) (found: {found})"
+                    ),
+                    DiagnosticCode::InvalidPattern,
                 ),
             };
             out.push(Diagnostic {
@@ -1117,6 +1221,20 @@ fn import_diagnostics(
     let cu = base_db::parse(db, file).tree();
     let used = used_identifiers(&cu);
     let mut seen: FxHashSet<(bool, bool, String)> = FxHashSet::default();
+    // JLS 7.5.1：单类型 import 的简单名不能和本编译单元的顶层类型重名。
+    let top_level: FxHashSet<String> = cu
+        .type_decls()
+        .filter_map(|decl| decl.name())
+        .map(|name| name.text().to_string())
+        .collect();
+    let package_name = cu
+        .package()
+        .and_then(|decl| decl.name())
+        .map(|name| name.text())
+        .unwrap_or_default();
+    // 单类型 import 的简单名 -> 最近一次导入的全名。相同的 import 写两遍是合法的，
+    // 只有简单名相同而全名不同才报错。
+    let mut single_type: FxHashMap<String, String> = FxHashMap::default();
 
     let graph = hir::module_graph(db);
     let access = module_access::ModuleAccess::for_file(db, file, &graph);
@@ -1204,6 +1322,45 @@ fn import_diagnostics(
                 hir::resolve_qualified_class_visible(db, file, &segments[..segments.len() - 1])
             {
                 static_import_member(db, class, last.as_str(), name.syntax().text_range(), out);
+            }
+        }
+
+        // JLS 7.5.1：单类型 import 之间、以及和本文件的顶层类型之间不能简单名相同。
+        // 按需 import 和静态 import 不参与；解析不了的 import 已经单独报过。
+        if !is_static && !on_demand {
+            let simple = last.as_str();
+            let full = name.text();
+            let duplicate = single_type
+                .get(simple)
+                .is_some_and(|previous| previous != &full);
+            single_type.insert(simple.to_owned(), full.clone());
+            // `package p; import p.List; class List {}` 导入的就是本文件里的类型，javac 接受。
+            let imports_self =
+                !package_name.is_empty() && full == format!("{package_name}.{simple}");
+            if duplicate {
+                out.push(Diagnostic {
+                    range: name.syntax().text_range(),
+                    message: base_db::tr!(
+                        "简单名相同的类型已由 `{}` 的单类型 import 定义过",
+                        "a type with the same simple name is already defined by the single-type-import of `{}`",
+                        simple
+                    ),
+                    severity: Severity::Error,
+                    code: DiagnosticCode::ConflictingImport,
+                    unused: false,
+                });
+            } else if !imports_self && top_level.contains(simple) {
+                out.push(Diagnostic {
+                    range: name.syntax().text_range(),
+                    message: base_db::tr!(
+                        "`{}` 已经在这个编译单元里定义过",
+                        "`{}` is already defined in this compilation unit",
+                        simple
+                    ),
+                    severity: Severity::Error,
+                    code: DiagnosticCode::ConflictingImport,
+                    unused: false,
+                });
             }
         }
 
@@ -1741,6 +1898,12 @@ fn compute_diagnostics(
             timing::timed("annotation_targets::annotation_target_diagnostics", || {
                 annotation_targets::annotation_target_diagnostics(db, file, &mut res)
             });
+            timing::timed("annotation_use::annotation_use_diagnostics", || {
+                annotation_use::annotation_use_diagnostics(db, file, &mut res)
+            });
+            timing::timed("lombok_rules::lombok_diagnostics", || {
+                lombok_rules::lombok_diagnostics(db, file, &mut res)
+            });
             timing::timed("typeck::initializer_references", || {
                 typeck::initializer_references(&View::file(db, file), &mut res)
             });
@@ -1872,6 +2035,18 @@ fn checked_groups(view: &View<'_>, groups: &mut Groups) {
     });
     timing::timed("var_usage::var_diagnostics", || {
         var_usage::var_diagnostics(view, &mut groups.typeck)
+    });
+    timing::timed("literals::literal_diagnostics", || {
+        literals::literal_diagnostics(view, &mut groups.typeck)
+    });
+    timing::timed("declaration_syntax::declaration_diagnostics", || {
+        declaration_syntax::declaration_diagnostics(view, &mut groups.typeck)
+    });
+    timing::timed("placement::placement_diagnostics", || {
+        placement::placement_diagnostics(view, &mut groups.typeck)
+    });
+    timing::timed("type_declarations::type_declaration_diagnostics", || {
+        type_declarations::type_declaration_diagnostics(view, &mut groups.typeck)
     });
     let out = &mut groups.inspections;
     timing::timed("flow::flow_diagnostics", || {
@@ -2440,6 +2615,118 @@ class O {
             ],
             "{diags:?}"
         );
+    }
+
+    /// 限定 super（`I.super.f()`、`O.super.f()`）的限定符必须是直接父接口或词法外层类
+    /// （JLS 15.11.2 / 15.12.1，#271）。javac：not an enclosing class: X。
+    #[test]
+    fn qualified_super_enclosing_type() {
+        // issue 271 的复现：I 不是 C 的父接口、A 只是 B 的父接口（不是 D 的直接父接口）
+        let diags = check(
+            r#"
+interface I { default void f() { } static void s() { } }
+interface J { }
+class C implements J {
+    public void f() { I.super.f(); }
+    public void g() { I.super.s(); }
+}
+interface A { default void f() { } }
+interface B extends A { }
+class D implements B { public void f() { A.super.f(); } }
+"#,
+        );
+        let reported: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::NotEnclosingClass)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(reported, ["I", "I", "A"], "{diags:?}");
+
+        // 类限定符必须是词法外层类：父类不是外层类
+        let diags = check(
+            r#"
+class A { void f() { } }
+class B extends A { void g() { A.super.f(); } }
+"#,
+        );
+        let reported: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::NotEnclosingClass)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(reported, ["A"], "{diags:?}");
+
+        // 接口限定符只看最内层类的直接父接口：外层类实现了 I，内层类不算；
+        // 接口嵌套在自己里面、内层类直接实现它时是合法的
+        let diags = check(
+            r#"
+interface I { default void f() { } }
+class O implements I {
+    class N {
+        void a() { I.super.f(); }
+    }
+}
+interface Outer {
+    default void f() { }
+    class Inner implements Outer {
+        void b() { Outer.super.f(); }
+    }
+}
+"#,
+        );
+        let reported: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::NotEnclosingClass)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(reported, ["I"], "{diags:?}");
+
+        // 直接父接口但方法是 static：javac：illegal static interface method call
+        let diags = check(
+            r#"
+interface S { static void s() { } }
+class E implements S { void g() { S.super.s(); } }
+"#,
+        );
+        let static_super: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::StaticContext)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(static_super, ["s"], "{diags:?}");
+    }
+
+    /// 合法的限定 super：直接实现的接口里的 default 方法；内层类里用外层类的 `X.super`
+    /// 访问 X 的父类成员；直接实现的接口用 `A.super.f()`。都不该报错。
+    #[test]
+    fn qualified_super_allowed() {
+        let diags = check(
+            r#"
+interface I { default void f() { } }
+class C implements I {
+    public void f() { I.super.f(); }
+    class Inner {
+        String s() { return C.super.toString(); }
+    }
+}
+interface A { default void f() { } }
+class E implements A { public void f() { A.super.f(); } }
+interface J { default void g() { } }
+interface K extends J { }
+class F implements K { public void g() { K.super.g(); } }
+"#,
+        );
+        let codes: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::NotEnclosingClass | DiagnosticCode::StaticContext
+                )
+            })
+            .map(|(code, text)| (*code, text.as_str()))
+            .collect();
+        assert_eq!(codes, Vec::<(DiagnosticCode, &str)>::new(), "{diags:?}");
     }
 
     /// 按路径给 fixture 里的文件指定模块和源码根（没列出的都算模块 0 的 main 源码根），
@@ -3731,6 +4018,61 @@ public class Main {
         assert!(wrong.is_empty(), "{diags:?}");
     }
 
+    /// 可变参数重载：展开后互相都不更具体时是歧义的（JLS 15.12.2.5）。`f(int, int...)` /
+    /// `f(int...)` 收 `f(1)`、`g(int...)` / `g(Integer...)` 收 `g(1)` 和 `g()`、
+    /// `k(int, Integer...)` / `k(Integer, int...)` 收 `(1, 2)`、`i(String...)` / `i(Integer...)`
+    /// 不收实参、`m(int, int...)` / `m(int...)` 收 `(1, 2)`。
+    /// 有一方严格更具体时不报：`h(int...)` 压过 `h(long...)`、`j(String...)` 压过
+    /// `j(Object...)`；固定参数个数的重载和只有一个候选的调用也不受影响。
+    #[test]
+    fn ambiguous_variable_arity_calls() {
+        let diags = check(
+            r#"
+public class Main {
+    static void f(int x, int... ys) { }
+    static void f(int... ys) { }
+    static void g(int... xs) { }
+    static void g(Integer... xs) { }
+    static void k(int a, Integer... xs) { }
+    static void k(Integer a, int... xs) { }
+    static void i(String... xs) { }
+    static void i(Integer... xs) { }
+    static void m(int a, int... xs) { }
+    static void m(int... xs) { }
+
+    static void h(int... xs) { }
+    static void h(long... xs) { }
+    static void j(String... xs) { }
+    static void j(Object... xs) { }
+
+    static void fixed(int x) { }
+    static void fixed(long x) { }
+    static void one(int... xs) { }
+
+    void t() {
+        f(1);
+        g(1);
+        g();
+        k(1, 2);
+        i();
+        m(1, 2);
+        h(1);
+        j("s");
+        fixed(1);
+        one(1);
+    }
+}
+"#,
+        );
+        let ambiguous: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::AmbiguousCall)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(ambiguous, ["f", "g", "g", "k", "i", "m"]);
+        assert_eq!(diags.len(), 6, "{diags:?}");
+    }
+
     /// 增强 `for` 的变量名后带数组括号（JLS 14.14.2 VariableDeclaratorId）：javac 编译的
     /// 各种拼写都不该有诊断，变量类型按 JLS 10.2 算上括号（`for (String s[] : a)` 里
     /// `s` 是 `String[]`）；`var` 带括号 javac 拒绝，诊断要保留。
@@ -4057,6 +4399,145 @@ class Main {
             ["Override", "Col", "Tmp", "FunctionalInterface"],
             "{diags:?}"
         );
+    }
+
+    #[test]
+    fn annotation_element_value_type_mismatches() {
+        let diags = check(
+            r#"
+@interface A1 { int v(); }
+@A1(v = "s") class C1 {}
+@interface A2 { int v(); }
+@A2(v = 1.5) class C2 {}
+@interface A3 { int v(); }
+@A3(v = null) class C3 {}
+@interface A4 { Class<?> value(); }
+@A4("x") class C4 {}
+"#,
+        );
+        let found: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InvalidAnnotation)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(found, ["\"s\"", "1.5", "null", "\"x\""], "{diags:?}");
+    }
+
+    #[test]
+    fn annotation_missing_default_value() {
+        let diags = check(
+            r#"
+@interface Ann { int value(); }
+@Ann class C {}
+@interface WithDefault { int value() default 1; }
+@WithDefault class D {}
+@interface Multi { int x(); int y() default 2; }
+@Multi class E {}
+"#,
+        );
+        let found: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InvalidAnnotation)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(found, ["Ann", "Multi"], "{diags:?}");
+    }
+
+    #[test]
+    fn annotation_unknown_element_name() {
+        let diags = check(
+            r#"
+@interface Ann { int value(); }
+@Ann(x = 1) class C {}
+"#,
+        );
+        let found: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InvalidAnnotation)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        // 未知的 x，以及没有给出的 value（javac 两条都报）
+        assert_eq!(found, ["Ann", "x"], "{diags:?}");
+    }
+
+    #[test]
+    fn annotation_duplicate_element() {
+        let diags = check(
+            r#"
+@interface Ann { int value(); }
+@Ann(value = 1, value = 2) class C {}
+"#,
+        );
+        let found: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InvalidAnnotation)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(found, ["value"], "{diags:?}");
+    }
+
+    #[test]
+    fn annotation_single_element_shorthand_needs_value() {
+        let diags = check(
+            r#"
+@interface One { int x(); }
+@One(1) class C {}
+@interface Two { int x(); int y() default 0; }
+@Two(1) class D {}
+"#,
+        );
+        let found: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InvalidAnnotation)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(found, ["One", "1", "Two", "1"], "{diags:?}");
+    }
+
+    #[test]
+    fn legal_annotation_element_values_are_accepted() {
+        let diags = check(
+            r#"
+@interface Inner { int n() default 0; }
+@interface E {
+    int i();
+    int sum();
+    int neg();
+    char c();
+    char c2();
+    byte b();
+    byte b2();
+    short s();
+    long l();
+    float f();
+    double d();
+    boolean z();
+    String str();
+    Class<?> cls();
+    Class<?> cls2();
+    java.lang.annotation.ElementType e();
+    int[] arr();
+    int[] single();
+    String[] strs();
+    String[] strs2();
+    Inner nested();
+    Inner[] nestedArr();
+    String maybe();
+    int k();
+    int max();
+}
+class Constants { static final int K = 3; }
+@E(i = 1, sum = 1 + 2, neg = -1, c = 'x', c2 = 1, b = 1, b2 = 'x', s = 1, l = 1,
+   f = 1, d = 1.5, z = true, str = "a" + "b", cls = String.class, cls2 = int.class,
+   e = java.lang.annotation.ElementType.TYPE, arr = {1, 2}, single = 1, strs = "a",
+   strs2 = {"b"}, nested = @Inner, nestedArr = @Inner, maybe = "m",
+   k = Constants.K, max = Integer.MAX_VALUE)
+class C {}
+@Deprecated class D {}
+@SuppressWarnings("unused") class F {}
+"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
     }
 
     #[test]
@@ -4508,6 +4989,176 @@ class Main {
         assert_eq!(
             unused,
             ["import java.util.List;", "import java.util.Iterator;"],
+            "{diags:?}"
+        );
+    }
+
+    #[test]
+    fn reports_single_type_import_conflicting_with_top_level_type() {
+        let diags = check(
+            r#"
+import java.util.List;
+class List {}
+"#,
+        );
+        let conflicts: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::ConflictingImport)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(conflicts, ["java.util.List"], "{diags:?}");
+    }
+
+    #[test]
+    fn reports_two_single_type_imports_with_the_same_simple_name() {
+        let diags = check(
+            r#"
+//- /app/Main.java
+import java.util.List;
+import other.List;
+
+class Main {}
+//- /app/Other.java
+package other;
+public class List {}
+"#,
+        );
+        let conflicts: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::ConflictingImport)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(conflicts, ["other.List"], "{diags:?}");
+    }
+
+    /// 同一个简单名的 import 不止两个时，每个和上一个不同的 import 都报。
+    #[test]
+    fn reports_every_single_type_import_after_the_first() {
+        let diags = check(
+            r#"
+//- /app/Main.java
+import java.util.List;
+import other.List;
+import java.util.List;
+
+class Main {}
+//- /app/Other.java
+package other;
+public class List {}
+"#,
+        );
+        let conflicts: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::ConflictingImport)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(conflicts, ["other.List", "java.util.List"], "{diags:?}");
+    }
+
+    /// 顶层类型和 import 同时冲突时，第一个 import 报"编译单元里已定义"，
+    /// 后面的不同 import 报"单类型 import 已定义"（和 javac 一致）。
+    #[test]
+    fn top_level_type_and_duplicate_import_report_both_rules() {
+        let diags = check(
+            r#"
+//- /app/Main.java
+import java.util.List;
+import other.List;
+class List {}
+//- /app/Other.java
+package other;
+public class List {}
+"#,
+        );
+        let conflicts: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::ConflictingImport)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(conflicts, ["java.util.List", "other.List"], "{diags:?}");
+
+        let messages: Vec<String> = check_messages(
+            r#"
+//- /app/Main.java
+import java.util.List;
+import other.List;
+class List {}
+//- /app/Other.java
+package other;
+public class List {}
+"#,
+        )
+        .into_iter()
+        .filter(|(code, _)| *code == DiagnosticCode::ConflictingImport)
+        .map(|(_, message)| message)
+        .collect();
+        let unit = |name: &str| {
+            [
+                format!("`{name}` 已经在这个编译单元里定义过"),
+                format!("`{name}` is already defined in this compilation unit"),
+            ]
+        };
+        let single = |name: &str| {
+            [
+                format!("简单名相同的类型已由 `{name}` 的单类型 import 定义过"),
+                format!(
+                    "a type with the same simple name is already defined by the single-type-import of `{name}`"
+                ),
+            ]
+        };
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert!(unit("List").contains(&messages[0]), "{messages:?}");
+        assert!(single("List").contains(&messages[1]), "{messages:?}");
+    }
+
+    /// 合法的单类型 import：不同简单名、同包另一个文件里的同名类型、
+    /// 本文件里嵌套的同名类型、导入本文件自己的顶层类型。
+    #[test]
+    fn accepts_legal_single_type_imports() {
+        let diags = check(
+            r#"
+//- /app/Main.java
+package p;
+import java.util.List;
+import java.util.Map;
+
+class Main {
+    java.util.List<String> names;
+    Map<String, String> entries;
+
+    static class List {}
+}
+//- /app/List.java
+package p;
+class List {}
+"#,
+        );
+        assert!(
+            !diags
+                .iter()
+                .any(|(code, _)| *code == DiagnosticCode::ConflictingImport),
+            "{diags:?}"
+        );
+        assert!(
+            !diags
+                .iter()
+                .any(|(code, _)| *code == DiagnosticCode::TypeMismatch),
+            "{diags:?}"
+        );
+
+        let diags = check(
+            r#"
+//- /app/Self.java
+package self;
+import self.List;
+class List {}
+"#,
+        );
+        assert!(
+            !diags.iter().any(|(code, _)| matches!(
+                code,
+                DiagnosticCode::ConflictingImport | DiagnosticCode::UnresolvedImport
+            )),
             "{diags:?}"
         );
     }
@@ -4977,6 +5628,133 @@ class Main {
         );
     }
 
+    /// 循环经普通 `break` 离开时，break 路径上的赋值状态也要参与循环之后的合并（#287）。
+    #[test]
+    fn loop_break_paths_keep_definite_assignment() {
+        let diags = check(
+            r#"
+class Main {
+    static boolean flag = true;
+    static int n;
+
+    void whileTrue() {
+        int x;
+        while (true) { if (flag) break; x = 1; }
+        int y = x;
+    }
+
+    void doWhileTrue() {
+        int x;
+        do { if (flag) break; x = 1; } while (true);
+        int y = x;
+    }
+
+    void forEver() {
+        int x;
+        for (;;) { if (flag) break; x = 1; }
+        int y = x;
+    }
+
+    void whileFlag() {
+        int x;
+        while (flag) { x = 1; break; }
+        int y = x;
+    }
+
+    void doContinue() {
+        int x;
+        do { if (flag) continue; x = 1; } while (flag);
+        int y = x;
+    }
+
+    void doContinueInSwitch() {
+        int x;
+        do {
+            switch (n) {
+                case 1: continue;
+                default: break;
+            }
+            x = 1;
+        } while (flag);
+        int y = x;
+    }
+
+    void clean() {
+        int a;
+        while (true) { a = 1; break; }
+        int b = a;
+        int c;
+        lbl: while (true) { c = 1; if (flag) break lbl; }
+        int d = c;
+        int e;
+        do { e = 1; if (flag) continue; } while (flag);
+        int f = e;
+        int g;
+        while (true) {
+            switch (n) { case 1: break; default: break; }
+            g = 1;
+            break;
+        }
+        int h = g;
+    }
+}
+"#,
+        );
+        let uninit: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UninitializedVariable)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        // while / do-while / for / while(flag) / do-while 的 continue（含 switch 里的）各一处；其余都干净
+        assert_eq!(uninit, ["x", "x", "x", "x", "x", "x"], "{diags:?}");
+    }
+
+    /// blank final：break 路径没赋值时构造器仍算没初始化；有一条 break 路径赋值过时，
+    /// 循环之后的再次赋值是重复赋值（#287）。
+    #[test]
+    fn blank_finals_through_loop_breaks() {
+        let diags = check(
+            r#"
+class Main {
+    static class Ctor {
+        final int f;
+        Ctor(boolean c) { while (true) { if (c) break; f = 1; break; } }
+    }
+
+    static class CleanCtor {
+        final int f;
+        CleanCtor(boolean c) { while (true) { f = 1; break; } }
+    }
+
+    static class TwiceCtor {
+        final int f;
+        TwiceCtor(boolean c) { while (true) { if (c) { f = 1; break; } break; } f = 2; }
+    }
+
+    void localTwice(boolean c) {
+        final int f;
+        while (true) { if (c) { f = 1; break; } break; }
+        f = 2;
+    }
+}
+"#,
+        );
+        let uninit_fields: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UninitializedFinalField)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        // 只有 Ctor：break 路径跳过了 `f = 1`
+        assert_eq!(uninit_fields.len(), 1, "{diags:?}");
+        let assigns: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::AssignToFinal)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        // TwiceCtor 和 localTwice 的第二条路径上的 `f = 2`
+        assert_eq!(assigns, ["f", "f"], "{diags:?}");
+    }
+
     /// 断言可以被禁用，条件和消息里的赋值不能让局部变量在之后算作已赋值（#290）。
     /// 断言里的读取照常报，并且和 javac 一样，条件里报过之后后面的读取还会再报。
     #[test]
@@ -5107,6 +5885,157 @@ class Main {
         assert_eq!(uninit, ["a", "b", "c", "d", "a", "c"], "{diags:?}");
     }
 
+    /// switch 之后只有所有路径都赋值才算确定赋值：某个分支没赋值时要报。
+    #[test]
+    fn switch_paths_that_do_not_assign_are_reported() {
+        let diags = check(
+            r#"
+class Main {
+    void statement(int n) {
+        int x;
+        switch (n) { case 1: x = 1; break; case 2: break; default: x = 2; }
+        int y = x;
+    }
+
+    void expression(int n) {
+        int x;
+        int r = switch (n) { case 1 -> { x = 1; yield 0; } default -> 0; };
+        int y = x;
+    }
+
+    void arrowStatement(int n) {
+        int x;
+        switch (n) { case 1 -> x = 1; default -> { } }
+        int y = x;
+    }
+
+    void missingDefault(int n) {
+        int x;
+        switch (n) { case 1: x = 1; break; }
+        int y = x;
+    }
+
+    void blankFinal(int n) {
+        final int f;
+        switch (n) { case 1: f = 1; break; case 2: break; default: f = 2; }
+        System.out.println(f);
+    }
+
+    static class Ctor {
+        final int f;
+        Ctor(int n) {
+            switch (n) { case 1: f = 1; break; case 2: break; default: f = 2; }
+        }
+    }
+}
+"#,
+        );
+        let uninit: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::UninitializedVariable | DiagnosticCode::UninitializedFinalField
+                )
+            })
+            .map(|(_, text)| text.as_str())
+            .collect();
+        // 构造器那条的范围是方法体的 `}`
+        assert_eq!(uninit, ["x", "x", "x", "x", "f", "}"], "{diags:?}");
+    }
+
+    /// 所有路径都赋值的 switch 不能误报：有 `default`、穷尽的 switch 表达式、贯穿、
+    /// 以及所有分支都跳走的情形。
+    #[test]
+    fn switch_paths_that_assign_everywhere_are_clean() {
+        let diags = check(
+            r#"
+class Main {
+    int statement(int n) {
+        int x;
+        switch (n) { case 1: x = 1; break; default: x = 2; }
+        return x;
+    }
+
+    int expression(int n) {
+        int x;
+        int r = switch (n) { case 1 -> { x = 1; yield 0; } default -> { x = 2; yield 1; } };
+        return x + r;
+    }
+
+    int fallthrough(int n) {
+        int x;
+        switch (n) { case 1: case 2: x = 1; break; default: x = 2; }
+        return x;
+    }
+
+    int fallthroughIntoDefault(int n) {
+        int x;
+        switch (n) { case 1: x = 1; default: x = 2; }
+        return x;
+    }
+
+    int returningCases(int n) {
+        int x;
+        switch (n) { case 1: x = 1; return x; default: throw new RuntimeException(); }
+    }
+
+    static class Ctor {
+        final int f;
+        Ctor(int n) {
+            switch (n) { case 1: f = 1; break; default: f = 2; }
+        }
+    }
+}
+"#,
+        );
+        let relevant: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::UninitializedVariable | DiagnosticCode::UninitializedFinalField
+                )
+            })
+            .collect();
+        assert!(relevant.is_empty(), "{diags:?}");
+    }
+
+    /// blank final 的重复赋值按所有路径的并集判断：只要有一条路径赋值过，再赋值就报。
+    #[test]
+    fn repeated_assignment_to_blank_finals_after_switch() {
+        let diags = check(
+            r#"
+class Main {
+    void somePathAssigns(int n) {
+        final int f;
+        switch (n) { case 1: f = 1; break; case 2: break; default: f = 2; }
+        f = 3;
+    }
+
+    void noPathAssigns(int n) {
+        final int f;
+        switch (n) { case 1: break; default: break; }
+        f = 1;
+        System.out.println(f);
+    }
+
+    void arrowSomePathAssigns(int n) {
+        final int f;
+        int r = switch (n) { case 1 -> { f = 1; yield 0; } default -> 0; };
+        f = 2;
+    }
+}
+"#,
+        );
+        let assigns: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::AssignToFinal)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(assigns, ["f", "f"], "{diags:?}");
+    }
+
     #[test]
     fn reports_unhandled_checked_exceptions() {
         let diags = check(
@@ -5148,6 +6077,73 @@ class Main {
         );
     }
 
+    /// #299：隐式默认构造器调用父类构造器时，父类声明的受检异常也要在 `new` 处检查。
+    #[test]
+    fn default_constructor_inherits_checked_exceptions() {
+        let diags = check(
+            r#"
+class E1 extends Exception {}
+class B { B() throws E1 {} }
+class D extends B {}
+class Use { void u() { new D(); } }
+"#,
+        );
+        let unhandled: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnhandledException)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(unhandled, ["D"], "{diags:?}");
+    }
+
+    #[test]
+    fn default_constructor_inherited_checked_exceptions_handled() {
+        let diags = check(
+            r#"
+class E1 extends Exception {}
+class B { B() throws E1 {} }
+class D extends B { D() throws E1 {} }
+class Plain {}
+class Sub extends Plain {}
+class Use {
+    void caught() { try { new D(); } catch (E1 e) { } }
+    void declared() throws E1 { new D(); }
+    void plain() { new Sub(); }
+}
+"#,
+        );
+        let unhandled: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnhandledException)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert!(unhandled.is_empty(), "{diags:?}");
+    }
+
+    /// 没有声明构造器的类链：每一层默认构造器都继承上一层抛出的受检异常。
+    #[test]
+    fn default_constructor_inherits_checked_exceptions_through_chain() {
+        let diags = check(
+            r#"
+class E1 extends Exception {}
+class B { B() throws E1 {} }
+class C extends B {}
+class D extends C {}
+class Use {
+    void c() { new C(); }
+    void d() { new D(); }
+    void caught() { try { new D(); } catch (E1 e) { } }
+}
+"#,
+        );
+        let unhandled: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnhandledException)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(unhandled, ["C", "D"], "{diags:?}");
+    }
+
     #[test]
     fn checked_exceptions_in_initializer_blocks() {
         let diags = check(
@@ -5178,8 +6174,288 @@ class Main {
             .filter(|(code, _)| *code == DiagnosticCode::UnhandledException)
             .map(|(_, text)| text.as_str())
             .collect();
-        // 静态初始化块报未处理的异常；实例初始化块由构造器的 throws 决定，不判断
+        // 静态初始化不能声明 throws；实例初始化块由执行它的构造器决定
         assert_eq!(unhandled, ["thrower", "E1", "e"], "{diags:?}");
+    }
+
+    /// #298：字段初值、实例初始化块和匿名类字段初值抛出的受检异常也要处理。
+    #[test]
+    fn checked_exceptions_in_field_and_instance_initializers() {
+        let diags = check(
+            r#"
+class Main {
+    static class E1 extends Exception {}
+    static int f() throws E1 { return 1; }
+
+    int x = f();
+    { int y = f(); }
+    void m() { Object o = new Object() { int z = f(); }; }
+}
+"#,
+        );
+        let unhandled: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnhandledException)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(unhandled, ["f", "f", "f"], "{diags:?}");
+    }
+
+    /// 静态字段初值和静态初始化块一样不能声明 throws（接口的字段隐含静态）。
+    #[test]
+    fn checked_exceptions_in_static_field_initializers() {
+        let diags = check(
+            r#"
+class Main {
+    static class E1 extends Exception {}
+    static int f() throws E1 { return 1; }
+
+    static int x = f();
+    static { int y = f(); }
+    static Object anon = new Object() { int z = f(); };
+    static int caught;
+    static { try { caught = f(); } catch (E1 e) { } }
+
+    interface Fields {
+        int z = Main.f();
+    }
+}
+"#,
+        );
+        let unhandled: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnhandledException)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(unhandled, ["f", "f", "f", "f"], "{diags:?}");
+    }
+
+    /// 字段初值和实例初始化块要每个会执行它们的构造器都声明；`this(...)` 转调的构造器
+    /// 不执行它们，它自己的异常在那个调用点检查。
+    #[test]
+    fn initializer_exceptions_need_every_running_constructor_to_declare_them() {
+        let diags = check(
+            r#"
+class Main {
+    static class E1 extends Exception {}
+    static int f() throws E1 { return 1; }
+
+    int x = f();
+    Main() throws E1 {}
+    Main(int n) {}
+}
+"#,
+        );
+        let unhandled: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnhandledException)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(unhandled, ["f"], "{diags:?}");
+    }
+
+    #[test]
+    fn delegating_constructor_reports_at_the_call_not_the_initializer() {
+        let diags = check(
+            r#"
+class Main {
+    static class E1 extends Exception {}
+    static int f() throws E1 { return 1; }
+
+    int x = f();
+    Main() throws E1 {}
+    Main(int n) { this(); }
+}
+"#,
+        );
+        let unhandled: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnhandledException)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(unhandled, ["this()"], "{diags:?}");
+    }
+
+    /// 构造器 / 创建表达式所在的方法声明了异常、或者初始化块自己捕获了，就不报。
+    #[test]
+    fn handled_initializer_exceptions() {
+        let diags = check(
+            r#"
+class Main {
+    static class E1 extends Exception {}
+    static int f() throws E1 { return 1; }
+
+    int declared = f();
+    { int alsoDeclared = f(); }
+    Object outer = new Object() { int z = f(); };
+    Main() throws E1 {}
+    Main(int n) throws E1 { this(); }
+
+    int caught;
+    { try { caught = f(); } catch (E1 e) { } }
+
+    void anonymousThrows() throws E1 { Object o = new Object() { int z = f(); }; }
+    void anonymousCaught() {
+        try { Object o = new Object() { int z = f(); }; } catch (E1 e) { }
+    }
+}
+"#,
+        );
+        assert!(
+            diags
+                .iter()
+                .all(|(code, _)| *code != DiagnosticCode::UnhandledException),
+            "{diags:?}"
+        );
+    }
+
+    /// 局部类、成员类的字段初值看它们自己的构造器，不看外层方法的 `throws`。
+    #[test]
+    fn initializer_exceptions_use_the_enclosing_class_constructors() {
+        let diags = check(
+            r#"
+class Main {
+    static class E1 extends Exception {}
+    static int f() throws E1 { return 1; }
+
+    int x = f();
+    class Inner { int y = f(); }
+    Main() throws E1 { }
+
+    void local() throws E1 {
+        class Declared {
+            int z = f();
+            Declared() throws E1 { }
+        }
+        class Default {
+            int z = f();
+        }
+        new Declared();
+        new Default();
+    }
+}
+"#,
+        );
+        let unhandled: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnhandledException)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(unhandled, ["f", "f"], "{diags:?}");
+    }
+
+    /// 隐式 `super()` 调用的无参构造器声明的受检异常也要处理：它在构造器体之前执行，
+    /// 体里的 try / catch 接不住，只有构造器的 `throws` 有用。
+    #[test]
+    fn implicit_super_constructor_throws_must_be_declared() {
+        let diags = check(
+            r#"
+class Main {
+    static class E1 extends Exception {}
+
+    static class B {
+        B() throws E1 { if (System.nanoTime() > 0) throw new E1(); }
+    }
+
+    static class Repro extends B {
+        Repro() { }
+    }
+
+    static class Declared extends B {
+        Declared() throws E1 { }
+    }
+
+    static class Wider extends B {
+        Wider() throws Exception { }
+    }
+
+    static class ExplicitHandled extends B {
+        ExplicitHandled() throws E1 { super(); }
+    }
+
+    static class NoChecked extends Object {
+        NoChecked() { }
+    }
+
+    static class TryInBody extends B {
+        TryInBody() { try { } catch (E1 e) { } }
+    }
+}
+"#,
+        );
+        let unhandled: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnhandledException)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(unhandled, ["Repro", "TryInBody"], "{diags:?}");
+        // 声明了隐式 super() 抛出的异常时，throws 不算多余
+        assert!(
+            diags
+                .iter()
+                .all(|(code, _)| *code != DiagnosticCode::RedundantThrows),
+            "{diags:?}"
+        );
+    }
+
+    /// 异常沿着构造器链传递：每一层隐式 `super()` 都看它直接父类选中的构造器。
+    /// `this(...)` 委托的构造器没有隐式 `super()`，由被委托的那个负责。
+    #[test]
+    fn implicit_super_constructor_throws_through_chains() {
+        let diags = check(
+            r#"
+class Main {
+    static class E1 extends Exception {}
+
+    static class A { A() throws E1 {} }
+    static class B extends A { B() throws E1 {} }
+    static class C extends B { C() throws E1 {} }
+    static class Deep extends C { Deep() { } }
+
+    static class Varargs { Varargs(int... xs) throws E1 {} }
+    static class UsesVarargs extends Varargs { UsesVarargs() { } }
+
+    static class Delegates extends A {
+        Delegates() { this(1); }
+        Delegates(int x) { }
+    }
+}
+"#,
+        );
+        let unhandled: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnhandledException)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(unhandled, ["Deep", "UsesVarargs", "Delegates"], "{diags:?}");
+    }
+
+    /// 拿不准的情形不报：父类构造器不可访问（javac 报访问错误）、无参重载有歧义、
+    /// 抛出类型是泛型父类的类型变量（要代换类型实参才能算）。
+    #[test]
+    fn implicit_super_constructor_throws_are_conservative() {
+        let diags = check(
+            r#"
+class E1 extends Exception {}
+
+class PrivateSuper { private PrivateSuper() throws E1 {} }
+class UsesPrivate extends PrivateSuper { UsesPrivate() { } }
+
+class Ambiguous {
+    Ambiguous() throws E1 {}
+    Ambiguous(int... xs) throws E1 {}
+}
+class UsesAmbiguous extends Ambiguous { UsesAmbiguous() { } }
+
+class Generic<T extends Exception> { Generic() throws T {} }
+class UsesGeneric extends Generic<E1> { UsesGeneric() { } }
+"#,
+        );
+        let unhandled: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnhandledException)
+            .collect();
+        assert!(unhandled.is_empty(), "{diags:?}");
     }
 
     #[test]
@@ -5223,6 +6499,212 @@ class Main {
             ],
             "{diags:?}"
         );
+    }
+
+    /// 数组和接口类型需要 `java.lang.Cloneable` / `java.io.Serializable`，minicore 里没有。
+    fn check_with_array_supertypes(text: &str) -> Vec<(DiagnosticCode, String)> {
+        check_fixture(fixture(&format!(
+            r#"
+//- /main/Main.java
+{text}
+//- /src/java/lang/Cloneable.java
+package java.lang;
+public interface Cloneable {{}}
+//- /src/java/io/Serializable.java
+package java.io;
+public interface Serializable {{}}
+"#
+        )))
+    }
+
+    /// 确定不可能成立的强制转换（JLS §5.5，#273）：基本类型数组转引用数组、不兼容的参数化
+    /// 类型、有界类型变量转成和上界无关的类型。javac 全部拒绝。
+    #[test]
+    fn impossible_casts_are_rejected() {
+        let diags = check_with_array_supertypes(
+            r#"
+import java.util.ArrayList;
+import java.util.List;
+
+class Main<T extends Number, U extends Number> {
+    void f(T t, U u, T[] ts, int[] ints, List<Object> objects) {
+        Object[] a = (Object[]) ints;
+        Integer[] b = (Integer[]) new int[0];
+        long[] c = (long[]) new int[0];
+        List<Integer> d = (List<Integer>) new ArrayList<String>();
+        List<Integer> e = (List<Integer>) objects;
+        String g = (String) t;
+        Runnable h = (Runnable) ints;
+        String[] i = (String[]) ts;
+        int[] j = (int[]) "s";
+        U k = (U) 1;
+    }
+}
+"#,
+        );
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            mismatches,
+            [
+                "ints",
+                "new int[0]",
+                "new int[0]",
+                "new ArrayList<String>()",
+                "objects",
+                "t",
+                "ints",
+                "ts",
+                "\"s\"",
+                "1"
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// 向下转换到带通配符的参数化子类型合法：子类投影到父类后的类型实参是通配符，和源类型的
+    /// 类型实参不可证明不同。投影后有一对具体类型实参不同才报。
+    #[test]
+    fn downcasts_to_wildcard_parameterized_subtypes() {
+        let diags = check(
+            r#"
+interface Base<K, V> { }
+interface Sorted<K, V> extends Base<K, V> { }
+class Impl<E> implements Base<E, E> { }
+
+class Main {
+    void f(Base<Object, Object> m, Base<String, String> s, Iterable<? extends String> it) {
+        Object a = (Sorted<?, ?>) m;
+        Object b = (Sorted<Object, ?>) m;
+        Object c = (Sorted<String, String>) s;
+        Object d = (Impl<?>) s;
+        Object e = (Impl<String>) s;
+        boolean g = m instanceof Sorted<?, ?>;
+        Object h = (Sorted<Integer, String>) s;
+        Object i = (Impl<Integer>) s;
+    }
+}
+"#,
+        );
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(mismatches, ["s", "s"], "{diags:?}");
+    }
+
+    /// 可能成立的强制转换不报（JLS §5.5）：数组转 `Object` / `Cloneable` / `Serializable`、
+    /// 兼容的参数化类型、通配符、原始类型、无界类型变量、以及上界相关的有界类型变量。
+    #[test]
+    fn possible_casts_are_accepted() {
+        let diags = check_with_array_supertypes(
+            r#"
+import java.util.ArrayList;
+import java.util.List;
+
+abstract class AbstractList<E> { }
+class TreeList extends AbstractList { }
+
+class Main<T, U extends Number> {
+    @SuppressWarnings("unchecked")
+    void f(T t, U u, ArrayList<String> strings, List raw, List<? extends Number> numbers, int[] ints, TreeList treeList) {
+        List<String> rawChain = (List<String>) treeList;
+        Object a = (Object) ints;
+        Cloneable b = (Cloneable) ints;
+        java.io.Serializable c = (java.io.Serializable) ints;
+        List<String> d = (List<String>) strings;
+        List<?> e = (List<?>) strings;
+        List f = (List) strings;
+        List<String> g = (List<String>) raw;
+        List<Integer> h = (List<Integer>) raw;
+        List<Integer> i = (List<Integer>) numbers;
+        String j = (String) t;
+        Object k = (Object) t;
+        Integer l = (Integer) u;
+        Comparable<?> m = (Comparable<?>) u;
+        Runnable n = (Runnable) u;
+        Object[] o = (Object[]) new String[0];
+        String[] p = (String[]) new Object[0];
+        Comparable[] q = (Comparable[]) new Number[0];
+        Object r = (Object) 1;
+        Number s = (Number) 1;
+        int[] v = (int[]) (Object) ints;
+        Integer w = (Integer) 1;
+    }
+}
+
+class Recursive<T extends Comparable<T>> {
+    void f(T t) {
+        String a = (String) t;
+        Comparable<String> b = (Comparable<String>) t;
+        Comparable<T> c = (Comparable<T>) t;
+        Number d = (Number) t;
+    }
+}
+"#,
+        );
+        let mismatches: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .collect();
+        assert!(mismatches.is_empty(), "{diags:?}");
+    }
+
+    /// 泛型方法的 `throws X` 要代入本次调用的类型实参（#300）：`Main.<E1>f()` 抛的是 E1。
+    /// 不写类型实参时 X 推断为 RuntimeException（JLS §18.4），不算受检异常；显式写
+    /// RuntimeException 也一样。
+    #[test]
+    fn generic_throws_substitutes_type_arguments() {
+        let diags = check(
+            r#"
+class Main {
+    static class E1 extends Exception {}
+    static <X extends Throwable> void f() throws X { throw (X) new E1(); }
+
+    void repro() { Main.<E1>f(); }
+    void inferred() { Main.f(); }
+    void runtime() { Main.<RuntimeException>f(); }
+    void caught() {
+        try { Main.<E1>f(); } catch (E1 e) { }
+    }
+    void declared() throws E1 { Main.<E1>f(); }
+}
+"#,
+        );
+        let unhandled: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnhandledException)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(unhandled, ["f"], "{diags:?}");
+    }
+
+    /// 由实参推出的类型实参也要代换进 `throws`：`g(new E1())` 抛出 E1。
+    #[test]
+    fn generic_throws_substitutes_inferred_type_arguments() {
+        let diags = check(
+            r#"
+class Main {
+    static class E1 extends Exception {}
+    static <X extends Throwable> void g(X x) throws X { throw x; }
+
+    void fromArg() { g(new E1()); }
+    void caught() {
+        try { g(new E1()); } catch (E1 e) { }
+    }
+}
+"#,
+        );
+        let unhandled: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnhandledException)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(unhandled, ["g"], "{diags:?}");
     }
 
     /// 同一个 try 里，后面的 catch 参数是前面某个 catch 参数的子类型时，javac 报
@@ -5884,6 +7366,98 @@ class Main<T extends Number> {
         assert_eq!(mismatches, ["T"], "{diags:?}");
     }
 
+    /// #319：类型模式（`o instanceof List<String> l`）也要检查选择子的类型。模式里
+    /// 不允许未经检查的转换：`Object`（或原始类型、无界通配符）到带具体类型实参的
+    /// 模式类型是错误；全是通配符 / 原始类型，或者选择子的类型已经更具体时照旧接受。
+    #[test]
+    fn instanceof_pattern_rejects_unsafe_casts() {
+        let diags = check(
+            r#"
+import java.util.ArrayList;
+import java.util.List;
+
+class Main {
+    void f(Object obj, List<String> strings, List<?> wild) {
+        boolean a = obj instanceof List<String> l;
+        boolean b = strings instanceof List<Integer> l;
+        boolean c = obj instanceof ArrayList<String> l;
+        boolean d = obj instanceof List<? extends String> l;
+        boolean e = wild instanceof ArrayList<String> l;
+        System.out.println("" + a + b + c + d + e);
+    }
+}
+"#,
+        );
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            mismatches,
+            ["obj", "strings", "obj", "obj", "wild"],
+            "{diags:?}"
+        );
+    }
+
+    /// #319：安全的模式转换不能误报：全是无界通配符、原始类型、选择子就是模式类型、
+    /// 选择子类型比模式类型更具体（`List<String> -> ArrayList<String>`）。
+    #[test]
+    fn instanceof_pattern_accepts_safe_casts() {
+        let diags = check(
+            r#"
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+class Main {
+    void f(Object o, List<String> strings, Map<String, Integer> map) {
+        boolean a = o instanceof List<?> l;
+        boolean b = o instanceof List l;
+        boolean c = strings instanceof List<String> l;
+        boolean d = o instanceof String s;
+        boolean e = strings instanceof ArrayList<String> l;
+        boolean f = map instanceof HashMap<String, Integer> l;
+        boolean g = strings instanceof List<? extends CharSequence> l;
+        boolean h = o instanceof ArrayList<?> l;
+        boolean i = o instanceof List<? extends Object> l;
+        System.out.println("" + a + b + c + d + e + f + g + h + i);
+    }
+}
+"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    /// #319：模式里未经检查的转换文案是双语的，并且带上两边的类型。
+    #[test]
+    fn instanceof_pattern_unchecked_messages() {
+        let messages: Vec<String> = check_messages(
+            r#"
+import java.util.List;
+
+class Main {
+    boolean f(Object o) {
+        return o instanceof List<String> l;
+    }
+}
+"#,
+        )
+        .into_iter()
+        .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+        .map(|(_, message)| message)
+        .collect();
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        let message = &messages[0];
+        assert!(
+            message == "`Object` 不能安全地转换成 `List<String>`：模式里不允许未经检查的转换"
+                || message
+                    == "`Object` cannot be safely cast to `List<String>`: unchecked conversion is not allowed in a pattern",
+            "unexpected message: {message}"
+        );
+    }
+
     #[test]
     fn unresolved_qualified_type_names() {
         let diags = check(
@@ -6025,6 +7599,335 @@ class B {
         );
     }
 
+    /// #468：`val` 局部变量要有能推断类型的初值：无初值、`null`、lambda 都报，
+    /// 带强转的 `null` / lambda、条件表达式、for-each 等合法写法不报。
+    #[test]
+    fn lombok_val_requires_inferable_initializer() {
+        let errors = errors_in_all_files(
+            r#"
+//- /lombok/val.java
+package lombok;
+public @interface val {}
+//- /app/V.java
+package app;
+import lombok.val;
+class V {
+    void a() { val /*@noinit*/x; }
+    void b() { val /*@null*/z = null; }
+    void c() { val /*@paren*/p = (() -> {}); }
+    void d() { val /*@lambda*/f = () -> {}; }
+    void ok(String s) {
+        val a = s;
+        val b = (String) null;
+        val c = (Runnable) () -> {};
+        val d = true ? 1 : 2;
+        for (val item : java.util.List.of(s)) {
+            item.length();
+        }
+    }
+}
+"#,
+        );
+        let invalid: Vec<&str> = errors
+            .iter()
+            .filter(|(path, code, _)| {
+                path == "/app/V.java" && *code == DiagnosticCode::InvalidLombok
+            })
+            .map(|(_, _, text)| text.as_str())
+            .collect();
+        assert_eq!(invalid, ["x", "z", "p", "f"], "{errors:#?}");
+    }
+
+    /// #468：`val` 的报错文案是双语的。
+    #[test]
+    fn lombok_val_messages_are_bilingual() {
+        let messages: Vec<String> = check_messages(
+            r#"
+//- /app/V.java
+package app;
+class V {
+    void a() { lombok.val x; }
+}
+//- /lombok/val.java
+package lombok;
+public @interface val {}
+"#,
+        )
+        .into_iter()
+        .filter(|(code, _)| *code == DiagnosticCode::InvalidLombok)
+        .map(|(_, message)| message)
+        .collect();
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        let message = &messages[0];
+        assert!(
+            message == "局部变量上的 `val` 需要初始化表达式"
+                || message == "'val' on a local variable requires an initializer expression",
+            "unexpected message: {message}"
+        );
+    }
+
+    /// #469：Lombok 生成的构造器按注解里配置的访问级别参与 `new` 的访问检查。
+    #[test]
+    fn lombok_generated_constructor_access_is_checked() {
+        let errors = errors_in_all_files(
+            r#"
+//- /lombok/AccessLevel.java
+package lombok;
+public enum AccessLevel { PUBLIC, MODULE, PROTECTED, PACKAGE, PRIVATE, NONE }
+//- /lombok/AllArgsConstructor.java
+package lombok;
+public @interface AllArgsConstructor { String staticName() default ""; AccessLevel access() default AccessLevel.PUBLIC; }
+//- /lombok/RequiredArgsConstructor.java
+package lombok;
+public @interface RequiredArgsConstructor { String staticName() default ""; AccessLevel access() default AccessLevel.PUBLIC; }
+//- /lombok/NoArgsConstructor.java
+package lombok;
+public @interface NoArgsConstructor { AccessLevel access() default AccessLevel.PUBLIC; }
+//- /app/Point.java
+package app;
+import lombok.AccessLevel;
+import lombok.AllArgsConstructor;
+import lombok.RequiredArgsConstructor;
+import lombok.NoArgsConstructor;
+@AllArgsConstructor(access = AccessLevel.PRIVATE)
+class Point {
+    private int x;
+    private int y;
+}
+@RequiredArgsConstructor(staticName = "of")
+class Req {
+    private final int x;
+}
+@NoArgsConstructor(access = AccessLevel.PRIVATE)
+class No {
+    private int x;
+}
+@AllArgsConstructor
+class Pub {
+    private int x;
+}
+//- /app/Use.java
+package app;
+class Use {
+    Point a() { return new /*@private_all*/Point(1, 2); }
+    Req b() { return new /*@private_static*/Req(1); }
+    No c() { return new /*@private_no*/No(); }
+    Pub d() { return new Pub(1); }
+}
+"#,
+        );
+        let inaccessible: Vec<&str> = errors
+            .iter()
+            .filter(|(path, code, _)| {
+                path == "/app/Use.java" && *code == DiagnosticCode::InaccessibleMember
+            })
+            .map(|(_, _, text)| text.as_str())
+            .collect();
+        assert_eq!(inaccessible, ["Point", "Req", "No"], "{errors:#?}");
+    }
+
+    /// #470：`@UtilityClass` 里声明的构造器、以及 `new` 一个工具类都报错；
+    /// 通过类名调用静态成员不报。
+    #[test]
+    fn lombok_utility_class_rejects_constructor_and_instantiation() {
+        let errors = errors_in_all_files(
+            r#"
+//- /lombok/experimental/UtilityClass.java
+package lombok.experimental;
+public @interface UtilityClass {}
+//- /app/BadUtil.java
+package app;
+import lombok.experimental.UtilityClass;
+@UtilityClass
+class BadUtil {
+    /*@declared*/BadUtil() {
+    }
+    String twice(String s) { return s + s; }
+}
+//- /app/Util.java
+package app;
+import lombok.experimental.UtilityClass;
+@UtilityClass
+class Util {
+    String pick(String s) { return s; }
+}
+//- /app/Use.java
+package app;
+class Use {
+    String a() { return BadUtil.twice("x"); }
+    String b() { return Util.pick("y"); }
+    Util c() { return new /*@new_util*/Util(); }
+}
+"#,
+        );
+        let mut invalid: Vec<(&str, &str)> = errors
+            .iter()
+            .filter(|(_, code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::InvalidLombok | DiagnosticCode::InaccessibleMember
+                )
+            })
+            .map(|(path, _, text)| (path.as_str(), text.as_str()))
+            .collect();
+        invalid.sort();
+        assert_eq!(
+            invalid,
+            [("/app/BadUtil.java", "BadUtil"), ("/app/Use.java", "Util")],
+            "{errors:#?}"
+        );
+    }
+
+    /// #471：`@Data` / `@Getter` / `@ToString` / `@EqualsAndHashCode` 写在 Lombok
+    /// 不支持的声明（记录、接口）上要报；记录上的 `@Builder` / `@With` 是合法的。
+    #[test]
+    fn lombok_annotations_reject_unsupported_targets() {
+        let errors = errors_in_all_files(
+            r#"
+//- /lombok/Data.java
+package lombok;
+public @interface Data {}
+//- /lombok/Getter.java
+package lombok;
+public @interface Getter {}
+//- /lombok/ToString.java
+package lombok;
+public @interface ToString {}
+//- /lombok/EqualsAndHashCode.java
+package lombok;
+public @interface EqualsAndHashCode {}
+//- /lombok/Builder.java
+package lombok;
+public @interface Builder {}
+//- /lombok/With.java
+package lombok;
+public @interface With {}
+//- /app/RecD.java
+package app;
+import lombok.Data;
+@/*@data*/Data
+record RecD(int n) {
+}
+//- /app/RecG.java
+package app;
+import lombok.Getter;
+@/*@record_getter*/Getter
+record RecG(int n) {
+}
+//- /app/RecB.java
+package app;
+import lombok.Builder;
+@Builder
+record RecB(int n) {
+}
+//- /app/RecW.java
+package app;
+import lombok.With;
+@With
+record RecW(int n) {
+}
+//- /app/RecT.java
+package app;
+import lombok.EqualsAndHashCode;
+import lombok.ToString;
+@/*@tostring*/ToString
+@/*@eqhash*/EqualsAndHashCode
+record RecT(int n) {
+}
+//- /app/GIface.java
+package app;
+import lombok.Getter;
+@/*@iface_getter*/Getter
+interface GIface {
+    String getName();
+}
+"#,
+        );
+        let invalid: Vec<&str> = errors
+            .iter()
+            .filter(|(_, code, _)| *code == DiagnosticCode::InvalidLombok)
+            .map(|(_, _, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            invalid,
+            ["Data", "Getter", "ToString", "EqualsAndHashCode", "Getter"],
+            "{errors:#?}"
+        );
+    }
+
+    /// #472：同一个字段上的 `@Singular` + `@Builder.Default`、类上旧式
+    /// `@ToString(exclude/of)` + 成员上新式 `@ToString.Include/Exclude` 互相冲突；
+    /// 单独使用时都合法。
+    #[test]
+    fn lombok_conflicting_options_are_rejected() {
+        let errors = errors_in_all_files(
+            r#"
+//- /lombok/Builder.java
+package lombok;
+public @interface Builder {
+    @interface Default {}
+}
+//- /lombok/Singular.java
+package lombok;
+public @interface Singular { String value() default ""; }
+//- /lombok/ToString.java
+package lombok;
+public @interface ToString {
+    String[] exclude() default {};
+    String[] of() default {};
+    boolean onlyExplicitlyIncluded() default false;
+    @interface Exclude {}
+    @interface Include {}
+}
+//- /app/User.java
+package app;
+import java.util.List;
+import lombok.Builder;
+import lombok.Singular;
+@Builder
+class User {
+    @Singular
+    @/*@mixed*/Builder.Default
+    private List<String> groups = java.util.List.of("g");
+}
+//- /app/Kid.java
+package app;
+import lombok.ToString;
+@/*@old_style*/ToString(exclude = "hidden")
+class Kid {
+    @ToString.Exclude
+    private String hidden;
+    private String shown;
+}
+//- /app/Kid2.java
+package app;
+import lombok.ToString;
+@ToString(onlyExplicitlyIncluded = true)
+class Kid2 {
+    @ToString.Include
+    private String shown;
+}
+//- /app/Kid3.java
+package app;
+import lombok.Builder;
+import lombok.Singular;
+@Builder
+class Kid3 {
+    @Singular
+    private java.util.List<String> groups;
+    @Builder.Default
+    private int count = 1;
+}
+"#,
+        );
+        let invalid: Vec<&str> = errors
+            .iter()
+            .filter(|(_, code, _)| *code == DiagnosticCode::InvalidLombok)
+            .map(|(_, _, text)| text.as_str())
+            .collect();
+        assert_eq!(invalid, ["Builder.Default", "ToString"], "{errors:#?}");
+    }
+
     #[test]
     fn ambiguous_on_demand_type_imports() {
         let errors = errors_in_all_files(
@@ -6135,6 +8038,86 @@ class Duplicate { Item item; Object value; java.lang.String text; }
                     name.to_owned(),
                 )
             }),
+            "{errors:#?}"
+        );
+    }
+
+    /// 两条按需静态导入带进不同的同名成员时 javac 报
+    /// `reference to MIN_VALUE is ambiguous`（JLS §6.5.5.1、§7.5.4）；单个按需导入、
+    /// 显式单成员导入、只在一处存在的名字和从共同父类型继承的同一声明都不报。
+    #[test]
+    fn ambiguous_static_import_on_demand() {
+        let errors = errors_in_all_files(
+            r#"
+//- /lib/Integer.java
+package lib;
+public class Integer {
+    public static final int MIN_VALUE = -2147483648;
+    public static final int MAX_VALUE = 2147483647;
+    public static class Entry {}
+    public static int pick() { return 1; }
+}
+//- /lib/Byte.java
+package lib;
+public class Byte {
+    public static final int MIN_VALUE = -128;
+    public static class Entry {}
+    public static int pick() { return 2; }
+}
+//- /lib/Common.java
+package lib;
+public interface Common { int SHARED = 1; }
+//- /lib/A.java
+package lib;
+public interface A extends Common {}
+//- /lib/B.java
+package lib;
+public interface B extends Common {}
+//- /app/Ambiguous.java
+package app;
+import static lib.Integer.*;
+import static lib.Byte.*;
+class Ambiguous { int x = MIN_VALUE; }
+//- /app/Single.java
+package app;
+import static lib.Integer.*;
+class Single { int x = MIN_VALUE; }
+//- /app/Explicit.java
+package app;
+import static lib.Integer.*;
+import static lib.Byte.*;
+import static lib.Byte.MIN_VALUE;
+class Explicit { int x = MIN_VALUE; }
+//- /app/OneOnly.java
+package app;
+import static lib.Integer.*;
+import static lib.Byte.*;
+class OneOnly { int x = MAX_VALUE; }
+//- /app/Inherited.java
+package app;
+import static lib.A.*;
+import static lib.B.*;
+class Inherited { int x = SHARED; }
+//- /app/MethodAmbiguous.java
+package app;
+import static lib.Integer.*;
+import static lib.Byte.*;
+class MethodAmbiguous { int x = pick(); }
+//- /app/TypeAmbiguous.java
+package app;
+import static lib.Integer.*;
+import static lib.Byte.*;
+class TypeAmbiguous { Entry e; }
+"#,
+        );
+        assert_eq!(
+            errors,
+            [
+                ("Ambiguous", DiagnosticCode::AmbiguousImport, "MIN_VALUE"),
+                ("MethodAmbiguous", DiagnosticCode::AmbiguousCall, "pick"),
+                ("TypeAmbiguous", DiagnosticCode::UnresolvedType, "Entry"),
+            ]
+            .map(|(class, code, name)| { (format!("/app/{class}.java"), code, name.to_owned()) }),
             "{errors:#?}"
         );
     }
@@ -6825,6 +8808,104 @@ interface I {
         assert!(illegal.is_empty(), "{diags:?}");
     }
 
+    /// #268：接口方法的方法体规则（JLS 9.4）。没有 default / static / private 的方法
+    /// （含显式 abstract）隐式 abstract，不能有方法体；default / static / private 方法
+    /// 必须有方法体；注解类型元素也不能有方法体。
+    #[test]
+    fn rejects_issue_268_interface_method_bodies() {
+        let diags = check(
+            r#"
+interface I {
+    void f() { }
+    private void g();
+    default void h();
+    static void s();
+    private static void ps();
+    abstract void e() { }
+}
+@interface A {
+    int value() { return 1; }
+}
+"#,
+        );
+        let illegal: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::IllegalModifiers)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            illegal,
+            ["f", "g", "h", "s", "ps", "e", "value"],
+            "{diags:?}"
+        );
+    }
+
+    /// #268 的文案要和 javac 一致：隐式 abstract 带方法体（含注解类型元素）是
+    /// `interface abstract methods cannot have body`，default / static / private 缺方法体是
+    /// `missing method body, or declare abstract`。
+    #[test]
+    fn interface_method_body_messages() {
+        let messages: Vec<_> = check_messages(
+            r#"
+interface I {
+    void f() { }
+    default void h();
+}
+"#,
+        )
+        .into_iter()
+        .filter(|(code, _)| *code == DiagnosticCode::IllegalModifiers)
+        .map(|(_, message)| message)
+        .collect();
+        assert_eq!(
+            messages,
+            [
+                base_db::tr!(
+                    "接口抽象方法不能有方法体",
+                    "interface abstract methods cannot have body"
+                ),
+                base_db::tr!(
+                    "缺少方法体，或者声明为 abstract",
+                    "missing method body, or declare abstract"
+                ),
+            ]
+        );
+    }
+
+    /// #268 合法的接口 / 注解类型方法体写法：default / static / private（含组合）带方法体，
+    /// 显式 / 隐式 abstract 不带方法体，注解类型元素（含默认值）没有方法体；嵌套类里的
+    /// abstract / native 方法不是接口成员，照常合法。
+    #[test]
+    fn accepts_legal_interface_method_bodies() {
+        let diags = check(
+            r#"
+interface I {
+    default void d() {}
+    static void s() {}
+    private void p() {}
+    private static void ps() {}
+    abstract void a();
+    void i();
+    public void pub();
+    @interface A {
+        int value();
+        int withDefault() default 0;
+        public abstract int other();
+    }
+    abstract class Nested {
+        abstract void a();
+        native void n();
+    }
+}
+"#,
+        );
+        let illegal: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::IllegalModifiers)
+            .collect();
+        assert!(illegal.is_empty(), "{diags:?}");
+    }
+
     /// 每个文件里错误级的诊断（提示和警告不算）。
     fn errors_in_all_files(text: &str) -> Vec<(String, DiagnosticCode, String)> {
         let fx = fixture(text);
@@ -6844,6 +8925,188 @@ interface I {
             }
         }
         res
+    }
+
+    fn invalid_annotation_diags(text: &str) -> Vec<String> {
+        check(text)
+            .into_iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InvalidAnnotation)
+            .map(|(_, text)| text)
+            .collect()
+    }
+
+    fn invalid_annotation_messages(text: &str) -> Vec<String> {
+        check_messages(text)
+            .into_iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InvalidAnnotation)
+            .map(|(_, message)| message)
+            .collect()
+    }
+
+    /// #421：注解元素只能是基本类型（不是 void）、String、Class、枚举、注解或它们的一维数组。
+    #[test]
+    fn annotation_element_types() {
+        let diags = invalid_annotation_diags(
+            r#"
+class Box<T> { }
+@interface Ann { }
+enum E { X }
+@interface A1 { Object v(); }
+@interface A2 { Box<String> v(); }
+@interface A3 { Integer v(); }
+@interface A4 { void v(); }
+@interface A5 { int[][] v(); }
+@interface A6 { String[][] v(); }
+@interface A7 { Integer[] v(); }
+@interface A8 { Object[] v(); }
+@interface A9 { Ann[][] v(); }
+@interface Ok1 { int v(); }
+@interface Ok2 { int[] v(); }
+@interface Ok3 { String v(); }
+@interface Ok4 { String[] v(); }
+@interface Ok5 { Class<?> v(); }
+@interface Ok6 { Class v(); }
+@interface Ok7 { Class<String> v(); }
+@interface Ok8 { Class<?>[] v(); }
+@interface Ok9 { E v(); }
+@interface Ok10 { E[] v(); }
+@interface Ok11 { Ann v(); }
+@interface Ok12 { Ann[] v(); }
+@interface Ok13 { boolean v(); }
+@interface Ok14 { char[] v(); }
+"#,
+        );
+        assert_eq!(
+            diags,
+            [
+                "Object",
+                "Box<String>",
+                "Integer",
+                "void",
+                "int[][]",
+                "String[][]",
+                "Integer[]",
+                "Object[]",
+                "Ann[][]"
+            ]
+        );
+    }
+
+    /// #422：注解元素不能声明形参。
+    #[test]
+    fn annotation_element_parameters() {
+        let diags = invalid_annotation_diags(
+            r#"
+@interface Ann { int value(int x); }
+@interface Ok { int value(); }
+"#,
+        );
+        assert_eq!(diags, ["(int x)"]);
+    }
+
+    /// #423：元素类型不能是注解自己（数组也算），别的注解可以。
+    #[test]
+    fn cyclic_annotation_element_types() {
+        let diags = invalid_annotation_diags(
+            r#"
+@interface Ann { Ann value(); }
+@interface Ann2 { Ann2[] values(); }
+@interface Other { Ann a(); }
+"#,
+        );
+        assert_eq!(diags, ["Ann", "Ann2[]"]);
+    }
+
+    /// #424：默认值必须是常量表达式；方法调用和 null 不是。
+    #[test]
+    fn annotation_default_values() {
+        let diags = invalid_annotation_diags(
+            r#"
+class Const { static final int C = 3; }
+enum E { X }
+@interface A1 { int f(); int value() default f(); }
+@interface A2 { String value() default null; }
+@interface A3 { int value() default 1; }
+@interface A4 { String value() default "x"; }
+@interface A5 { int[] value() default {1, 2}; }
+@interface A6 { int[] value() default 1; }
+@interface A7 { int value() default Const.C; }
+@interface A8 { E value() default E.X; }
+@interface A9 { Class<?> value() default String.class; }
+@interface A10 { int value() default 1 + 2; }
+@interface A11 { int value() default -1; }
+"#,
+        );
+        assert_eq!(diags, ["f()", "null"]);
+    }
+
+    /// #425：同一个声明上重复使用不是 @Repeatable 的注解。
+    #[test]
+    fn repeated_non_repeatable_annotations() {
+        let diags = invalid_annotation_diags(
+            r#"
+@interface A { }
+@A @A class C { }
+@A class D { }
+@interface B { }
+@B @B @B class E { }
+"#,
+        );
+        assert_eq!(diags, ["@A", "@B", "@B"]);
+    }
+
+    /// #426：合法的 @Repeatable 容器和重复使用都不报。
+    #[test]
+    fn valid_repeatable_annotation() {
+        let diags = invalid_annotation_diags(
+            r#"
+//- /Main.java
+import java.lang.annotation.Repeatable;
+@Repeatable(AList.class) @interface A { }
+@interface AList { A[] value(); int other() default 1; }
+@A @A @A class C { }
+//- /Repeatable.java
+package java.lang.annotation;
+public @interface Repeatable { Class<?> value(); }
+"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    /// #426：容器没有 value()、value() 类型不对、其余元素没有默认值都要报，
+    /// 重复使用这个注解时再多一条“不是合法的可重复注解”。
+    #[test]
+    fn invalid_repeatable_annotation_containers() {
+        let messages = invalid_annotation_messages(
+            r#"
+//- /Main.java
+import java.lang.annotation.Repeatable;
+@Repeatable(NoValue.class) @interface A { }
+@interface NoValue { }
+@Repeatable(AList.class) @interface B { }
+@interface AList { B[] value(); int other(); }
+@B @B class C { }
+@Repeatable(NotAnnotation.class) @interface D { }
+class NotAnnotation { }
+@Repeatable(WrongValue.class) @interface E { }
+@interface WrongValue { int value(); }
+//- /Repeatable.java
+package java.lang.annotation;
+public @interface Repeatable { Class<?> value(); }
+"#,
+        );
+        assert_eq!(
+            messages,
+            [
+                "NoValue 不是合法的 @Repeatable：没有声明 value 元素方法",
+                "包含注解接口（AList）没有为元素 other() 提供默认值",
+                "注解 B 不是合法的可重复注解",
+                "NotAnnotation 不是合法的 @Repeatable：没有声明 value 元素方法",
+                "包含注解接口（WrongValue）必须声明名为 'value'、类型为 E[] 的元素",
+            ]
+            .map(|m| m.to_owned())
+            .to_vec()
+        );
     }
 
     // 下面几组都是在 JDK 源码上跑全量分析时遇到过的误报，写法取自真实代码。
@@ -6905,6 +9168,106 @@ class Main {
 "#,
         );
         assert!(errors.is_empty(), "{errors:#?}");
+    }
+
+    /// 默认方法冲突（#262，JLS §8.4.8.4 / §9.4.1.3）：两个不相关的默认方法，
+    /// 或者默认方法和抽象方法同时继承。类自己覆写、父类提供具体方法、接口重新声明
+    /// 默认方法、同一个默认方法只经由一条路径继承时不报。
+    #[test]
+    fn reports_default_method_conflicts() {
+        let diags = check(
+            r#"
+interface D1 { default void f() { } }
+interface D2 { default void f() { } }
+interface A1 { void f(); }
+
+interface DRedecl extends D1, D2 { default void f() { } }
+interface DSub extends D1 { }
+interface DSubRedecl extends D1 { default void f() { } }
+
+class ProvidesConcrete { public void f() { } }
+class ProvidesDefault implements D1 { }
+abstract class ProvidesAbstract { public abstract void f(); }
+abstract class AbstractIface implements A1 { }
+
+class CUnrelated implements D1, D2 { }
+interface IUnrelated extends D1, D2 { }
+abstract class CUnrelatedAbstract implements D1, D2 { }
+class COneDefault implements D1 { }
+
+class CDefaultAbstract implements D1, A1 { }
+abstract class CDefaultAbstractAbstract implements D1, A1 { }
+interface IDefaultAbstract extends D1, A1 { }
+
+interface OAbstract extends D1 { void f(); }
+class PImplementsOAbstract implements OAbstract { }
+abstract class PImplementsOAbstractAbstract implements OAbstract { }
+
+class COverrides implements D1, D2 { public void f() { } }
+class COverridesDefault implements D1, A1 { public void f() { } }
+class CSubclassConcrete extends ProvidesConcrete implements D1, D2 { }
+class CSubclassInheritsDefault extends ProvidesDefault implements D2 { }
+class CSubinterface implements D1, DSub { }
+class CSubinterfaceRedecl implements D1, DSubRedecl { }
+
+class CSuperAbstract extends ProvidesAbstract implements D1 { }
+abstract class ASuperAbstract extends ProvidesAbstract implements D1 { }
+class CAbstractViaSuper extends AbstractIface implements D2 { }
+"#,
+        );
+        let mut found: Vec<_> = diags
+            .into_iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::MissingImplementation | DiagnosticCode::IncompatibleDefaults
+                )
+            })
+            .collect();
+        found.sort_by(|a, b| a.1.cmp(&b.1));
+        let expected = vec![
+            (
+                DiagnosticCode::MissingImplementation,
+                "CAbstractViaSuper".to_owned(),
+            ),
+            (
+                DiagnosticCode::MissingImplementation,
+                "CDefaultAbstract".to_owned(),
+            ),
+            (
+                DiagnosticCode::IncompatibleDefaults,
+                "CDefaultAbstractAbstract".to_owned(),
+            ),
+            (
+                DiagnosticCode::IncompatibleDefaults,
+                "CSubclassInheritsDefault".to_owned(),
+            ),
+            (
+                DiagnosticCode::MissingImplementation,
+                "CSuperAbstract".to_owned(),
+            ),
+            (
+                DiagnosticCode::IncompatibleDefaults,
+                "CUnrelated".to_owned(),
+            ),
+            (
+                DiagnosticCode::IncompatibleDefaults,
+                "CUnrelatedAbstract".to_owned(),
+            ),
+            (
+                DiagnosticCode::IncompatibleDefaults,
+                "IDefaultAbstract".to_owned(),
+            ),
+            (
+                DiagnosticCode::IncompatibleDefaults,
+                "IUnrelated".to_owned(),
+            ),
+            (
+                DiagnosticCode::MissingImplementation,
+                "PImplementsOAbstract".to_owned(),
+            ),
+        ];
+        assert_eq!(found, expected, "{found:#?}");
     }
 
     /// 菱形匿名类没有登记成类，但它的方法仍要按推断出的父类型检查覆写，类仍要检查抽象方法
@@ -7016,6 +9379,7 @@ class Main {
         f(() -> {});
         Object o = (Runnable) () -> {};
         yield(() -> {}).run();
+        -(() -> 1);
     }
     Runnable yield(Runnable r) { return r; }
 }
@@ -7307,7 +9671,7 @@ public class Main {
             r#"
 interface Consumer<T> { void accept(T t); }
 
-public class G<K> {
+class G<K> {
     <K1 extends K> G<K1> f(Consumer<? super K1> c) { return null; }
     static void t(Consumer<?> c, G<Object> g) { g.f(c); }
     static void u(Consumer<? extends Number> c, G<Object> g) { g.f(c); }
@@ -7878,6 +10242,183 @@ class Main {
         );
     }
 
+    /// 模式变量就是局部变量（JLS §6.3、§14.30）：不能遮蔽已有的局部变量，它的作用域里
+    /// 也不能再声明同名局部变量；字段、不同 case 分支、不同方法里的同名不算。
+    #[test]
+    fn pattern_variables_collide_with_locals() {
+        let duplicates = |text: &str| -> Vec<String> {
+            check(text)
+                .into_iter()
+                .filter(|(code, _)| *code == DiagnosticCode::DuplicateVariable)
+                .map(|(_, text)| text)
+                .collect()
+        };
+        // javac: variable s is already defined in method ...
+        assert_eq!(
+            duplicates(
+                r#"class Main { void f(Object o) { String s = "a"; if (o instanceof String s) { } } }"#
+            ),
+            ["s"]
+        );
+        assert_eq!(
+            duplicates(
+                r#"class Main { void f(Object o) { if (o instanceof String s) { String s = "a"; } } }"#
+            ),
+            ["s"]
+        );
+        assert_eq!(
+            duplicates(
+                r#"class Main { static int f(Object o) { String s = "a"; return switch (o) { case String s -> 1; default -> 2; }; } }"#
+            ),
+            ["s"]
+        );
+        assert_eq!(
+            duplicates(
+                r#"class Main { void f(Object o) { switch (o) { case String s -> { String s = "a"; } default -> {} } } }"#
+            ),
+            ["s"]
+        );
+        assert_eq!(
+            duplicates(
+                r#"class Main { void f(Object o) { while (o instanceof String s) { String s = "x"; } } }"#
+            ),
+            ["s"]
+        );
+        assert_eq!(
+            duplicates(
+                r#"class Main { void f(Object o) { if (!(o instanceof String s)) return; String s = "a"; } }"#
+            ),
+            ["s"]
+        );
+        // javac 接受：else 分支不在模式变量的作用域里，之后重新声明也可以；不同 case、
+        // 不同方法、块外、字段互不相干。
+        let clean = r#"
+class Main {
+    String s;
+    void elseBranch(Object o) {
+        if (o instanceof String s) { } else { String s = "a"; }
+    }
+    void afterIf(Object o) {
+        if (o instanceof String s) { }
+        String s = "a";
+    }
+    int cases(Object o) {
+        return switch (o) { case String s -> 1; case Integer s -> 2; default -> 3; };
+    }
+    int colonCases(Object o) {
+        switch (o) { case String s: return 1; case Integer s: return 2; default: return 3; }
+    }
+    void first(Object o) { if (o instanceof String s) { } }
+    void second(Object o) { if (o instanceof Integer s) { } }
+    void laterBlock(Object o) {
+        { if (o instanceof String s) { } }
+        String s = "a";
+    }
+    void afterWhile(Object o) {
+        while (o instanceof String s) { }
+        String s = "a";
+    }
+    void afterReturn(Object o) {
+        if (o instanceof String s) return;
+        String s = "a";
+    }
+}
+"#;
+        assert_eq!(duplicates(clean), Vec::<String>::new());
+    }
+
+    /// issue #318：记录模式的规则（JLS 14.30.3）。嵌套模式的个数、组件的类型、
+    /// 选择器的类型和显式类型实参都要对得上。
+    #[test]
+    fn record_patterns_are_checked() {
+        let diags = check(
+            r#"
+class C {
+    record Point(int x, int y) { }
+    record Line(Point a, Point b) { }
+    record Box<T>(T v) { }
+    void f(Object o, Box<String> b) {
+        if (o instanceof Point(int x)) { }
+        if (o instanceof Point(String x, int y)) { }
+        if (o instanceof Line(Point(int x, int x), Point p)) { }
+        if ("x" instanceof Point(int x, int y)) { }
+        if (b instanceof Box(Integer i)) { }
+        if (b instanceof Box<Integer>(var v)) { }
+    }
+}
+"#,
+        );
+        let relevant: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::InvalidPattern
+                        | DiagnosticCode::TypeMismatch
+                        | DiagnosticCode::DuplicateVariable
+                )
+            })
+            .map(|(code, text)| (*code, text.as_str()))
+            .collect();
+        assert_eq!(
+            relevant,
+            [
+                (DiagnosticCode::InvalidPattern, "Point"),
+                (DiagnosticCode::TypeMismatch, "String"),
+                (DiagnosticCode::DuplicateVariable, "x"),
+                (DiagnosticCode::TypeMismatch, "Point"),
+                (DiagnosticCode::TypeMismatch, "Integer"),
+                (DiagnosticCode::TypeMismatch, "Box<Integer>"),
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// issue #318：合法的记录模式不报错：嵌套、泛型（含通配符）、`var` 组件、
+    /// 匹配的类型实参、选择器的父类型，以及 switch 标签里的记录模式。
+    #[test]
+    fn legal_record_patterns_are_clean() {
+        let diags = check(
+            r#"
+class C {
+    record Point(int x, int y) { }
+    record Line(Point a, Point b) { }
+    record Box<T>(T v) { }
+    void f(Object o, Box<String> b, Line line, Box<? extends Number> n) {
+        if (o instanceof Point(int x, int y)) { }
+        if (o instanceof Point(var x, var y)) { }
+        if (line instanceof Line(Point(int x, int y), Point p)) { }
+        if (line instanceof Line(Point(var x, int y), var p)) { }
+        if (b instanceof Box(var v)) { }
+        if (b instanceof Box<String>(String s)) { }
+        if (b instanceof Box<? extends CharSequence>(CharSequence s)) { }
+        if (n instanceof Box(Number x)) { }
+        if (b instanceof Object) { }
+    }
+    void g(Object o) {
+        switch (o) {
+            case Point(int x, int y) -> { }
+            case Box(String s) -> { }
+            default -> { }
+        }
+    }
+}
+"#,
+        );
+        let relevant: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::InvalidPattern
+                        | DiagnosticCode::TypeMismatch
+                        | DiagnosticCode::DuplicateVariable
+                )
+            })
+            .collect();
+        assert!(relevant.is_empty(), "{diags:?}");
+    }
+
     /// case 标签里的 `null`、`default`、守卫和模式从 Java 21 开始才有：之前的语言级别不按它们的规则报错。
     #[test]
     fn case_label_rules_need_java_21() {
@@ -7910,6 +10451,40 @@ class Main {
             2,
             "{current:?}"
         );
+    }
+
+    /// `when` 的守卫必须是 boolean（JLS 14.11.1，javac：incompatible types: X cannot be
+    /// converted to boolean）：int、String 守卫报 type-mismatch；boolean 守卫、比较、
+    /// 短路运算和 Boolean 包装类（自动拆箱）都不报。
+    #[test]
+    fn non_boolean_guard() {
+        let diags = check(
+            r#"
+class G {
+    int f(Object o, boolean b, boolean other, Boolean boxed, int n) {
+        return switch (o) {
+            case String s when s.length() -> 1;
+            case String s when n -> 2;
+            case String s when s -> 3;
+            case String s when b -> 4;
+            case String s when s.isEmpty() -> 5;
+            case String s when s != null -> 6;
+            case String s when b && other -> 7;
+            case String s when boxed -> 8;
+            case String s when (Boolean) b -> 9;
+            default -> 0;
+        };
+    }
+}
+"#,
+        );
+        let mismatches: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(mismatches, ["s.length()", "n", "s"], "{diags:?}");
+        assert_eq!(diags.len(), 3, "{diags:?}");
     }
 
     /// 初始化块里没有外层方法：javac 只报 `return outside method`，不再叠加跳出 switch 表达式。
@@ -7990,6 +10565,143 @@ class Main {
         );
     }
 
+    /// 跨包引用包私有的顶层类 / 成员类型，以及不满足访问规则的 protected 成员类型（#308）。
+    /// javac 在 import 行和每次使用处都报错；这里只在使用处报。
+    #[test]
+    fn reports_inaccessible_types_across_packages() {
+        let errors = errors_in_all_files(
+            r#"
+//- /app/a/S.java
+package app.a;
+class S { }
+//- /app/a/A.java
+package app.a;
+public class A { static class N { } }
+//- /app/a/P.java
+package app.a;
+public class P { protected static class M { } }
+//- /app/b/C.java
+package app.b;
+import app.a.S;
+import app.a.A;
+import app.a.P;
+class C extends S { }
+class D { A.N n; P.M m; }
+"#,
+        );
+        assert_eq!(
+            errors,
+            [
+                (
+                    "/app/b/C.java".to_owned(),
+                    DiagnosticCode::InaccessibleMember,
+                    "S".to_owned()
+                ),
+                (
+                    "/app/b/C.java".to_owned(),
+                    DiagnosticCode::InaccessibleMember,
+                    "N".to_owned()
+                ),
+                (
+                    "/app/b/C.java".to_owned(),
+                    DiagnosticCode::InaccessibleMember,
+                    "M".to_owned()
+                ),
+            ],
+            "{errors:#?}"
+        );
+    }
+
+    /// 子类的成员类里继承 protected 成员类型：访问处的各层外层类都算，中间那层是子类也行。
+    #[test]
+    fn protected_member_types_from_nested_classes_of_subclasses() {
+        let errors = errors_in_all_files(
+            r#"
+//- /app/a/P.java
+package app.a;
+public class P {
+    protected static class M { }
+    protected abstract static class W<A, B> { }
+}
+//- /app/a/Q.java
+package app.a;
+public class Q<A, B> extends P { }
+//- /app/b/C.java
+package app.b;
+class Outer {
+    class Pane extends app.a.P {
+        final class X extends M { }
+    }
+    class Sorter extends app.a.Q<String, Integer> {
+        private class Y extends W<String, Integer> { }
+    }
+}
+"#,
+        );
+        assert!(errors.is_empty(), "{errors:#?}");
+    }
+
+    /// 同包、public 的嵌套类型、在声明类 / 子类里使用的 protected 成员类型都合法。
+    #[test]
+    fn accepts_accessible_types() {
+        let errors = errors_in_all_files(
+            r#"
+//- /app/a/S.java
+package app.a;
+class S { }
+//- /app/a/A.java
+package app.a;
+public class A { public static class N { } }
+//- /app/a/P.java
+package app.a;
+public class P {
+    protected static class M { }
+    protected class I { }
+    M own;
+    class Inner { M m; I i; }
+}
+//- /app/a/Use.java
+package app.a;
+class Use { S s; A.N n; P.M m; P.I i; }
+//- /app/b/Sub.java
+package app.b;
+import app.a.P;
+class Sub extends P {
+    M m;
+    I i;
+    P.M pm;
+    P.I pi;
+}
+"#,
+        );
+        assert!(errors.is_empty(), "{errors:#?}");
+    }
+
+    /// 别的类的私有成员类型在类外也访问不到。
+    #[test]
+    fn reports_private_member_type_from_outside() {
+        let errors = errors_in_all_files(
+            r#"
+//- /app/a/A.java
+package app.a;
+public class A { private static class Hidden { } }
+//- /app/b/B.java
+package app.b;
+import app.a.A;
+class B { A.Hidden h; }
+"#,
+        );
+        assert_eq!(
+            errors,
+            [(
+                "/app/b/B.java".to_owned(),
+                DiagnosticCode::InaccessibleMember,
+                "Hidden".to_owned()
+            )],
+            "{errors:#?}"
+        );
+    }
+
     /// 报错文案是双语文案，且和 javac 的 `return outside method` 一致。
     #[test]
     fn return_outside_method_message() {
@@ -8042,5 +10754,626 @@ class Main {
         assert_eq!(found(25), [var(), var(), var(), var(), mixed.clone()]);
         // 语言级别 10 之前 `var` 是普通的类型名：只剩省略类型和写明类型的混用
         assert_eq!(found(8), [mixed]);
+    }
+
+    /// javac: sealed class must have subclasses。有 permits 子句、或者工作区里有子类型时
+    /// 不报；嵌套的 sealed 类型各自检查。
+    #[test]
+    fn sealed_type_needs_subclasses() {
+        let diags = check(
+            r#"
+sealed class Root { }
+sealed interface Shape { }
+sealed class WithPermits permits Leaf { }
+final class Leaf extends WithPermits { }
+sealed class WithSubclass { }
+final class Sub extends WithSubclass { }
+class Outer {
+    sealed class Nested { }
+    sealed class NestedOk { }
+    final class NestedSub extends NestedOk { }
+}
+"#,
+        );
+        let sealed: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::SealedSubtype)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(sealed, ["Root", "Shape", "Nested"], "{diags:?}");
+        assert_eq!(diags.len(), 3, "{diags:?}");
+    }
+
+    /// 子类型在同一个模块的别的文件里：sealed 类型有子类型，不报。
+    #[test]
+    fn sealed_type_with_subclass_in_another_file_is_clean() {
+        let diags = check_path(
+            r#"
+//- /app/Root.java
+package app;
+sealed class Root { }
+//- /app/Leaf.java
+package app;
+final class Leaf extends Root { }
+"#,
+            "/app/Root.java",
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    /// 返回值的函数式接口：块体必须每条路径都 return 值（或 throw / 停不下来）。
+    /// javac: incompatible types: bad return type in lambda expression, missing return value。
+    #[test]
+    fn lambda_block_must_return_a_value_on_every_path() {
+        let diags = check(
+            r#"
+import java.util.function.*;
+class Main {
+    static boolean flag = true;
+    Supplier<Integer> missing = () -> { if (flag) return 1; };
+    Supplier<Integer> empty = () -> { };
+    Supplier<Integer> bare = () -> { return; };
+    Supplier<Integer> partial = () -> { if (flag) return 1; else return; };
+    Supplier<Integer> complete = () -> { if (flag) return 1; return 2; };
+    Supplier<Integer> throwsOnly = () -> { throw new RuntimeException(); };
+    Supplier<Integer> loops = () -> { while (true) { } };
+    Supplier<Integer> ifElse = () -> { if (flag) return 1; else throw new RuntimeException(); };
+    Runnable ok = () -> { if (flag) return; };
+    Runnable bad = () -> { if (flag) return 1; return; };
+}
+"#,
+        );
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            mismatches,
+            [
+                "{ if (flag) return 1; }",
+                "{ }",
+                "{ return; }",
+                "{ if (flag) return 1; else return; }",
+                "{ if (flag) return 1; return; }",
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// 显式写出的 lambda 形参类型必须和函数式方法的形参类型一致：不装箱、不拓宽；
+    /// 函数类型形参是通配符时按包含关系比较。javac: incompatible parameter types in lambda expression。
+    #[test]
+    fn explicit_lambda_parameter_types_match_the_function_type() {
+        let diags = check(
+            r#"
+import java.util.*;
+import java.util.function.*;
+class Main {
+    Function<Integer, Integer> ok = (Integer x) -> x;
+    Function<Integer, Integer> boxed = (int x) -> x;
+    Function<Integer, Integer> unrelated = (Number x) -> 1;
+    Function<Number, Integer> narrowed = (Integer x) -> 1;
+    Consumer<Object> narrower = (String s) -> {};
+    Consumer<String> wider = (Object s) -> {};
+    Function<? super Integer, Integer> lower = (Number x) -> 1;
+    Function<? extends Number, Integer> upper = (Integer x) -> 1;
+    Function<? extends Number, Integer> upperTooWide = (Object x) -> 1;
+    Consumer<?> unbounded1 = (String s) -> {};
+    Consumer<?> unbounded2 = (Object s) -> {};
+    Function<Long, Integer> primitiveWiden = (int x) -> 1;
+    Function<Integer, Integer> primitiveNarrow = (long x) -> 1;
+    Function<int[], Integer> varargs = (int... x) -> 1;
+    Function<int[], Integer> array = (int[] x) -> 1;
+    Function<List<? extends Number>, Integer> nested = (List<Number> x) -> 1;
+    Function<List<? extends Number>, Integer> nestedExact = (List<? extends Number> x) -> 1;
+}
+"#,
+        );
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            mismatches,
+            [
+                "(int x) -> x",
+                "(Number x) -> 1",
+                "(Integer x) -> 1",
+                "(String s) -> {}",
+                "(Object s) -> {}",
+                "(Object x) -> 1",
+                "(int x) -> 1",
+                "(long x) -> 1",
+                "(List<Number> x) -> 1",
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// lambda 的目标类型必须是函数式接口。javac: X is not a functional interface。
+    #[test]
+    fn lambda_target_must_be_a_functional_interface() {
+        let diags = check(
+            r#"
+interface NotFn { }
+interface DefaultOnly { default void m() {} }
+interface StaticOnly { static void m() {} }
+interface ObjectOnly { boolean equals(Object o); }
+interface Two { void a(); void b(); }
+abstract class OneAbstract { abstract void m(); }
+@interface Ann { }
+enum En { A }
+class Main {
+    NotFn a = () -> { };
+    DefaultOnly b = () -> 1;
+    StaticOnly c = (x) -> { };
+    ObjectOnly d = () -> null;
+    Two e = () -> { };
+    OneAbstract f = () -> 0;
+    En h = () -> { };
+    Object i = () -> { };
+    Runnable ok = () -> { };
+}
+"#,
+        );
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            mismatches,
+            [
+                "() -> { }",
+                "() -> 1",
+                "(x) -> { }",
+                "() -> null",
+                "() -> { }",
+                "() -> 0",
+                "() -> { }",
+                "() -> { }",
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// 字段初值里引用正在声明的字段（包括 lambda 体里）是 self-reference；
+    /// 用 `this.` 限定、或者引用别的字段不算。
+    #[test]
+    fn field_initializer_self_reference_inside_lambda() {
+        let diags = check(
+            r#"
+import java.util.function.*;
+class Main {
+    Function<Integer, Integer> ok = x -> x;
+    Function<Integer, Integer> other = x -> ok.apply(x);
+    Function<Integer, Integer> self = x -> self.apply(x);
+    Function<Integer, Integer> qualified = x -> this.qualified.apply(x);
+    static Function<Integer, Integer> staticSelf = x -> staticSelf.apply(x);
+    Supplier<Integer> block = () -> { return block.get(); };
+}
+"#,
+        );
+        assert_eq!(
+            diags,
+            [
+                (DiagnosticCode::IllegalForwardReference, "self".to_owned()),
+                (
+                    DiagnosticCode::IllegalForwardReference,
+                    "staticSelf".to_owned()
+                ),
+                (DiagnosticCode::IllegalForwardReference, "block".to_owned()),
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// `_` 只能在无名变量 / 模式的位置声明：赋值目标、读取、方法形参都报。
+    #[test]
+    fn unnamed_variable_misuse() {
+        let text = r#"
+class Und {
+    int f() { return 1; }
+    void m() {
+        int _ = 1;
+        _ = 2;
+        int y = _;
+    }
+    void p(int _) { }
+    record R(int _) { }
+}
+"#;
+        let found = |level| {
+            check_fixture(test_fixture::fixture_with_level(text, level))
+                .into_iter()
+                .filter(|(code, _)| *code == DiagnosticCode::UnderscoreNotAllowed)
+                .map(|(_, text)| text)
+                .collect::<Vec<_>>()
+        };
+        // 25：赋值目标、读取、方法形参、记录组件
+        assert_eq!(found(25), ["_", "_", "_", "_"]);
+        assert_eq!(found(22), ["_", "_", "_", "_"]);
+        // Java 8 及以前 `_` 是普通标识符，javac 只警告
+        assert_eq!(found(8), Vec::<String>::new());
+    }
+
+    /// 合法的无名变量 / 模式位置不报 `underscore-not-allowed`。
+    #[test]
+    fn unnamed_variable_legal_positions() {
+        let text = r#"
+import java.util.List;
+import java.util.function.BiFunction;
+import java.util.function.IntBinaryOperator;
+import java.util.function.IntUnaryOperator;
+
+class Legal implements AutoCloseable {
+    int f() { return 1; }
+    public void close() {}
+
+    void m() {
+        var _ = f();
+        var _ = f();
+        BiFunction<Integer, Integer, Integer> a = (_, _) -> 1;
+        BiFunction<Integer, Integer, Integer> b = (Integer _, Integer y) -> y;
+        BiFunction<Integer, Integer, Integer> c = (var _, var y) -> y;
+        IntBinaryOperator d = (int _, int y) -> y;
+        IntUnaryOperator e = _ -> 1;
+        try { } catch (Exception _) {}
+        try (var _ = new Legal()) {}
+        for (var _ : new int[0]) {}
+        for (int _ : new int[0]) {}
+        Object o = "x";
+        switch (o) { case String _ -> {} default -> {} }
+        if (o instanceof String _) {}
+    }
+}
+"#;
+        let diags = check_fixture(test_fixture::fixture_with_level(text, 25));
+        assert!(
+            !diags.iter().any(|(code, _)| matches!(
+                code,
+                DiagnosticCode::UnderscoreNotAllowed | DiagnosticCode::FeatureNotAvailable
+            )),
+            "{diags:?}"
+        );
+    }
+
+    /// 局部 enum / interface 从 Java 16 开始才有；局部记录已经按 16 门控。
+    #[test]
+    fn local_type_declarations_need_java_16() {
+        let enum_text = r#"class T { void m() { enum E { A } } }"#;
+        let interface_text = r#"class T { void m() { interface I { } } }"#;
+        let record_text = r#"class T { void m() { record R(int x) { } } }"#;
+        let count = |text, level| {
+            check_fixture(test_fixture::fixture_with_level(text, level))
+                .into_iter()
+                .filter(|(code, _)| *code == DiagnosticCode::FeatureNotAvailable)
+                .count()
+        };
+        for text in [enum_text, interface_text, record_text] {
+            assert_eq!(count(text, 8), 1, "{text}");
+            assert_eq!(count(text, 15), 1, "{text}");
+            assert_eq!(count(text, 16), 0, "{text}");
+            assert_eq!(count(text, 25), 0, "{text}");
+        }
+        // 作为成员声明时 enum / interface 一直是合法的
+        for text in [
+            "class T { enum E { A } }",
+            "class T { interface I { } }",
+            "interface T { enum E { A } }",
+        ] {
+            assert_eq!(count(text, 8), 0, "{text}");
+        }
+    }
+
+    /// 局部注解类型在哪个级别都不允许。
+    #[test]
+    fn local_annotation_type_is_never_allowed() {
+        let text = r#"class T { void m() { @interface A { } } }"#;
+        for level in [8, 16, 25] {
+            let diags = check_fixture(test_fixture::fixture_with_level(text, level));
+            assert_eq!(
+                diags
+                    .iter()
+                    .filter(|(code, text)| *code == DiagnosticCode::MisplacedDeclaration
+                        && text == "interface")
+                    .count(),
+                1,
+                "level {level}: {diags:?}"
+            );
+        }
+        // 成员位置和顶层是合法的
+        for text in [
+            "class T { @interface A { } }",
+            "@interface A { }",
+            "interface T { @interface A { } }",
+        ] {
+            let diags = check_fixture(test_fixture::fixture_with_level(text, 25));
+            assert!(
+                !diags
+                    .iter()
+                    .any(|(code, _)| *code == DiagnosticCode::MisplacedDeclaration),
+                "{text}: {diags:?}"
+            );
+        }
+    }
+
+    /// Java 14 之前 `yield` 是普通标识符：`yield(3);` 调用同名方法时不报特性错误，
+    /// 也不把后面的语句当成不可达。
+    #[test]
+    fn yield_method_call_before_java_14() {
+        let text = r#"
+class Y1 {
+    void yield(int x) { }
+    void m() {
+        yield(3);
+        int y = 1;
+    }
+}
+class Y2 {
+    int yield = 1;
+    void yield(int x) { }
+    void m() {
+        yield = 2;
+        yield(3);
+    }
+}
+"#;
+        let found = |level| {
+            check_fixture(test_fixture::fixture_with_level(text, level))
+                .into_iter()
+                .filter(|(code, _)| {
+                    matches!(
+                        code,
+                        DiagnosticCode::FeatureNotAvailable
+                            | DiagnosticCode::MisplacedJump
+                            | DiagnosticCode::UnreachableCode
+                    )
+                })
+                .map(|(code, _)| code.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(found(8), Vec::<&str>::new());
+        assert_eq!(found(13), Vec::<&str>::new());
+    }
+
+    /// switch 表达式里的真 yield 仍然按 Java 14 门控。
+    #[test]
+    fn real_yield_still_needs_java_14() {
+        let text = r#"
+class T {
+    int f() {
+        return switch (1) {
+            default -> { yield 1; }
+        };
+    }
+}
+"#;
+        let yields = |level| {
+            check_fixture(test_fixture::fixture_with_level(text, level))
+                .into_iter()
+                .filter(|(code, text)| {
+                    *code == DiagnosticCode::FeatureNotAvailable && text == "yield"
+                })
+                .count()
+        };
+        assert_eq!(yields(8), 1);
+        assert_eq!(yields(13), 1);
+        assert_eq!(yields(14), 0);
+    }
+
+    /// 紧凑源文件的隐式类：不能声明构造器（顶层 `Name(...)` 是缺少返回类型的方法声明），
+    /// 不是抽象类（顶层的抽象方法必须实现），顶层字段和方法是实例成员（#454-#456）。
+    #[test]
+    fn compact_source_file_member_rules() {
+        // 隐式类没有构造器；名字和文件派生的隐式类名相同也一样
+        assert_eq!(
+            check("Compact() { }\nvoid main() { }\n"),
+            [(DiagnosticCode::CompactSourceFile, "Compact".to_owned())]
+        );
+        assert_eq!(
+            check("Main() { }\nvoid main() { }\n"),
+            [(DiagnosticCode::CompactSourceFile, "Main".to_owned())]
+        );
+        // 修饰符不改变它是一条缺少返回类型的方法声明：不再报构造器上的修饰符问题
+        assert_eq!(
+            check("static final Compact() { }\nvoid main() { }\n"),
+            [(DiagnosticCode::CompactSourceFile, "Compact".to_owned())]
+        );
+        // 隐式类是具体类：抽象方法没有实现
+        assert_eq!(
+            check("abstract void absM();\nvoid main() { }\n"),
+            [(DiagnosticCode::MissingImplementation, "absM".to_owned())]
+        );
+        // 顶层字段、方法是隐式类的实例成员：静态方法里不能用简单名引用
+        assert_eq!(
+            check(
+                r#"
+int field = 1;
+void instanceMethod() { }
+static void s() {
+    instanceMethod();
+    System.out.println(field);
+}
+void main() { }
+"#
+            ),
+            [
+                (DiagnosticCode::StaticContext, "instanceMethod".to_owned()),
+                (DiagnosticCode::StaticContext, "field".to_owned()),
+            ]
+        );
+        // 合法的写法：实例成员在实例方法里、静态成员在静态方法里，native / synchronized
+        // 方法，和文件同名但有返回类型的方法，嵌套的抽象类和接口
+        assert!(check(
+            r#"
+static int sf = 1;
+int f = 2;
+static void sm() { }
+void im() { }
+void use() { im(); System.out.println(f); }
+static void useStatic() { sm(); System.out.println(sf); }
+native void n();
+synchronized void sy() { }
+void Main() { }
+abstract class A { abstract void m(); }
+interface I { void m(); }
+class Inner { void read() { System.out.println(f); } }
+void main() { }
+"#
+        )
+        .is_empty());
+    }
+
+    /// 紧凑源文件的构造器报错文案和 javac 的 `invalid method declaration; return type required` 对应。
+    #[test]
+    fn compact_source_file_constructor_message() {
+        let messages: Vec<String> = check_messages("Compact() { }\nvoid main() { }\n")
+            .into_iter()
+            .filter(|(code, _)| *code == DiagnosticCode::CompactSourceFile)
+            .map(|(_, message)| message)
+            .collect();
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(
+            messages[0] == "无效的方法声明；需要返回类型"
+                || messages[0] == "Invalid method declaration; return type required",
+            "unexpected message: {}",
+            messages[0]
+        );
+    }
+
+    /// 常量 `case` 标签的类型必须能转换成 switch 选择器的类型（JLS 14.11，javac：
+    /// `constant label of type String is not compatible with switch selector type Object`）。
+    #[test]
+    fn incompatible_constant_case_labels() {
+        let diags = check(
+            r#"
+class Main {
+    enum E { X, Y }
+    enum F { Z }
+    static int f(Object o) {
+        return switch (o) {
+            case "a" -> 1;
+            case 1 -> 2;
+            case 'c' -> 3;
+            case E.X -> 4;
+            case null -> 5;
+            default -> 6;
+        };
+    }
+    static void g(E e, Number n) {
+        switch (e) { case 1 -> {} default -> {} }
+        switch (e) { case "a" -> {} default -> {} }
+        switch (e) { case F.Z -> {} default -> {} }
+        switch (n) { case 1 -> {} default -> {} }
+    }
+}
+"#,
+        );
+        let reported: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::IncompatibleCaseLabel)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            reported,
+            ["\"a\"", "1", "'c'", "1", "\"a\"", "F.Z", "1"],
+            "{diags:?}"
+        );
+    }
+
+    /// 报错文案是双语文案，和 javac 的 `constant label of type ... is not compatible ...` 对应。
+    #[test]
+    fn incompatible_constant_case_label_message() {
+        let messages = messages_with_code(
+            r#"class T { void m(Object o) { switch (o) { case 1 -> {} default -> {} } } }"#,
+            DiagnosticCode::IncompatibleCaseLabel,
+        );
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert!(
+            messages[0] == "常量标签的类型 `int` 与 switch 选择器类型 `Object` 不兼容"
+                || messages[0]
+                    == "constant label of type `int` is not compatible with switch selector type `Object`",
+            "{messages:?}"
+        );
+    }
+
+    /// lambda 实参对所有候选都不适用时，和 javac 一样报"没有可以接受实参的重载"，而不是
+    /// 悄悄选一个：`() -> 1` 对 `Runnable`（void，表达式体不是语句表达式）和
+    /// `Callable<String>`（体返回 int，不是 String）都不相容。`() -> {}` 选 `Runnable`，
+    /// `() -> "s"` 选 `Callable<String>`，`() -> 1` 对 `Callable<Integer>` 适用，都不报。
+    #[test]
+    fn lambda_with_no_applicable_overload() {
+        let diags = check(
+            r#"
+interface Callable<V> { V call() throws Exception; }
+interface Runnable { void run(); }
+class O {
+    static void f(Runnable x) { }
+    static void f(Callable<String> x) { }
+    static void g(Runnable x) { }
+    static void g(Callable<Integer> x) { }
+    void m() {
+        f(() -> 1);
+        f(() -> {});
+        f(() -> "s");
+        g(() -> 1);
+    }
+}
+"#,
+        );
+        assert_eq!(diags, [(DiagnosticCode::ArgumentMismatch, "f".to_owned())]);
+    }
+
+    /// 只有一个候选的函数式接口与 lambda 体的结果类型相容时选它；参数个数合得上的候选
+    /// 只有一个时，仍由 lambda 自己的检查报告具体错误（体的形状、返回类型），不重复报
+    /// "没有适用的重载"。
+    #[test]
+    fn lambda_overload_selects_the_compatible_candidate() {
+        let diags = check(
+            r#"
+interface StringSupplier { String get(); }
+interface IntSupplier { int get(); }
+class O {
+    static String f(StringSupplier x) { return "s"; }
+    static int f(IntSupplier x) { return 1; }
+    int m() { return f(() -> 1); }
+}
+"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+
+        let diags = check(
+            r#"
+interface Runnable { void run(); }
+class O {
+    static void h(Runnable x) { }
+    void m() { h(() -> 1); }
+}
+"#,
+        );
+        assert_eq!(diags, [(DiagnosticCode::TypeMismatch, "1".to_owned())]);
+    }
+
+    /// 本身不是语句的表达式语句（`this;`）里 javac 只报 `not.stmt`：不再叠加引用和赋值的错误。
+    #[test]
+    fn constructor_rules_leave_rejected_statements() {
+        let diags = check(
+            r#"
+class Main {
+    Main() { this; -(this = null); super(); }
+    void f() { -(this = null); }
+}
+"#,
+        );
+        assert!(
+            !diags.iter().any(|(code, _)| matches!(
+                code,
+                DiagnosticCode::StaticContext | DiagnosticCode::AssignToFinal
+            )),
+            "{diags:?}"
+        );
     }
 }
