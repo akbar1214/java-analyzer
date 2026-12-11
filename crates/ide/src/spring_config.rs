@@ -8,9 +8,7 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use base_db::{
-    workspace, Db, DependencyTarget, FileId, FileKind, ModuleId, ResourceFile, SourceFile,
-};
+use base_db::{workspace, Db, FileId, FileKind, ModuleId, ResourceFile, SourceFile};
 use hir::{Definition, Semantics};
 use ide_db::spring::{self, PropertyUse};
 use ide_db::spring_metadata::{GroupMeta, KeyMatch, MetadataSet, PropertyDecl, PropertyMeta};
@@ -110,14 +108,6 @@ pub struct ConfigDefinition {
     pub profile: Option<String>,
 }
 
-/// `java-analyzer/springConfigWarmup` 的计数。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct SpringConfigWarmup {
-    pub properties: usize,
-    pub groups: usize,
-    pub files: usize,
-}
-
 /// 文件里的 Spring 配置关联。既不是 Spring 配置文件也不是 Java 源文件时返回空结果。
 pub fn associations(db: &dyn Db, file_id: FileId) -> SpringConfigAssociations {
     if let Some(resource) = base_db::resource_file(db, file_id) {
@@ -145,8 +135,9 @@ fn config_file_associations(db: &dyn Db, resource: &ResourceFile) -> SpringConfi
             .or_default()
             .push(site);
     }
-    let module = workspace_module(db, resource.file_id);
     let set = MetadataSet::load(db);
+    // 和配置键的引用一样：Java 文件所在的模块能看到这个配置文件才算（测试模块也看得到主源码的配置）
+    let mut sees_resource: HashMap<Option<ModuleId>, bool> = HashMap::new();
     let mut keys = Vec::with_capacity(properties.len());
     for property in properties {
         let (metadata, declarations) = resolve(db, &set, &property.key);
@@ -154,7 +145,14 @@ fn config_file_associations(db: &dyn Db, resource: &ResourceFile) -> SpringConfi
             .get(&spring::canonical(&property.key))
             .into_iter()
             .flatten()
-            .filter(|site| module_visible(db, module, workspace_module(db, site.file_id)))
+            .filter(|site| {
+                let module = workspace_module(db, site.file_id);
+                *sees_resource.entry(module).or_insert_with(|| {
+                    spring::visible_resources(db, module)
+                        .iter()
+                        .any(|candidate| candidate.file_id == resource.file_id)
+                })
+            })
             .map(|site| (*site).clone())
             .collect();
         sites.sort_by_key(|site| (site.file_id.0, site.range.start(), site.range.end()));
@@ -218,23 +216,6 @@ fn java_file_associations(db: &dyn Db, file: SourceFile) -> SpringConfigAssociat
         keys: Vec::new(),
         uses,
         complete,
-    }
-}
-
-/// 加载元数据并解析全部配置文件（`java-analyzer/springConfigWarmup`）。
-pub fn warmup(db: &dyn Db) -> SpringConfigWarmup {
-    let set = MetadataSet::load(db);
-    let files = workspace(db)
-        .resources(db)
-        .iter()
-        .filter(|resource| spring::is_config_name(&resource.name))
-        .count();
-    // 把配置文件解析一遍，后续请求不用再等
-    let _ = spring::config_properties(db, None);
-    SpringConfigWarmup {
-        properties: set.properties().len(),
-        groups: set.groups().len(),
-        files,
     }
 }
 
@@ -358,26 +339,6 @@ fn workspace_module(db: &dyn Db, file_id: FileId) -> Option<ModuleId> {
         FileKind::Workspace { module, .. } => module,
         FileKind::Library { .. } => None,
     }
-}
-
-/// 从 `from` 模块能看到 `to` 模块：同一个、它的依赖、或者不属于任何模块的文件。
-fn module_visible(db: &dyn Db, from: Option<ModuleId>, to: Option<ModuleId>) -> bool {
-    let (Some(from), Some(to)) = (from, to) else {
-        return true;
-    };
-    if from == to {
-        return true;
-    }
-    let project = workspace(db).project(db);
-    project.modules.get(from.0 as usize).is_some_and(|data| {
-        data.dependencies.iter().any(|dependency| {
-            matches!(
-                dependency.target,
-                DependencyTarget::Module(module) | DependencyTarget::ModuleTests(module)
-                    if module == to
-            )
-        })
-    })
 }
 
 /// 一个文件里引用配置键的地方。

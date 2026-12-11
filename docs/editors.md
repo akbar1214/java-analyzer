@@ -647,19 +647,15 @@ that reads it. A Java file returns `uses`: each `@Value`, `Environment` lookup o
 - Results are in document order. Targets are deduplicated by location and sorted by
   URI and range. Requests wait for project import, support `$/cancelRequest` and
   produce `ContentModified` when a workspace change interrupts them.
+- There is no warmup request: after project import the server loads the Spring
+  metadata in the background when the workspace has Spring configuration, so the
+  first request finds warm caches.
 
-### `java-analyzer/springConfigWarmup`
-
-Load the configuration metadata (workspace `@ConfigurationProperties`, dependency
-`spring-configuration-metadata.json`, build output) and parse the configuration files
-before the first `springConfigAssociations` request. Parameters are ignored; the
-result is a count the client can discard.
-
-```jsonc
-// Parameters: {}
-// Result
-{ "properties": 2134, "groups": 391, "files": 12 }
-```
+To refresh visible files after a Java, build or configuration file edit or after
+project import, declare `"java-analyzer/springConfigAssociationsChanged": true` in the
+client's `initialize.capabilities.experimental`. The server then sends
+`java-analyzer/springConfigAssociationsChanged` with an empty object. Updates within
+about 300 milliseconds are batched into one notification.
 
 ### `java-analyzer/extractInterfaceInfo` and `java-analyzer/extractInterface`
 

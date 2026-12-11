@@ -99,7 +99,7 @@ pub use crate::{
     signature_tracker::{SignatureTracker, TrackedSignature},
     spring_config::{
         ConfigDeclaration, ConfigDeclarationKind, ConfigDefinition, ConfigKey, ConfigMetadataInfo,
-        ConfigUse, ConfigUseKind, ConfigUseSite, SpringConfigAssociations, SpringConfigWarmup,
+        ConfigUse, ConfigUseKind, ConfigUseSite, SpringConfigAssociations,
     },
     structure::{Fold, FoldKind, StructureNode},
 };
@@ -467,6 +467,11 @@ impl Analysis {
             let symbols = ide_db::symbol_index::source_symbol_index(db).len();
             ide_db::symbol_index::source_type_index(db);
             ide_db::symbol_index::binary_class_index(db);
+            // Spring 的元数据要扫全部 Java 源码找 `@ConfigurationProperties`：有 Spring 配置的
+            // 工作区在这里先加载，第一个 `springConfigAssociations` 请求就不用再等
+            if ide_db::spring::workspace_has_spring_config(db) {
+                let _ = ide_db::spring_metadata::MetadataSet::load(db);
+            }
             (files.len(), symbols)
         })
     }
@@ -1043,11 +1048,6 @@ impl Analysis {
         file_id: FileId,
     ) -> Cancellable<SpringConfigAssociations> {
         self.with_db(|db| spring_config::associations(db, file_id))
-    }
-
-    /// 加载 Spring 配置元数据并解析配置文件（`java-analyzer/springConfigWarmup` 用）。
-    pub fn spring_config_warmup(&self) -> Cancellable<SpringConfigWarmup> {
-        self.with_db(|db| spring_config::warmup(db))
     }
 
     /// 文件里所有可以挂 code lens 的声明（不含数量）。

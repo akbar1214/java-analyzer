@@ -118,6 +118,7 @@ impl Client {
             "java-analyzer/springBeanMarkers",
             "java-analyzer/springAopMarkers",
             "java-analyzer/springAopAdvised",
+            "java-analyzer/springConfigAssociations",
             "java-analyzer/sourceOrigin",
             "java-analyzer/attachSources",
             "java-analyzer/extractInterfaceInfo",
@@ -5556,5 +5557,74 @@ fn spring_config_associations_include_conditions_and_environment_lookups() {
     let timeout = keys.iter().find(|key| key["key"] == "app.timeout").unwrap();
     assert_eq!(timeout["uses"][0]["kind"], "environment", "{timeout}");
     assert_eq!(timeout["uses"][0]["label"], "Settings.timeout", "{timeout}");
+    client.shutdown();
+}
+
+#[test]
+fn spring_config_associations_changed_needs_the_client_capability() {
+    let project = manual_project();
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    wait_until_loaded(&mut client, &project);
+    // 通知合并后会晚一个窗口才发：等过窗口再看有没有收到
+    std::thread::sleep(
+        crate::global_state::BEAN_MARKERS_CHANGED_DELAY + Duration::from_millis(500),
+    );
+    assert!(
+        !client
+            .notifications
+            .iter()
+            .any(|n| n.method == "java-analyzer/springConfigAssociationsChanged"),
+        "{:?}",
+        client.notifications
+    );
+    client.shutdown();
+}
+
+#[test]
+fn spring_config_associations_changed_is_coalesced() {
+    let project = manual_project();
+    let capabilities = json!({
+        "experimental": { "java-analyzer/springConfigAssociationsChanged": true },
+    });
+    let mut client = Client::start(&project.root, capabilities);
+    let main = project.url("src/app/Main.java");
+    client.open(&main, MAIN);
+    wait_until_loaded(&mut client, &project);
+    // 等导入完成的那次通知发出去再开始计数
+    let settle = crate::global_state::BEAN_MARKERS_CHANGED_DELAY + Duration::from_millis(500);
+    std::thread::sleep(settle);
+    client.notifications.clear();
+
+    // 连续输入：接连几次修改只通知一次
+    for version in 2..7 {
+        client.notify_raw(
+            "textDocument/didChange",
+            json!({
+                "textDocument": { "uri": main, "version": version },
+                "contentChanges": [{ "text": format!("{MAIN}// {version}\n") }],
+            }),
+        );
+    }
+    client.wait_notification("java-analyzer/springConfigAssociationsChanged", |_| true);
+    std::thread::sleep(settle);
+    let count = |client: &Client| {
+        client
+            .notifications
+            .iter()
+            .filter(|n| n.method == "java-analyzer/springConfigAssociationsChanged")
+            .count()
+    };
+    assert_eq!(count(&client), 0, "{:?}", client.notifications);
+
+    // 之后单独的一次修改仍然通知一次
+    client.notify_raw(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": main, "version": 7 },
+            "contentChanges": [{ "text": MAIN }],
+        }),
+    );
+    client.wait_notification("java-analyzer/springConfigAssociationsChanged", |_| true);
     client.shutdown();
 }

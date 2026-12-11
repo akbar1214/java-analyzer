@@ -789,20 +789,12 @@ pub struct SpringConfigDefinition {
     pub profile: Option<String>,
 }
 
-/// `java-analyzer/springConfigWarmup`：加载配置元数据并解析配置文件，让第一个
-/// `springConfigAssociations` 请求不用等。结果只是计数，客户端可以忽略。
-pub enum SpringConfigWarmup {}
+/// `java-analyzer/springConfigAssociationsChanged`：服务器应用了 Java、构建或配置文件的修改、
+/// 或导入完成后发出，客户端重新请求可见文件的关联，免得行侧标记过期。只发给在
+/// `capabilities.experimental` 里声明了它的客户端。
+pub enum SpringConfigAssociationsChanged {}
 
-impl lsp_types::request::Request for SpringConfigWarmup {
+impl lsp_types::notification::Notification for SpringConfigAssociationsChanged {
     type Params = serde_json::Value;
-    type Result = SpringConfigWarmupResult;
-    const METHOD: &'static str = "java-analyzer/springConfigWarmup";
-}
-
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SpringConfigWarmupResult {
-    pub properties: usize,
-    pub groups: usize,
-    pub files: usize,
+    const METHOD: &'static str = "java-analyzer/springConfigAssociationsChanged";
 }
