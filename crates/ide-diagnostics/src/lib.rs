@@ -13490,6 +13490,37 @@ class InBase<T> {
         );
     }
 
+    /// #581 审查：菱形匿名类的类体里 `this` 是推断出的父类型（`Generic<String>`），
+    /// 继承来的内部类要用它的实参，不能退回声明里的 `Generic<V>`。
+    #[test]
+    fn inherited_inner_diamond_anonymous_body_keeps_inferred_args() {
+        let text = r#"
+class Base<T> {
+    class Inner<U> {
+        Inner(U u) {}
+        T get() { return null; }
+    }
+}
+class Generic<V> extends Base<V> {
+    Generic(V v) {}
+}
+class Use {
+    Object o = new Generic<>("x") {
+        String s = new Inner<>(1).get()/*@diamondBody*/;
+        String t = this.new Inner<>(1).get()/*@thisBody*/;
+    };
+}
+"#;
+        let types = marked_types(text);
+        assert_eq!(types["diamondBody"], "String", "{types:?}");
+        assert_eq!(types["thisBody"], "String", "{types:?}");
+        assert!(
+            error_diagnostics(text).is_empty(),
+            "{:?}",
+            error_diagnostics(text)
+        );
+    }
+
     /// #474：`new C<Explicit>(..)` 按实例化后的类的构造器决议，不认成类型实参的类。
     #[test]
     fn explicit_new_type_args_choose_the_constructor() {

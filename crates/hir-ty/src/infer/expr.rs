@@ -812,17 +812,23 @@ impl InferCtx<'_> {
                 continue;
             };
             let mut current = Some(*frame_class);
+            // 最内层用帧里实际的类型：菱形匿名类的 `this` 是推断出的父类型
+            // （`new Generic<>("x")` 上是 `Generic<String>`，不是 `Generic<V>`）。
+            // 再往外是词法外层类，只能按声明类型（自己的类型参数）算。
+            let mut site_ty = frame.this_ty.clone();
             while let Some(site) = current {
                 if crate::subtype::same_class(db, site, declaring) {
                     return None;
                 }
                 if member_type(db, site, name) == Some(inner) {
-                    if let Some(args) = crate::lower::outer_args_via(db, inner, &this_ty(db, site))
-                    {
+                    if let Some(args) = crate::lower::outer_args_via(db, inner, &site_ty) {
                         return Some(args);
                     }
                 }
                 current = hir_def::outer_class(db, site);
+                if let Some(outer) = current {
+                    site_ty = this_ty(db, outer);
+                }
             }
         }
         None
@@ -2953,8 +2959,10 @@ impl InferCtx<'_> {
             return;
         };
         let n_class = class_data(self.db, method.class).map_or(0, |d| d.type_params.len());
+        // 内部类实例的类型实参是自己的在前、外层类的在后：自己的都在（长度不小于自己的
+        // 类型参数个数）就够做替换，多出来的是外层实参。原始的（实参缺失）和没定全的仍然不要。
         if *actual_class != method.class
-            || actual_args.len() != n_class
+            || actual_args.len() < n_class
             || actual_args.iter().any(|arg| arg.contains_unknown())
         {
             return;
