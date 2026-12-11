@@ -363,9 +363,16 @@ mod tests {
 
     #[test]
     fn a_previously_missing_path_becomes_a_change() {
-        let base = graph();
-        let dir = test_path("/ja-snapshot");
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        // 每个测试进程、每次运行一个独立目录：并发跑的两个测试不会互删
+        let dir = std::env::temp_dir().join(format!(
+            "ja-library-snapshot-test-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
         let _ = std::fs::remove_dir_all(&dir);
+        let base = graph();
         let path = dir.display().to_string();
         let missing = snapshot("/w/app", &[(&path, false)]);
         assert!(!missing.projects[0].libraries[0].exists);

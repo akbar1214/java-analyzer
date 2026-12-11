@@ -5509,6 +5509,9 @@ fn replace_libraries_adds_class_directories_and_withdraws_them() {
     );
     assert_eq!(origin["entry"], "app/KotlinHelper.class", "{origin}");
 
+    // 编辑器打开着生成的桩文件：撤回之后它的声明也要从分析里消失
+    client.open(&Url::from_file_path(&stub).unwrap(), &text);
+
     let class_paths = |client: &mut Client, scope: &str| -> Vec<PathBuf> {
         let result = client.request_raw(
             "java-analyzer/projectClasspath",
@@ -5794,5 +5797,142 @@ fn replace_libraries_prefers_workspace_source_over_a_managed_directory() {
     let stub = definition_uri(&found).to_file_path().unwrap();
     let text = std::fs::read_to_string(&stub).unwrap();
     assert!(text.contains("int fromDir()"), "{text}");
+    client.shutdown();
+}
+
+const CONTAINER_USER: &str = "package app;\n\nimport api.OnlyB;\n\npublic class ContainerUser {\n    Object read() {\n        return OnlyB.get();\n    }\n}\n";
+
+/// 快照顺序变了之后，打开着的库文件的容器下标也要跟着变：否则文件里的同名类会解析到
+/// 另一个容器的副本。
+#[test]
+fn replace_libraries_recomputes_container_of_open_library_files() {
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN),
+        ("src/app/ContainerUser.java", CONTAINER_USER),
+    ]);
+    let a = project.path("lib/a.jar");
+    let b = project.path("lib/b.jar");
+    write_jar(
+        &a,
+        &[(
+            "api/Same.class",
+            class_bytes_with_static_method("api/Same", "id", "()I"),
+        )],
+    );
+    write_jar(
+        &b,
+        &[
+            (
+                "api/Same.class",
+                class_bytes_with_static_method("api/Same", "id", "()J"),
+            ),
+            (
+                "api/OnlyB.class",
+                class_bytes_with_static_method("api/OnlyB", "get", "()Lapi/Same;"),
+            ),
+        ],
+    );
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    let url = project.url("src/app/ContainerUser.java");
+    client.open(&url, CONTAINER_USER);
+    wait_until_loaded(&mut client, &project);
+    let replace = |client: &mut Client, libraries: &[&Path]| {
+        let libraries: Vec<(&Path, bool)> = libraries.iter().map(|path| (*path, false)).collect();
+        client.request_raw(
+            "java-analyzer/replaceLibraries",
+            replace_libraries_params(&project, &libraries, None),
+        )
+    };
+    let first = replace(&mut client, &[&a, &b]);
+    assert_eq!(first["changed"], 1, "{first}");
+
+    // OnlyB 只在 b.jar 里：跳转打开的桩文件来自容器 1（b）
+    let found = wait_definition(&mut client, &url, CONTAINER_USER, "OnlyB.get", |result| {
+        !definition_is_empty(result)
+    });
+    let stub_url = definition_uri(&found);
+    let stub_text = std::fs::read_to_string(stub_url.to_file_path().unwrap()).unwrap();
+    assert!(stub_text.contains("Same"), "{stub_text}");
+    client.open(&stub_url, &stub_text);
+
+    // 顺序反过来：b 从容器 1 变成 0
+    let second = replace(&mut client, &[&b, &a]);
+    assert_eq!(second["changed"], 1, "{second}");
+
+    // 打开的桩文件里的 Same 仍然解析到 b 的副本（long），而不是 a 的（int）
+    let same = wait_definition(&mut client, &stub_url, &stub_text, "Same", |result| {
+        !definition_is_empty(result)
+    });
+    let same_url = definition_uri(&same);
+    let text = std::fs::read_to_string(same_url.to_file_path().unwrap()).unwrap();
+    assert!(text.contains("long id()"), "{text}");
+    client.shutdown();
+}
+
+/// 只在快照里的 jar 挂上源码包之后，打开类应该读源码包而不是生成桩代码。
+#[test]
+fn attach_sources_applies_to_snapshot_only_libraries() {
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN),
+        ("src/app/KotlinUser.java", KOTLIN_USER),
+    ]);
+    let main_dir = project.path("build/kotlin-classes");
+    write_class_dir(
+        &main_dir,
+        &[(
+            "app/KotlinHelper.class",
+            class_bytes_with_static_method("app/KotlinHelper", "id", "()I"),
+        )],
+    );
+    let source = "package app;\n/** real source */\npublic class KotlinHelper { public static int id() { return 1; } }\n";
+    write_jar(
+        &project.path("build/kotlin-sources.jar"),
+        &[("app/KotlinHelper.java", source.as_bytes().to_vec())],
+    );
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({}),
+        json!({ "downloadSources": false }),
+    );
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    wait_until_loaded(&mut client, &project);
+    let user_url = project.url("src/app/KotlinUser.java");
+    client.open(&user_url, KOTLIN_USER);
+
+    let replaced = client.request_raw(
+        "java-analyzer/replaceLibraries",
+        replace_libraries_params(&project, &[(&main_dir, false)], None),
+    );
+    assert_eq!(replaced["changed"], 1, "{replaced}");
+    let attached = client.request_raw(
+        "java-analyzer/attachSources",
+        json!({
+            "archive": main_dir.to_string_lossy(),
+            "sources": project.url("build/kotlin-sources.jar"),
+        }),
+    );
+    assert_eq!(attached["attached"], true, "{attached}");
+
+    let found = wait_definition(
+        &mut client,
+        &user_url,
+        KOTLIN_USER,
+        "KotlinHelper",
+        |result| !definition_is_empty(result),
+    );
+    let target = definition_uri(&found);
+    let text = std::fs::read_to_string(target.to_file_path().unwrap()).unwrap();
+    assert!(text.contains("real source"), "{text}");
+    let origin = client.request_raw("java-analyzer/sourceOrigin", json!({ "uri": target }));
+    assert_eq!(
+        origin["archive"],
+        json!(project.url("build/kotlin-sources.jar")),
+        "{origin}"
+    );
     client.shutdown();
 }
