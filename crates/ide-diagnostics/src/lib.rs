@@ -13412,6 +13412,84 @@ class Use extends Sub {
         assert!(errors.is_empty(), "{errors:?}");
     }
 
+    /// #581：继承来的泛型内部类用菱形创建时，外层的类型实参要按使用处的父类代换。
+    #[test]
+    fn inherited_inner_diamond_uses_enclosing_type_args() {
+        let text = r#"
+import java.util.List;
+
+class Base<T> {
+    class Inner<U> {
+        Inner(U u) {}
+        T get() { return null; }
+        U own() { return null; }
+    }
+}
+class Sub extends Base<String> {}
+class Mid extends Sub {}
+class GenSub<V> extends Base<List<V>> {}
+
+class Use extends Mid {
+    void f() {
+        String a = new Inner<>(1).get()/*@diamond*/;
+        Integer b = new Inner<>(1).own()/*@diamondOwn*/;
+        String c = new Inner<Integer>(1).get()/*@explicitOwn*/;
+        String d = this.new Inner<>(1).get()/*@this*/;
+        String e = new Sub().new Inner<>(1).get()/*@qualified*/;
+        String f = new Mid().new Inner<>(1).get()/*@deeper*/;
+        List<Integer> g = new GenSub<Integer>().new Inner<>(1).get()/*@generic*/;
+        String h = new Base<String>.Inner<>(1).get()/*@explicitOuter*/;
+        String i = new Inner<>(1) {}.get()/*@anonymous*/;
+        String j = new Sub.Inner<>(1).get()/*@subName*/;
+        List<Integer> k = new GenSub<Integer>.Inner<>(1).get()/*@genericName*/;
+        class Local {
+            String l = new Inner<>(1).get()/*@local*/;
+        }
+    }
+    class Deep {
+        String m = new Inner<>(1).get()/*@nested*/;
+    }
+    Object anon = new Sub() {
+        String n = new Inner<>(1).get()/*@anonSub*/;
+    };
+}
+
+class GenUse<V> extends Base<V> {
+    V v = new Inner<>(1).get()/*@typeVariable*/;
+}
+class InBase<T> {
+    T t = new Inner<>(1).get()/*@inBase*/;
+    class Inner<U> { Inner(U u) {} T get() { return null; } }
+}
+"#;
+        let types = marked_types(text);
+        for key in [
+            "diamond",
+            "explicitOwn",
+            "this",
+            "qualified",
+            "deeper",
+            "explicitOuter",
+            "anonymous",
+            "subName",
+            "local",
+            "nested",
+            "anonSub",
+        ] {
+            assert_eq!(types[key], "String", "{key}: {types:?}");
+        }
+        assert_eq!(types["diamondOwn"], "Integer", "{types:?}");
+        assert_eq!(types["generic"], "List<Integer>", "{types:?}");
+        assert_eq!(types["genericName"], "List<Integer>", "{types:?}");
+        assert_eq!(types["typeVariable"], "V", "{types:?}");
+        assert_eq!(types["inBase"], "T", "{types:?}");
+        assert!(
+            error_diagnostics(text).is_empty(),
+            "{:?}",
+            error_diagnostics(text)
+        );
+    }
+
     /// #474：`new C<Explicit>(..)` 按实例化后的类的构造器决议，不认成类型实参的类。
     #[test]
     fn explicit_new_type_args_choose_the_constructor() {
