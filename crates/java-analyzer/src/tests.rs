@@ -5370,6 +5370,9 @@ fn discarded_unsaved_edits_refresh_pulled_diagnostics() {
     );
     client.wait_server_request("workspace/diagnostic/refresh");
     wait_pulled_unresolved(&mut client, &caller, 1);
+    client.shutdown();
+}
+
 // ---------------------------------------------------------------------------
 // 外部库快照（编译好的 Kotlin 等）
 // ---------------------------------------------------------------------------
@@ -5606,5 +5609,190 @@ fn replace_libraries_survives_project_reimport() {
     // 撤回也只需要在当前工程模型上生效
     let withdrawn = client.request_raw("java-analyzer/replaceLibraries", json!({ "projects": [] }));
     assert_eq!(withdrawn["changed"], 1, "{withdrawn}");
+    client.shutdown();
+}
+
+/// 定义结果为空（`null` 或空数组）。
+fn definition_is_empty(result: &Value) -> bool {
+    result.is_null()
+        || result
+            .as_array()
+            .is_some_and(|locations| locations.is_empty())
+}
+
+/// 定义结果的第一个位置。
+fn definition_uri(result: &Value) -> Url {
+    definition_uri_opt(result).unwrap_or_else(|| panic!("没有定义位置: {result}"))
+}
+
+fn definition_uri_opt(result: &Value) -> Option<Url> {
+    let item = result.as_array()?.first()?;
+    let raw = item["targetUri"]
+        .as_str()
+        .or_else(|| item["uri"].as_str())?;
+    Url::parse(raw).ok()
+}
+
+/// 反复请求定义，直到 `accept` 接受结果。
+fn wait_definition(
+    client: &mut Client,
+    url: &Url,
+    text: &str,
+    needle: &str,
+    accept: impl Fn(&Value) -> bool,
+) -> Value {
+    for () in polling() {
+        let result = client.request_raw(
+            "textDocument/definition",
+            json!({
+                "textDocument": { "uri": url },
+                "position": position_of(text, needle, 0, 0),
+            }),
+        );
+        if accept(&result) {
+            return result;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("等待 `{needle}` 的定义超时");
+}
+
+const REBUILT_USER: &str = "package app;\n\npublic class RebuiltUser {\n    int read() {\n        return Rebuilt.id();\n    }\n}\n";
+
+#[test]
+fn replace_libraries_reindexes_a_rebuilt_directory() {
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN),
+        ("src/app/KotlinUser.java", KOTLIN_USER),
+        ("src/app/RebuiltUser.java", REBUILT_USER),
+    ]);
+    let dir = project.path("build/kotlin-classes");
+    write_class_dir(
+        &dir,
+        &[(
+            "app/KotlinHelper.class",
+            class_bytes_with_static_method("app/KotlinHelper", "id", "()I"),
+        )],
+    );
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    wait_until_loaded(&mut client, &project);
+    let rebuilt_url = project.url("src/app/RebuiltUser.java");
+    client.open(&rebuilt_url, REBUILT_USER);
+
+    let snapshot = |client: &mut Client| {
+        client.request_raw(
+            "java-analyzer/replaceLibraries",
+            replace_libraries_params(&project, &[(&dir, false)], None),
+        )
+    };
+    let first = snapshot(&mut client);
+    assert_eq!(first["changed"], 1, "{first}");
+    // 目录没有磁盘缓存：同一份快照会重新读一遍目录，内容没变时不重建类路径
+    let same = snapshot(&mut client);
+    assert_eq!(same["changed"], 0, "{same}");
+    let before = client.request_raw(
+        "textDocument/definition",
+        json!({
+            "textDocument": { "uri": rebuilt_url },
+            "position": position_of(REBUILT_USER, "Rebuilt.id", 0, 0),
+        }),
+    );
+    // 目录里还没有 Rebuilt：不会解析到库文件
+    assert!(
+        definition_uri_opt(&before).is_none_or(|uri| uri == rebuilt_url),
+        "{before}"
+    );
+
+    // 客户端在同一个目录里重新构建：类集合变了，必须重新索引并刷新
+    std::fs::remove_file(dir.join("app/KotlinHelper.class")).unwrap();
+    write_class_dir(
+        &dir,
+        &[(
+            "app/Rebuilt.class",
+            class_bytes_with_static_method("app/Rebuilt", "id", "()I"),
+        )],
+    );
+    let rebuilt = snapshot(&mut client);
+    assert_eq!(rebuilt["changed"], 1, "{rebuilt}");
+    let found = wait_definition(
+        &mut client,
+        &rebuilt_url,
+        REBUILT_USER,
+        "Rebuilt.id",
+        |result| definition_uri_opt(result).is_some_and(|uri| uri != rebuilt_url),
+    );
+    let stub = definition_uri(&found).to_file_path().unwrap();
+    let text = std::fs::read_to_string(&stub).unwrap();
+    assert!(text.contains("int id()"), "{text}");
+    client.shutdown();
+}
+
+const DUP_SOURCE: &str = "package app;\n\npublic class Dup {\n    public static int fromSource() {\n        return 1;\n    }\n}\n";
+
+const DUP_USER: &str = "package app;\n\npublic class DupUser {\n    int readSource() {\n        return Dup.fromSource();\n    }\n\n    int readDir() {\n        return OnlyInDir.fromDir();\n    }\n}\n";
+
+#[test]
+fn replace_libraries_prefers_workspace_source_over_a_managed_directory() {
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Dup.java", DUP_SOURCE),
+        ("src/app/DupUser.java", DUP_USER),
+    ]);
+    let dir = project.path("target/classes");
+    write_class_dir(
+        &dir,
+        &[
+            (
+                "app/Dup.class",
+                class_bytes_with_static_method("app/Dup", "fromDir", "()I"),
+            ),
+            (
+                "app/OnlyInDir.class",
+                class_bytes_with_static_method("app/OnlyInDir", "fromDir", "()I"),
+            ),
+        ],
+    );
+    let mut client = Client::start(&project.root, json!({}));
+    let user_url = project.url("src/app/DupUser.java");
+    client.open(&user_url, DUP_USER);
+    // 等工程导入：源码里的 Dup 能解析
+    wait_definition(
+        &mut client,
+        &user_url,
+        DUP_USER,
+        "Dup.fromSource",
+        |result| !definition_is_empty(result),
+    );
+
+    let result = client.request_raw(
+        "java-analyzer/replaceLibraries",
+        replace_libraries_params(&project, &[(&dir, false)], None),
+    );
+    assert_eq!(result["changed"], 1, "{result}");
+
+    // 同名类在源码和受管目录里都有（客户端传 target/classes）：解析到源码
+    let found = client.request_raw(
+        "textDocument/definition",
+        json!({
+            "textDocument": { "uri": user_url },
+            "position": position_of(DUP_USER, "Dup.fromSource", 0, 0),
+        }),
+    );
+    assert_eq!(
+        definition_uri(&found),
+        project.url("src/app/Dup.java"),
+        "{found}"
+    );
+
+    // 只在目录里的类仍然从目录解析
+    let found = wait_definition(&mut client, &user_url, DUP_USER, "OnlyInDir", |result| {
+        !definition_is_empty(result)
+    });
+    let stub = definition_uri(&found).to_file_path().unwrap();
+    let text = std::fs::read_to_string(&stub).unwrap();
+    assert!(text.contains("int fromDir()"), "{text}");
     client.shutdown();
 }

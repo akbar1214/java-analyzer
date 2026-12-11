@@ -174,6 +174,8 @@ pub struct GlobalState {
     base_project: Arc<ProjectGraph>,
     /// 客户端通过 `java-analyzer/replaceLibraries` 提供的外部库
     library_snapshot: library_snapshot::Snapshot,
+    /// 外部库容器内容的指纹：路径没变但目录重新编译过时用来判断是否需要重建类路径
+    managed_fingerprint: Option<u64>,
     class_path: Arc<ClassPath>,
     /// 各源码根的源文件编码：从磁盘读没在编辑器里打开的源文件时用
     source_encodings: vfs::SourceEncodings,
@@ -226,6 +228,7 @@ impl GlobalState {
             project: Arc::new(ProjectGraph::default()),
             base_project: Arc::new(ProjectGraph::default()),
             library_snapshot: library_snapshot::Snapshot::default(),
+            managed_fingerprint: None,
             class_path: Arc::new(ClassPath::default()),
             source_encodings: vfs::SourceEncodings::default(),
             build_files: Vec::new(),
@@ -655,15 +658,33 @@ impl GlobalState {
         let result = (|| -> anyhow::Result<lsp_ext::ReplaceLibrariesResult> {
             let params: lsp_ext::ReplaceLibrariesParams = serde_json::from_value(request.params)?;
             let (snapshot, missing) = library_snapshot::parse(params)?;
-            let changed =
+            let path_changed =
                 library_snapshot::changed(&self.library_snapshot, &snapshot, &self.base_project);
             let (graph, unresolved) = library_snapshot::apply(&self.base_project, &snapshot);
             let mut result = library_snapshot::result(&snapshot, &graph, missing, unresolved);
-            result.changed = changed;
-            if changed > 0 {
-                // 外部库可能很大：在主线程上重建类路径；工程导入时已经付过同样的代价
-                let class_path = project_model::build_class_path(&graph);
+            if snapshot.is_empty() && path_changed == 0 {
                 self.library_snapshot = snapshot;
+                self.managed_fingerprint = None;
+                return Ok(result);
+            }
+            // 目录没有磁盘缓存：每次请求都重新索引（客户端的构建会写回同一个目录），
+            // 再用指纹判断类的内容是否真的变了；没变就不重建类路径、不刷新诊断
+            let class_path = project_model::build_class_path(&graph);
+            let managed = library_snapshot::managed_library_ids(&graph, &snapshot);
+            let fingerprint = class_path.fingerprint_of(&managed);
+            let contents_changed = self
+                .managed_fingerprint
+                .is_some_and(|previous| previous != fingerprint);
+            result.changed = if path_changed > 0 {
+                path_changed
+            } else if contents_changed {
+                1
+            } else {
+                0
+            };
+            self.library_snapshot = snapshot;
+            if path_changed > 0 || contents_changed {
+                self.managed_fingerprint = Some(fingerprint);
                 self.project = Arc::new(graph);
                 self.class_path = Arc::new(class_path);
                 self.libraries.clear();
@@ -673,8 +694,6 @@ impl GlobalState {
                     ..Default::default()
                 });
                 self.refresh_client();
-            } else {
-                self.library_snapshot = snapshot;
             }
             Ok(result)
         })();
@@ -1366,11 +1385,15 @@ impl GlobalState {
         let (graph, _) = library_snapshot::apply(&self.base_project, &self.library_snapshot);
         self.project = Arc::new(graph);
         // 没有外部库时沿用导入线程已经建好的类路径，避免重新索引一遍依赖
-        self.class_path = if self.library_snapshot.is_empty() {
-            Arc::new(class_path)
+        if self.library_snapshot.is_empty() {
+            self.class_path = Arc::new(class_path);
+            self.managed_fingerprint = None;
         } else {
-            Arc::new(project_model::build_class_path(&self.project))
-        };
+            self.class_path = Arc::new(project_model::build_class_path(&self.project));
+            let managed =
+                library_snapshot::managed_library_ids(&self.project, &self.library_snapshot);
+            self.managed_fingerprint = Some(self.class_path.fingerprint_of(&managed));
+        }
         self.build_files = project.build_files;
         self.libraries.clear();
 

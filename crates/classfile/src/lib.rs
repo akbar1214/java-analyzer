@@ -258,6 +258,43 @@ impl ClassPath {
         &self.summaries
     }
 
+    /// 只统计 `containers` 里的类的指纹（二进制名、容器和摘要）：路径没变但目录里的
+    /// class 文件重新编译过时，用它判断重建后的类路径是否真的不同。同名类被更靠前的
+    /// 容器遮蔽时摘要不可见，只记名字和容器。
+    pub fn fingerprint_of(&self, containers: &[u32]) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let wanted: FxHashSet<u32> = containers.iter().copied().collect();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        let mut entries: Vec<_> = self
+            .classes
+            .iter()
+            .filter(|(_, entry)| wanted.contains(&entry.container))
+            .collect();
+        entries.sort_unstable_by_key(|(name, _)| *name);
+        for (name, entry) in entries {
+            name.hash(&mut hasher);
+            entry.container.hash(&mut hasher);
+            let summary = &self.summaries[entry.summary as usize];
+            summary.name.hash(&mut hasher);
+            summary.access.hash(&mut hasher);
+            summary.super_name.hash(&mut hasher);
+            summary.interfaces.hash(&mut hasher);
+        }
+        let mut shadowed: Vec<_> = self
+            .shadowed
+            .iter()
+            .filter(|(_, copies)| copies.iter().any(|c| wanted.contains(c)))
+            .collect();
+        shadowed.sort_unstable_by_key(|(name, _)| *name);
+        for (name, copies) in shadowed {
+            name.hash(&mut hasher);
+            for container in copies.iter().filter(|c| wanted.contains(c)) {
+                container.hash(&mut hasher);
+            }
+        }
+        hasher.finish()
+    }
+
     /// 读取并解析完整的 class 文件。
     pub fn load(&self, binary_name: &str) -> Option<ClassFile> {
         let entry = self.classes.get(binary_name)?;
@@ -474,6 +511,31 @@ mod tests {
         let missing = DirContainer::new(dir.join("missing"));
         assert!(missing.class_names().is_empty());
         assert!(missing.read_class("a/b/C").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn class_path_fingerprint_tracks_container_contents() {
+        let dir = std::env::temp_dir().join(format!("ja-fingerprint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        std::fs::write(dir.join("a/C.class"), simple_class_bytes("a/C")).unwrap();
+
+        let build = || {
+            ClassPath::build(vec![
+                Arc::new(DirContainer::new(dir.clone())) as Arc<dyn ClassContainer>
+            ])
+        };
+        let first = build();
+        assert_eq!(first.fingerprint_of(&[0]), build().fingerprint_of(&[0]));
+        // 不统计的容器不影响指纹
+        assert_eq!(
+            first.fingerprint_of(&[]),
+            ClassPath::default().fingerprint_of(&[])
+        );
+        // 同名 class 文件内容变了：目录 mtime 不变，但重新索引后指纹必须变化
+        std::fs::write(dir.join("a/C.class"), simple_class_bytes("a/D")).unwrap();
+        assert_ne!(first.fingerprint_of(&[0]), build().fingerprint_of(&[0]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

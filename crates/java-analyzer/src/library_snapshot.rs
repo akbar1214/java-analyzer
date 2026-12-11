@@ -179,6 +179,28 @@ pub fn apply(base: &ProjectGraph, snapshot: &Snapshot) -> (ProjectGraph, Vec<Url
     (graph, unresolved)
 }
 
+/// 快照里的库在工程图中的编号（同一路径只算一次）。`build_class_path` 按 `libraries`
+/// 的顺序建容器，所以这些编号也是类路径里的容器下标。
+pub fn managed_library_ids(graph: &ProjectGraph, snapshot: &Snapshot) -> Vec<u32> {
+    let paths: BTreeSet<&Path> = snapshot
+        .projects
+        .iter()
+        .flat_map(|project| {
+            project
+                .libraries
+                .iter()
+                .map(|library| library.path.as_path())
+        })
+        .collect();
+    graph
+        .libraries
+        .iter()
+        .enumerate()
+        .filter(|(_, library)| paths.contains(library.jar.as_path()))
+        .map(|(index, _)| index as u32)
+        .collect()
+}
+
 fn library_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -388,6 +410,43 @@ mod tests {
             snapshot.projects[0].libraries[0].path,
             test_path("/out/main")
         );
+    }
+
+    #[test]
+    fn a_path_listed_by_two_projects_is_one_library() {
+        let base = graph();
+        let shared = test_path("/out/shared");
+        let snapshot = Snapshot {
+            projects: vec![
+                SnapshotProject {
+                    path: test_path("/w/app"),
+                    libraries: vec![SnapshotLibrary {
+                        path: shared.clone(),
+                        test: false,
+                        exists: false,
+                    }],
+                },
+                SnapshotProject {
+                    path: test_path("/w/core"),
+                    libraries: vec![SnapshotLibrary {
+                        path: shared.clone(),
+                        test: true,
+                        exists: false,
+                    }],
+                },
+            ],
+        };
+        let (combined, unresolved) = apply(&base, &snapshot);
+        assert!(unresolved.is_empty());
+        assert_eq!(combined.libraries.len(), 1);
+        assert_eq!(combined.libraries[0].jar, shared);
+        assert_eq!(combined.modules[0].dependencies.len(), 1);
+        assert_eq!(combined.modules[1].dependencies.len(), 1);
+        // 同一个容器只建一次，两个模块都指向它
+        assert_eq!(managed_library_ids(&combined, &snapshot), vec![0]);
+        let result = result(&snapshot, &combined, Vec::new(), Vec::new());
+        assert_eq!(result.projects, 2);
+        assert_eq!(result.libraries, 1);
     }
 
     #[test]

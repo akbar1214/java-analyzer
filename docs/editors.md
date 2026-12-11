@@ -416,8 +416,14 @@ no source files are parsed.
   recursively, including nested packages. Paths must be absolute; a `file:` URI is
   also accepted. A missing path is kept in the snapshot but contributes no classes
   and is listed in `missing`; send the snapshot again after the build produces it.
-  Publishing a fresh directory per build, as OpenIDEA's Kotlin bridge does, also
-  makes content changes visible without a server restart.
+- Class directories are not cached on disk: every request re-reads them, so a
+  client that rebuilds into the same directory only has to resend the snapshot.
+  When the classes and their summaries did not change, the response is
+  `changed: 0` and the server does not rebuild the class path or refresh
+  diagnostics. Publishing a fresh directory per build also works.
+- A class that exists both in workspace sources and in a managed directory
+  resolves to the workspace source. Passing `target/classes` next to `src` is
+  therefore safe: the source declaration wins.
 - `test: true` puts a library on the module's test class path: `projectClasspath`
   with `scope: "test"` includes it, `runtime` does not. For now, name resolution
   sees all class-path entries regardless of `test`; the flag controls the runtime
@@ -433,9 +439,10 @@ no source files are parsed.
   same server session; it is not written to disk. Send it again after the server
   restarts. Only entries added by this request are replaced; attached sources and
   workspace sources stay.
-- `changed` is the number of modules whose owned library set changed. The server
+- `changed` is the number of modules whose owned library set changed; when the
+  snapshot is identical but a directory's classes changed, it is `1`. The server
   refreshes diagnostics and semantic tokens after a change, so open files see the
-  new APIs.
+  new APIs; an unchanged snapshot does not trigger a refresh.
 - Requests wait for project import and support `$/cancelRequest`. Relative library
   paths return `InvalidParams`; a project URI that does not belong to a module is
   reported in `unresolved`, not as an error.
