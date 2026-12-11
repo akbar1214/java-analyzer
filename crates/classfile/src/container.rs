@@ -293,18 +293,21 @@ impl DirContainer {
     }
 }
 
-fn collect_classes(root: &Path, dir: &Path, out: &mut Vec<String>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
+/// 递归收集 `dir` 下的 class 文件。目录不存在是文档化的正常情况（空目录），返回
+/// `Ok(())`；别的读取 / 遍历错误往上抛，由调用方提示，不能把不完整的扫描当成完整的。
+fn collect_classes(root: &Path, dir: &Path, out: &mut Vec<String>) -> std::io::Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry?;
         let path = entry.path();
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
+        let kind = entry.file_type()?;
         // 不跟随目录符号链接：编译输出里几乎不会出现，跟随还可能绕成环
         if kind.is_dir() {
-            collect_classes(root, &path, out);
+            collect_classes(root, &path, out)?;
             continue;
         }
         if !kind.is_file() || path.extension().is_none_or(|ext| ext != "class") {
@@ -324,6 +327,7 @@ fn collect_classes(root: &Path, dir: &Path, out: &mut Vec<String>) {
             out.push(name.to_owned());
         }
     }
+    Ok(())
 }
 
 impl ClassContainer for DirContainer {
@@ -340,7 +344,10 @@ impl ClassContainer for DirContainer {
 
     fn class_names(&self) -> Vec<String> {
         let mut names = Vec::new();
-        collect_classes(&self.path, &self.path, &mut names);
+        // 读不完整时仍然返回已经读到的类，但必须提示：快照重发会把没读到的类当成删除
+        if let Err(err) = collect_classes(&self.path, &self.path, &mut names) {
+            tracing::warn!("无法读取目录 {}: {err}", self.path.display());
+        }
         names.sort_unstable();
         names.dedup();
         names

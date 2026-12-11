@@ -871,6 +871,8 @@ pub fn parse_scenario(name: &str, category: &str, source: &str) -> Result<Scenar
         let mut test = false;
         let mut lib = None;
         let mut directory = false;
+        // `lib:` 和 `libdir:` 是同一个库的两种编译产物，同一行不能同时写
+        let mut lib_kind: Option<bool> = None;
         let mut scope = LibScope::Compile;
         let mut formatted = false;
         let mut open = false;
@@ -880,8 +882,22 @@ pub fn parse_scenario(name: &str, category: &str, source: &str) -> Result<Scenar
             match attr.split_once(':') {
                 Some(("root", "test")) => test = true,
                 Some(("root", "main")) => test = false,
-                Some(("lib", name)) if !name.is_empty() => lib = Some(name.to_owned()),
+                Some(("lib", name)) if !name.is_empty() => {
+                    if lib_kind.replace(false) == Some(true) {
+                        return Err(format!(
+                            "第 {} 行: `lib:` 和 `libdir:` 不能同时使用",
+                            raw.line
+                        ));
+                    }
+                    lib = Some(name.to_owned());
+                }
                 Some(("libdir", name)) if !name.is_empty() => {
+                    if lib_kind.replace(true) == Some(false) {
+                        return Err(format!(
+                            "第 {} 行: `lib:` 和 `libdir:` 不能同时使用",
+                            raw.line
+                        ));
+                    }
                     lib = Some(name.to_owned());
                     directory = true;
                 }
@@ -1175,6 +1191,24 @@ mod tests {
             "//- /B.java before\nclass B {}\n//- /A.java\nclass A {}\n//? diag none\n"
         )
         .is_err());
+    }
+
+    /// `lib:` 和 `libdir:` 描述同一个库的两种编译产物，同一行同时写（任何顺序）都要拒绝。
+    #[test]
+    fn rejects_mixed_lib_and_libdir() {
+        for attrs in ["lib:tools libdir:tools", "libdir:tools lib:tools"] {
+            let text = format!(
+                "//- /org/lib/Tool.java {attrs}\npackage org.lib;\npublic class Tool {{}}\n"
+            );
+            let result = parse_scenario("s/x", "s", &text);
+            assert!(result.is_err(), "{attrs}: {result:?}");
+        }
+        assert!(parse_scenario(
+            "s/x",
+            "s",
+            "//- /org/lib/Tool.java libdir:tools\npackage org.lib;\npublic class Tool {}\n//- /app/Main.java\npackage app;\nclass Main {}\n//? diag none\n"
+        )
+        .is_ok());
     }
 
     #[test]
