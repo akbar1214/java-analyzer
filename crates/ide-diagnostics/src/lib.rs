@@ -11074,6 +11074,120 @@ class LocalAfterThis extends Base {
         assert_eq!(assigns, ["fg", "ff", "f"], "{diags:?}");
     }
 
+    /// #618：序言里先给 blank final 赋值、再 `this(...)` 委托时，被委托的构造器可能
+    /// 再赋一次，javac 报 "might already have been assigned"。
+    #[test]
+    fn blank_final_assigned_before_this_delegation() {
+        let diags = check(
+            r#"
+class Main {
+    static class Repro {
+        final int f;
+        Repro() { f = 1; this(2); }
+        Repro(int x) { f = x; }
+    }
+
+    static class CleanInitializerThenDelegate {
+        final int f;
+        { f = 1; }
+        CleanInitializerThenDelegate() { this(2); }
+        CleanInitializerThenDelegate(int x) { }
+    }
+
+    static class CleanDelegateOnly {
+        final int f;
+        CleanDelegateOnly() { this(1); }
+        CleanDelegateOnly(int x) { f = x; }
+    }
+}
+"#,
+        );
+        let assigns: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::AssignToFinal)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(assigns, ["this(2)"], "{diags:?}");
+    }
+
+    /// #628：构造器里的 lambda 给 blank final 字段赋值：lambda 可能不执行（字段仍未
+    /// 初始化），也可能执行多次（重复赋值），javac 两条都报。
+    #[test]
+    fn blank_final_assignment_in_constructor_lambda() {
+        let diags = check(
+            r#"
+class Main {
+    static class L1 {
+        final int x;
+        L1() { Runnable r = () -> { x = 1; }; }
+    }
+
+    static class ReadInside {
+        final int x;
+        ReadInside() { Runnable r = () -> { int y = x; }; x = 1; }
+    }
+
+    static class AssignedBeforeLambda {
+        final int x;
+        AssignedBeforeLambda() { x = 1; Runnable r = () -> { int y = x; }; }
+    }
+}
+"#,
+        );
+        let assigns: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::AssignToFinal)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(assigns, ["x"], "{diags:?}");
+        let uninit_fields: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UninitializedFinalField)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(uninit_fields, ["}"], "{diags:?}");
+        let uninit_reads: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UninitializedVariable)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(uninit_reads, ["x"], "{diags:?}");
+    }
+
+    /// #636：构造器里通过别的实例给 final 字段赋值也是非法的，只有简单名 / `this.x` 例外。
+    #[test]
+    fn final_field_assignment_through_another_instance() {
+        let diags = check(
+            r#"
+class Main {
+    static class FF1 {
+        final int c;
+        FF1() { c = 1; }
+        FF1(FF1 o) { o.c = 2; }
+    }
+
+    static class FF2 {
+        final int c;
+        FF2() { c = 1; }
+        FF2(FF2 o) { FF2 x = o; x.c = 2; }
+    }
+
+    static class Clean {
+        final int c;
+        Clean() { this.c = 1; }
+        Clean(Clean o) { this(); }
+    }
+}
+"#,
+        );
+        let assigns: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::AssignToFinal)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(assigns, ["c", "c"], "{diags:?}");
+    }
+
     /// lambda 写在没有目标类型的位置（运算符的操作数、调用的接收者）报；赋值、实参、返回值、
     /// 类型转换里的 lambda 不报。
     #[test]
