@@ -4595,6 +4595,8 @@ impl InferCtx<'_> {
             | ast::Expr::BinaryExpr(_)
             | ast::Expr::UnaryExpr(_)
             | ast::Expr::ArrayCreationExpr(_) => true,
+            // switch 表达式各分支的结果独立推断，类型不依赖目标类型
+            ast::Expr::SwitchExpr(_) => true,
             ast::Expr::ParenExpr(paren) => {
                 paren.expr().is_some_and(|e| self.has_target_free_type(&e))
             }
