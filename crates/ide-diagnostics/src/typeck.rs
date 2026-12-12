@@ -2125,20 +2125,33 @@ fn is_statement_expression(expr: &ast::Expr) -> bool {
     }
 }
 
-/// 同一个 switch 里重复的常量标签（字面量、枚举常量、`default`）。
-fn duplicate_case_labels(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+/// 同一个 switch 里重复的常量标签（字面量、常量表达式、枚举常量、`default`）。
+fn duplicate_case_labels(
+    db: &dyn Db,
+    result: &InferenceResult,
+    node: &SyntaxNode,
+    out: &mut Vec<Diagnostic>,
+) {
+    // 常量表达式先求值再比较：`case A`（`static final int A = 1`）和 `case 1`、
+    // `case 1 + 1` 和 `case 2`、`static final String A = "a"` 和 `case "a"` 都重复。
+    #[derive(PartialEq)]
+    enum Key {
+        Default,
+        Constant(hir::Constant),
+        Text(String),
+    }
     for block in node
         .descendants()
         .filter(|n| n.kind() == SyntaxKind::SWITCH_BLOCK)
     {
-        let mut seen: Vec<String> = Vec::new();
+        let mut seen: Vec<Key> = Vec::new();
         for label in block
             .children()
             .filter_map(ast::SwitchCase::cast)
             .filter_map(|c| c.label())
         {
             if label.is_default() {
-                if seen.iter().any(|s| s == "default") {
+                if seen.contains(&Key::Default) {
                     out.push(error(
                         label.syntax().text_range(),
                         DiagnosticCode::DuplicateCaseLabel,
@@ -2146,21 +2159,25 @@ fn duplicate_case_labels(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
                             .to_owned(),
                     ));
                 }
-                seen.push("default".to_owned());
+                seen.push(Key::Default);
                 continue;
             }
             for expr in label.exprs() {
-                let key = match &expr {
-                    ast::Expr::Literal(_) | ast::Expr::NameExpr(_) => {
-                        expr.syntax().text().to_string()
-                    }
-                    _ => continue,
+                let key = match hir::expr_constant(db, result, expr.syntax()) {
+                    Some(value) => Key::Constant(value),
+                    None => match &expr {
+                        ast::Expr::Literal(_) | ast::Expr::NameExpr(_) => {
+                            Key::Text(expr.syntax().text().to_string())
+                        }
+                        _ => continue,
+                    },
                 };
                 if seen.contains(&key) {
+                    let text = expr.syntax().text().to_string();
                     out.push(error(
                         expr.syntax().text_range(),
                         DiagnosticCode::DuplicateCaseLabel,
-                        base_db::tr!("重复的 case 标签 `{key}`", "Duplicate case label `{key}`"),
+                        base_db::tr!("重复的 case 标签 `{text}`", "Duplicate case label `{text}`"),
                     ));
                 } else {
                     seen.push(key);
@@ -8500,7 +8517,7 @@ fn body_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         not_a_statement(&node, out);
         crate::lambda_rules::lambda_rules(db, file, &node, out);
         crate::switch_rules::switch_rules(db, file, &node, out);
-        duplicate_case_labels(&node, out);
+        duplicate_case_labels(db, &result, &node, out);
         duplicate_labels(&node, out);
         constant_case_labels(db, &node, &result, out);
         constructor_invocations(db, body, &node, &result, out);
