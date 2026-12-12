@@ -324,6 +324,34 @@ class User {
 }
 
 #[test]
+fn references_keep_repeated_doc_links_separate_from_code() {
+    let fx = fixture(
+        r#"
+class Counter {
+    private int val$0ue;
+    private int value$extra;
+    /** {@link #value} and {@link #value}, not {@link #value$extra}. */
+    int get() { return value + value$extra; }
+}
+"#,
+    );
+    let pos = position(&fx);
+    let refs = references::find_all_refs(&fx.db, pos, false).unwrap();
+    assert_eq!(refs.len(), 3, "{refs:?}");
+    let file = fx.file().source;
+    let text = file.text(&fx.db);
+    let (_, def) = navigation::definition_at(&fx.db, file, pos.offset).unwrap();
+    let code = ide_db::search::find_references(&fx.db, &def);
+    assert_eq!(code.len(), 1);
+    assert_eq!(
+        code[0].range.start(),
+        syntax::TextSize::from(text.find("value +").unwrap() as u32)
+    );
+    assert!(refs.iter().all(|r| &text[r.range] == "value"));
+    assert_eq!(references::highlight_related(&fx.db, pos).unwrap().len(), 4);
+}
+
+#[test]
 fn references_classify_field_access() {
     let fx = fixture(
         r#"
