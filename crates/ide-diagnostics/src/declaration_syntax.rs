@@ -3,6 +3,8 @@
 //! 参数、接收者参数的类型或名字和所在的类不一致，以及类里既没有方法体也不是 abstract / native
 //! 的方法、有方法体的 native 方法。
 
+use base_db::Db;
+use hir::{class_header, outer_class, ClassId};
 use rustc_hash::FxHashSet;
 use syntax::{
     ast::{self, AstNode},
@@ -174,16 +176,31 @@ pub(crate) fn declaration_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>
                 let qualifier = node
                     .children()
                     .find(|child| child.kind() == SyntaxKind::NAME_REF);
-                let name_mismatch = expected_name.is_some_and(|name| {
-                    let found = qualifier.as_ref().map(|q| q.text().to_string());
-                    if is_constructor {
-                        // 内部类的构造器必须写成 `Outer Outer.this`
-                        found.as_deref() != Some(name.as_str())
-                    } else {
-                        // 方法可以只写 `this`；写了限定名就要和所在类同名
-                        found.is_some_and(|found| found != name)
-                    }
+                // 静态嵌套类没有外层实例：`S(O9 O9.this)` 里的 `O9.this` 在静态上下文里
+                let lacks_outer_instance = qualifier.as_ref().is_some_and(|qualifier| {
+                    qualifier_lacks_enclosing_instance(db, class, &qualifier.text().to_string())
                 });
+                if lacks_outer_instance {
+                    push(
+                        this_token.text_range(),
+                        DiagnosticCode::StaticContext,
+                        base_db::tr!(
+                            "静态上下文里不能引用 `this`",
+                            "non-static variable this cannot be referenced from a static context"
+                        ),
+                    );
+                }
+                let name_mismatch = !lacks_outer_instance
+                    && expected_name.is_some_and(|name| {
+                        let found = qualifier.as_ref().map(|q| q.text().to_string());
+                        if is_constructor {
+                            // 内部类的构造器必须写成 `Outer Outer.this`
+                            found.as_deref() != Some(name.as_str())
+                        } else {
+                            // 方法可以只写 `this`；写了限定名就要和所在类同名
+                            found.is_some_and(|found| found != name)
+                        }
+                    });
                 if name_mismatch {
                     push(
                         qualifier.map_or_else(|| this_token.text_range(), |q| q.text_range()),
@@ -278,6 +295,26 @@ pub(crate) fn declaration_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>
             _ => {}
         }
     }
+}
+
+/// 限定名是不是指向一个在静态上下文里拿不到实例的外层类（`static class S` 里的 `O.this`）。
+fn qualifier_lacks_enclosing_instance(db: &dyn Db, class: ClassId, name: &str) -> bool {
+    let mut current = Some(class);
+    let mut crossed_static = false;
+    while let Some(site) = current {
+        let Some(data) = class_header(db, site) else {
+            return false;
+        };
+        if site != class && data.name == name {
+            return crossed_static;
+        }
+        // 从静态类往外走的时候没有外层实例
+        if data.flags.is_static() {
+            crossed_static = true;
+        }
+        current = outer_class(db, site);
+    }
+    false
 }
 
 /// 接收者类型是否就是声明处的类（自己的类型实参要一致；外层的实参不参与比较）。

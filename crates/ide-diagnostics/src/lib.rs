@@ -5253,6 +5253,23 @@ class Outer5 { class Inner { void m(Outer5 this) {} } }
         );
     }
 
+    /// #590：静态嵌套类没有外层实例，构造器的接收者不能用 `Outer.this` 限定。
+    #[test]
+    fn static_nested_constructor_receiver_is_not_an_enclosing_instance() {
+        let diags = check("class O9 { static class S { S(O9 O9.this) {} } }");
+        let found: Vec<(&str, &str)> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::InvalidDeclaration | DiagnosticCode::StaticContext
+                )
+            })
+            .map(|(code, text)| (code.as_str(), text.as_str()))
+            .collect();
+        assert_eq!(found, [("static-context", "this")], "{diags:?}");
+    }
+
     /// #590：合法的接收者参数写法不能被误报。
     #[test]
     fn accepts_legal_receiver_parameters() {
