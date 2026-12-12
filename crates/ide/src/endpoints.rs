@@ -606,9 +606,15 @@ fn type_shape(decl: &ast::TypeDecl) -> Option<TypeShape> {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Scan {
+    Workspace,
+    SingleFile,
+}
+
 /// 一个文件里和契约接口有关的类型。
 #[salsa::tracked]
-fn file_shapes(db: &dyn Db, file: SourceFile) -> Arc<Vec<TypeShape>> {
+fn file_shapes(db: &dyn Db, file: SourceFile, scan: Scan) -> Arc<Vec<TypeShape>> {
     let text: &str = file.text(db);
     if !text.contains("implements")
         && !text.contains("extends")
@@ -617,7 +623,13 @@ fn file_shapes(db: &dyn Db, file: SourceFile) -> Arc<Vec<TypeShape>> {
     {
         return Arc::new(Vec::new());
     }
-    let root = base_db::parse_uncached(db, file).syntax_node();
+    // 整个工作区扫描时不能把所有语法树留在内存里。单文件跳转和悬停则可以复用
+    // 已有的 parse 查询，即使文件已不在增量重解析的旁路缓存里。
+    let root = match scan {
+        Scan::Workspace => base_db::parse_uncached(db, file),
+        Scan::SingleFile => base_db::parse(db, file),
+    }
+    .syntax_node();
     Arc::new(
         root.descendants()
             .filter_map(ast::TypeDecl::cast)
@@ -973,7 +985,7 @@ fn workspace_endpoints(db: &dyn Db) -> Arc<Vec<Endpoint>> {
         // 契约和继承来的路由最终都要有一个带映射的方法。注释、字符串里的例子不能触发
         // 全工程的继承扫描，先用和生成端点相同的类型形状确认。
         contracts_possible = contracts_possible
-            || file_shapes(db, file)
+            || file_shapes(db, file, Scan::Workspace)
                 .iter()
                 .any(|s| s.methods.iter().any(|m| !m.verbs.is_empty()));
         let found = file_endpoints(db, file);
@@ -990,7 +1002,7 @@ fn workspace_endpoints(db: &dyn Db) -> Arc<Vec<Endpoint>> {
         let mut shapes = Vec::new();
         for (file_id, file) in workspace_files {
             db.unwind_if_revision_cancelled();
-            let file_shapes = file_shapes(db, file);
+            let file_shapes = file_shapes(db, file, Scan::Workspace);
             if !file_shapes.is_empty() {
                 shapes.push((file_id, file_module(db, file_id), file_shapes));
             }
@@ -1254,7 +1266,7 @@ fn endpoint_ranges(db: &dyn Db, file: SourceFile) -> Arc<Vec<TextRange>> {
     // 只收 `contract_endpoints` 可能放端点的位置：契约里带映射的方法（客户端端点，连同映射字符串）
     // 和实现类 / 基类里不带映射的方法名；Feign 接口的端点都在契约文件里。
     // 没有父类型又没有映射的类型不会继承出端点，它的普通方法不必进闸门。
-    for shape in file_shapes(db, file).iter() {
+    for shape in file_shapes(db, file, Scan::SingleFile).iter() {
         let linked = shape.supers().next().is_some();
         for m in &shape.methods {
             match shape.role {
@@ -1356,6 +1368,11 @@ pub(crate) fn goto_server(
     file: SourceFile,
     offset: TextSize,
 ) -> Option<(TextRange, Vec<NavigationTarget>)> {
+    // 客户端端点总在带映射的方法上（包括 Feign 继承的契约声明）。
+    // 不带映射的实现类只可能提供服务端端点，普通跳转无需提取它的类型形状。
+    if !may_have_route_annotation(db, file) {
+        return None;
+    }
     let found = endpoints_at(db, file, offset);
     let clients: Vec<&Endpoint> = found.iter().filter(|e| e.is_client()).collect();
     let first = clients.first()?;
@@ -1597,6 +1614,11 @@ class Circle implements Shape {
 "#;
         let fx = test_fixture::fixture(text);
         let (_, file_id, offset) = fx.position();
+        let (target, executions) = ide_db::record_executions(&fx.db, || {
+            crate::navigation::goto_definition(&fx.db, FilePosition { file_id, offset })
+        });
+        assert!(target.is_some());
+        assert_eq!(executions.count("file_shapes"), 0, "{executions:?}");
         let (found, executions) = ide_db::record_executions(&fx.db, || {
             hover::hover(&fx.db, FilePosition { file_id, offset })
         });
