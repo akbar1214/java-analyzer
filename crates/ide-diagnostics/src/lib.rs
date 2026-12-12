@@ -4565,6 +4565,72 @@ class Main {
         assert_eq!(mismatches, expected, "{diags:?}");
     }
 
+    /// #624：资源表达式只能引用 final / effectively final 变量；资源变量不能被重新赋值。
+    #[test]
+    fn try_resource_expression_must_be_final_variable() {
+        let diags = check(
+            r#"
+class Main {
+    static class R implements AutoCloseable { public void close() { } }
+    static R make() { return new R(); }
+    R field = new R();
+    void bad(R[] a) {
+        try (make()) { }
+        try (a[0]) { }
+        try (this.field) { }
+        try ((a)) { }
+    }
+    void assigned() { try (R r = new R()) { r = null; } }
+    final R okField = new R();
+    void ok(R r) {
+        try (r) { }
+    }
+    void okField() { try (this.okField) { } }
+}
+"#,
+        );
+        let resources: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::NotEffectivelyFinal)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(resources, ["make()", "a[0]", "field", "(a)"], "{diags:?}");
+        let assigns: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::AssignToFinal)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(assigns, ["r"], "{diags:?}");
+    }
+
+    /// #624：资源类型是类型变量时，`close()` 的受检异常按上界传播。
+    #[test]
+    fn try_resource_type_variable_close_throws() {
+        let diags = check(
+            r#"
+class Main {
+    static class R implements AutoCloseable {
+        public void close() throws java.io.IOException { }
+    }
+    static class Quiet implements AutoCloseable { public void close() { } }
+    static <T extends AutoCloseable> void generic(T t) { try (T x = t) { } }
+    static <T extends R> void bounded(T t) { try (T x = t) { } }
+    static <T extends AutoCloseable> void expression(T t) { try (t) { } }
+    static <T extends Quiet> void quiet(T t) { try (T x = t) { } }
+    static <T extends AutoCloseable> void handled(T t) throws Exception {
+        try (T x = t) { }
+    }
+}
+"#,
+        );
+        let unhandled: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnhandledException)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(unhandled.len(), 3, "{diags:?}");
+    }
+
     /// 实现 `AutoCloseable` 的类型、子类、`Closeable`、`var` 和 null 都接受；未知类型、
     /// 类型变量、数组、基本类型以及继承链没解析全的类型不下结论（宁可漏报，不误报）。
     #[test]
