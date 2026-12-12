@@ -70,6 +70,10 @@ pub struct Inference {
     /// 合并结果不唯一时至少保留着原来的绑定；目标类型检查要用这些下界一起判断
     /// （`<T> T first(T a, T b)` 收 `String` 和 `Integer` 时 `T = String` 不成立）。
     pub lower_bounds: Vec<(TypeParamId, Ty)>,
+    /// 实参给同一个类型参数的全部下界，包括第一个实参。后面的实参可能放宽已经推出的
+    /// 交集（`pick(A, B, C)` 里 `A`、`B` 实现 `I` 和 `J`，`C` 只实现 `I`，结果是 `I`），
+    /// 这时要从所有下界重新取最小上界。
+    pub argument_bounds: Vec<(TypeParamId, Ty)>,
     /// 显式写出的类型实参定下来的类型参数（`Expl.<String>self(1)`）：实参只能拿来检查，
     /// 不能再参与推断
     pub fixed: Vec<TypeParamId>,
@@ -85,6 +89,7 @@ impl Inference {
             upper_bounds: Vec::new(),
             conflicting: Vec::new(),
             lower_bounds: Vec::new(),
+            argument_bounds: Vec::new(),
             fixed: Vec::new(),
         }
     }
@@ -161,8 +166,13 @@ impl Inference {
             Ty::TypeParam(param) => {
                 if self.can_bind_from_arg(*param) {
                     // 类型实参不能是基本类型；通配符取它的界来近似捕获转换
-                    self.bindings
-                        .set(*param, actual.wildcard_bound(db).boxed(db));
+                    let bound = actual.wildcard_bound(db).boxed(db);
+                    self.bindings.set(*param, bound.clone());
+                    // 记下这个下界：后面的实参需要和它一起再取最小上界（`pick(A, B, C)`
+                    // 不能只在已经推出的交集上继续合并）
+                    if !bound.contains_unknown() && !mentions_type_param(&bound) {
+                        self.argument_bounds.push((*param, bound));
+                    }
                     if matches!(actual, Ty::Wildcard(_)) {
                         if !self.approximate.contains(param) {
                             self.approximate.push(*param);
@@ -195,8 +205,23 @@ impl Inference {
                     let actual = actual.wildcard_bound(db).boxed(db);
                     if !actual.contains_unknown() {
                         self.lower_bounds.push((*param, actual.clone()));
+                        self.argument_bounds.push((*param, actual.clone()));
                     }
-                    let mut combined = lub(db, &[existing.clone(), actual.clone()]);
+                    // 从全部实参下界重新算一次最小上界：已经推出的交集（`I & J`）可能被
+                    // 后面的实参放宽（`C` 只实现 `I` 时结果是 `I`）。下界不全时退回
+                    // “已有绑定 + 当前实参”。
+                    let lower: Vec<Ty> = self
+                        .argument_bounds
+                        .iter()
+                        .filter(|(p, _)| p == param)
+                        .map(|(_, ty)| ty.clone())
+                        .collect();
+                    let inputs = if lower.len() >= 2 {
+                        lower
+                    } else {
+                        vec![existing.clone(), actual.clone()]
+                    };
+                    let mut combined = lub(db, &inputs);
                     // 两个装箱数值类型的 lub 是交集（`Integer` 和 `Long` 都有
                     // `Comparable`），推断时用公共父类 `Number`：数值方法都在它上面，
                     // 两个实参也都适用
@@ -210,7 +235,7 @@ impl Inference {
                     // 最小上界是交集：用擦除后的交集近似，实参仍然都能传进去，目标类型检查
                     // 也能看出 `String` 和 `Integer` 不满足 `String` 上界
                     if combined.is_unknown() {
-                        combined = lub_intersection(db, &[existing.clone(), actual.clone()]);
+                        combined = lub_intersection(db, &inputs);
                     }
                     if !combined.contains_unknown() {
                         self.bindings.set(*param, combined);
@@ -727,8 +752,11 @@ pub fn resolve_call(
     for candidate in candidates {
         let sig = effective_sig(db, candidate);
         // 显式写出的类型实参个数必须和方法的类型参数个数相同，否则这个方法不适用
-        // （JLS §15.12.2.1、§15.9.3）：`new <String> G(null)` 不会选 `<T, U> G(String)`
-        if !explicit_type_args.is_empty() && explicit_type_args.len() != sig.n_type_params as usize
+        // （JLS §15.12.2.1、§15.9.3）：`new <String> G(null)` 不会选 `<T, U> G(String)`。
+        // 原始类型的接收者上显式类型实参会被忽略（JLS §4.8），按声明处的类型参数个数检查。
+        let declared_type_params = method_sig(db, candidate.id).n_type_params;
+        if !explicit_type_args.is_empty()
+            && explicit_type_args.len() != declared_type_params as usize
         {
             continue;
         }
@@ -736,7 +764,8 @@ pub fn resolve_call(
         let mut owners = vec![method_owner];
         owners.extend_from_slice(extra_owners);
 
-        let explicit = !explicit_type_args.is_empty();
+        // 擦除后的候选没有自己的类型参数，显式类型实参不参与检查
+        let explicit = !explicit_type_args.is_empty() && !candidate.raw;
         let n = sig.params.len();
         let fixed_arity = args.len() == n;
         let variable_arity = sig.varargs && n > 0 && args.len() >= n - 1;

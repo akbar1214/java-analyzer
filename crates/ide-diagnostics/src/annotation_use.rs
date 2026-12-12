@@ -9,7 +9,7 @@ use base_db::{Db, SourceFile};
 use hir::{
     class_header, field_ty, is_assignable, lombok_onx_element, lookup_class, method_sig,
     resolve_type_path, ClassId, ClassKind, Definition, MethodData, MethodId, Modifiers,
-    PrimitiveType, Semantics, Ty, TypeNs,
+    PrimitiveType, Semantics, Ty, TypeNs, Wildcard,
 };
 use rustc_hash::FxHashSet;
 use syntax::{
@@ -17,7 +17,7 @@ use syntax::{
     SyntaxKind, SyntaxNode, TextRange,
 };
 
-use crate::{Diagnostic, DiagnosticCode, Severity};
+use crate::{hierarchy_is_resolved, Diagnostic, DiagnosticCode, Severity};
 
 pub(crate) fn annotation_use_diagnostics(db: &dyn Db, file: SourceFile, out: &mut Vec<Diagnostic>) {
     let text = file.text(db);
@@ -267,6 +267,11 @@ fn assignable(db: &dyn Db, actual: &Ty, expected: &Ty) -> bool {
     if is_assignable(db, actual, expected) {
         return true;
     }
+    // 层次结构解析不全时（父类型缺失、来自还没加载的 jar）子类型关系不可靠，可能把本来的
+    // 子类当成不兼容：类字面量参数不下结论（宁可漏报）。别的类型照常检查。
+    if class_literal_hierarchy_unresolved(db, actual, expected) {
+        return true;
+    }
     // 常量收窄（JLS 5.2）：int / char 常量可以赋给 byte、short、char。
     // 值的范围不再细分：放不下的常量宁可漏报。
     matches!(
@@ -279,6 +284,50 @@ fn assignable(db: &dyn Db, actual: &Ty, expected: &Ty) -> bool {
             Ty::Primitive(PrimitiveType::Byte | PrimitiveType::Short)
         )
     )
+}
+
+/// 两边都是 `Class<...>`、但组件类型（或它的上界）的继承链没解析全：`Class<Sub>` 能否
+/// 赋给 `Class<? extends Base>` 取决于 `Sub` 的父类型，解析不全时不能报不兼容。
+fn class_literal_hierarchy_unresolved(db: &dyn Db, actual: &Ty, expected: &Ty) -> bool {
+    fn component<'a>(db: &dyn Db, ty: &'a Ty) -> Option<&'a Ty> {
+        match ty {
+            Ty::Class(class, args)
+                if args.len() == 1 && class.binary_name(db) == "java/lang/Class" =>
+            {
+                args.first()
+            }
+            _ => None,
+        }
+    }
+    match (component(db, actual), component(db, expected)) {
+        (Some(actual), Some(expected)) => {
+            !hierarchy_resolved_ty(db, actual) || !hierarchy_resolved_ty(db, expected)
+        }
+        _ => false,
+    }
+}
+
+/// 类型里出现的每个类的继承链都解析得了。`Class<Sub>` 这样的类字面量的赋值检查依赖
+/// `Sub` 和界类型的层次结构，解析不全时不能据此报不兼容。
+fn hierarchy_resolved_ty(db: &dyn Db, ty: &Ty) -> bool {
+    match ty {
+        Ty::Class(class, args) => {
+            hierarchy_is_resolved(db, *class)
+                && args.iter().all(|arg| hierarchy_resolved_ty(db, arg))
+        }
+        Ty::Array(element) => hierarchy_resolved_ty(db, element),
+        Ty::Wildcard(Wildcard::Extends(bound) | Wildcard::Super(bound)) => {
+            hierarchy_resolved_ty(db, bound)
+        }
+        Ty::Wildcard(Wildcard::Capture { upper, lower }) => {
+            hierarchy_resolved_ty(db, upper)
+                && lower
+                    .as_ref()
+                    .is_none_or(|lower| hierarchy_resolved_ty(db, lower))
+        }
+        Ty::Intersection(parts) => parts.iter().all(|part| hierarchy_resolved_ty(db, part)),
+        _ => true,
+    }
 }
 
 fn mismatch_message(db: &dyn Db, actual: &Ty, expected: &Ty) -> String {

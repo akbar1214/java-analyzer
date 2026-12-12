@@ -15861,4 +15861,204 @@ class Main {
             "{diags:?}"
         );
     }
+
+    /// #594：sealed 接口的允许集是有向图，几个 sealed 接口可以共享同一批后代。每个类型
+    /// 只展开一次，遍历次数与层次结构的大小成正比，不随共享路径指数增长。
+    #[test]
+    fn sealed_subtype_exclusion_visits_shared_subtrees_once() {
+        const LEVELS: usize = 8;
+        const WIDTH: usize = 16;
+        let mut source = String::new();
+        for level in 0..LEVELS {
+            for idx in 0..WIDTH {
+                let permitted: Vec<String> = if level + 1 < LEVELS {
+                    (0..WIDTH)
+                        .map(|next| format!("L{}_{next}", level + 1))
+                        .collect()
+                } else {
+                    (0..WIDTH).map(|leaf| format!("Leaf{leaf}")).collect()
+                };
+                source.push_str(&format!(
+                    "sealed interface L{level}_{idx} permits {} {{}}\n",
+                    permitted.join(", ")
+                ));
+            }
+        }
+        let last: Vec<String> = (0..WIDTH)
+            .map(|idx| format!("L{}_{idx}", LEVELS - 1))
+            .collect();
+        for idx in 0..WIDTH {
+            source.push_str(&format!(
+                "final class Leaf{idx} implements {} {{}}\n",
+                last.join(", ")
+            ));
+        }
+        source.push_str("class App {}\nclass Main { void f(L0_0 root) { App a = (App) root; } }\n");
+        let start = std::time::Instant::now();
+        let diags = check(&source);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "sealed traversal is not linear: {elapsed:?}"
+        );
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(mismatches, ["root"], "{diags:?}");
+    }
+
+    /// #596：数组到数组的 `instanceof` 按组件类型判断能否安全转换。类型实参对得上的
+    /// `List<String>[]` 到 `ArrayList<String>[]` 合法；从 `Object` 到参数化数组仍然需要
+    /// 未经检查的转换。
+    #[test]
+    fn array_instanceof_conversions_use_component_types() {
+        let diags = check(
+            r#"
+import java.util.ArrayList;
+import java.util.List;
+
+class Main {
+    void f(List<String>[] xs, Object obj) {
+        boolean a = xs instanceof ArrayList<String>[];
+        boolean b = obj instanceof List<String>[];
+        System.out.println("" + a + b);
+    }
+}
+"#,
+        );
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(mismatches, ["List<String>[]"], "{diags:?}");
+    }
+
+    /// #596：当前作用域里同一个类型变量作为类型实参时，向下转换仍然可以安全检查
+    /// （`List<T>` 到 `ArrayList<T>`）；不同的类型变量不能互换。
+    #[test]
+    fn instanceof_accepts_identical_type_variables() {
+        let diags = check(
+            r#"
+import java.util.ArrayList;
+import java.util.List;
+
+class Main<T, U> {
+    boolean f(List<T> xs, List<T[]> arrays, List<List<T>> nested) {
+        boolean a = xs instanceof ArrayList<T>;
+        boolean b = arrays instanceof ArrayList<T[]>;
+        boolean c = nested instanceof ArrayList<List<T>>;
+        boolean d = xs instanceof ArrayList<U>;
+        return a || b || c || d;
+    }
+}
+"#,
+        );
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(mismatches, ["ArrayList<U>"], "{diags:?}");
+    }
+
+    /// #596：原始接收者上只擦除实例字段。静态字段 `Box.names` 的类型仍是
+    /// `List<String>`（JLS §4.8），实例字段 `value` 仍然擦成 `Object`。
+    #[test]
+    fn raw_receivers_do_not_erase_static_fields() {
+        let fx = fixture(
+            r#"
+import java.util.List;
+
+class Box<T> {
+    public T value;
+    public static List<String> names;
+}
+class Main {
+    void m(Box raw) {
+        var a = raw.names;
+        var b = Box.names;
+        var c = raw.value;
+    }
+}
+"#,
+        );
+        let types = expr_types_at(&fx, &["raw.names", "Box.names", "raw.value"]);
+        assert_eq!(
+            types,
+            ["List<String>", "List<String>", "Object"],
+            "{types:?}"
+        );
+    }
+
+    /// #596：后面的实参可以放宽已推出的交集：`A`、`B` 实现 `I` 和 `J`，`C` 只实现 `I`，
+    /// `pick(A, B, C)` 的 `T` 是 `I`（javac 接受赋给 `I`）。
+    #[test]
+    fn later_arguments_widen_an_inferred_intersection() {
+        let fx = fixture(
+            r#"
+class Main {
+    interface I {}
+    interface J {}
+    static class A implements I, J {}
+    static class B implements I, J {}
+    static class C implements I {}
+    static <T> T pick(T a, T b, T c) { return a; }
+    void m() {
+        var chosen = pick(new A(), new B(), new C());
+        I ok = pick(new A(), new B(), new C());
+        I ok2 = chosen;
+    }
+}
+"#,
+        );
+        let types = expr_types_at(&fx, &["chosen"]);
+        let diags = type_diags(check_fixture(fx));
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(types, ["Main.I"], "{types:?}");
+    }
+
+    /// #596：原始接收者上的显式类型实参被忽略（JLS §4.8）：`raw.<String>id("x")` 仍然
+    /// 解析到被擦除的 `<U> U id(U)`，返回 `Object`。
+    #[test]
+    fn explicit_type_arguments_on_a_raw_receiver_are_ignored() {
+        let fx = fixture(
+            r#"
+class Box<T> {
+    <U> U id(U x) { return x; }
+}
+class Main {
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    void m() {
+        Box raw = new Box();
+        Object a = raw.<String>id("x");
+        var b = raw.<String>id("x");
+    }
+}
+"#,
+        );
+        let types = expr_types_at(&fx, &["raw.<String>id(\"x\")"]);
+        let diags = type_diags(check_fixture(fx));
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(types, ["Object"], "{types:?}");
+    }
+
+    /// 注解的类字面量参数：层次结构解析不全时（父类型缺失）子类型关系不可靠，宁可漏报；
+    /// 完全解析的无关类仍然报 `InvalidAnnotation`。
+    #[test]
+    fn annotation_class_argument_with_an_unresolved_hierarchy_is_indeterminate() {
+        let diags = invalid_annotation_diags(
+            r#"
+@interface A { Class<? extends Base> value(); }
+class Base {}
+class Sub extends MissingBase {}
+class Other {}
+@A(Sub.class) class Ok {}
+@A(Other.class) class Bad {}
+"#,
+        );
+        assert_eq!(diags, ["Other.class"]);
+    }
 }

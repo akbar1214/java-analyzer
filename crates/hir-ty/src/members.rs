@@ -58,6 +58,13 @@ fn raw_receiver(db: &dyn Db, class: ClassId, args: &[Ty]) -> bool {
     class_header(db, class).is_some_and(|data| args.len() < data.type_params.len())
 }
 
+/// 原始接收者上的字段类型是否按擦除处理：静态字段不受影响（JLS §4.8 只擦除实例成员），
+/// `Box.names` 仍然是 `List<String>`。
+fn raw_field_erasure(db: &dyn Db, field: FieldId, class: ClassId, args: &[Ty]) -> bool {
+    raw_receiver(db, class, args)
+        && !crate::lower::field_flags(db, field).is_some_and(|flags| flags.is_static())
+}
+
 /// 在接收者类型及其父类型里找字段。
 pub fn lookup_field(db: &dyn Db, receiver: &Ty, name: &str) -> Option<FieldCandidate> {
     for ty in all_super_tys(db, &Subst::capture_receiver(db, receiver)) {
@@ -71,7 +78,7 @@ pub fn lookup_field(db: &dyn Db, receiver: &Ty, name: &str) -> Option<FieldCandi
             return Some(FieldCandidate {
                 id,
                 // 原始类型的成员类型整体擦除：`Box<T> next` 在原始 `Box` 上是 `Box`
-                ty: if raw_receiver(db, *class, args) {
+                ty: if raw_field_erasure(db, id, *class, args) {
                     declared.erasure(db)
                 } else {
                     declared.subst(&subst)
@@ -119,7 +126,7 @@ pub fn inherited_field(db: &dyn Db, receiver: &Ty, name: &str) -> Option<FieldCa
                 let declared = field_ty(db, id);
                 return Some(FieldCandidate {
                     id,
-                    ty: if raw_receiver(db, *current, args) {
+                    ty: if raw_field_erasure(db, id, *current, args) {
                         declared.erasure(db)
                     } else {
                         declared.subst(&subst)
@@ -306,7 +313,7 @@ pub fn all_fields(db: &dyn Db, receiver: &Ty) -> Vec<FieldCandidate> {
             };
             res.push(FieldCandidate {
                 id,
-                ty: if raw_receiver(db, *class, args) {
+                ty: if raw_field_erasure(db, id, *class, args) {
                     field_ty(db, id).erasure(db)
                 } else {
                     field_ty(db, id).subst(&subst)

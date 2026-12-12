@@ -1,11 +1,13 @@
 //! 表达式的推断。
 
+use base_db::Db;
 use hir_def::{
     all_supers, class_data, class_header, class_source_file, direct_supers, lookup_class,
     lower_type, member_type, package_exists, permitted_subclasses, resolve_qualified_class_from,
     resolve_simple_type, ClassId, ClassKind, GenericOwner, MethodId, Modifiers, Name,
     PrimitiveType, TypeNs, TypeParamId,
 };
+use rustc_hash::FxHashSet;
 use syntax::{
     ast::{self, AstNode},
     SyntaxKind, SyntaxNode, TextRange,
@@ -5156,7 +5158,10 @@ impl InferCtx<'_> {
     /// `iface` 和 `target` 不可能有共同的子类型（JLS §5.5 的转换前提）。允许集里出现
     /// 不确定的后代（non-sealed 类型、层次结构解析不全）时不下结论，返回 `false`。
     fn sealed_excludes_common_subtype(&self, iface: ClassId, target: ClassId) -> bool {
-        self.sealed_excludes_common_subtype_at(iface, target, 0)
+        // 允许集是一张有向图：几个 sealed 接口可以共享同一个后代。每个类型只展开一次，
+        // 否则共享路径会让递归次数随层数指数增长。
+        let mut visited = FxHashSet::default();
+        self.sealed_excludes_common_subtype_at(iface, target, 0, &mut visited)
     }
 
     fn sealed_excludes_common_subtype_at(
@@ -5164,6 +5169,7 @@ impl InferCtx<'_> {
         iface: ClassId,
         target: ClassId,
         depth: u32,
+        visited: &mut FxHashSet<ClassId>,
     ) -> bool {
         let db = self.db;
         if depth > 8 || !self.hierarchy_is_reliable(iface) || !self.hierarchy_is_reliable(target) {
@@ -5174,6 +5180,10 @@ impl InferCtx<'_> {
             return false;
         };
         for sub in permitted {
+            // 允许集是有向图：同一个后代可以从多个 sealed 接口到达，已经检查过就跳过
+            if !visited.insert(sub) {
+                continue;
+            }
             if !self.hierarchy_is_reliable(sub) {
                 return false;
             }
@@ -5185,7 +5195,7 @@ impl InferCtx<'_> {
             }
             if data.is_interface() {
                 if data.flags.contains(Modifiers::SEALED) {
-                    if !self.sealed_excludes_common_subtype_at(sub, target, depth + 1) {
+                    if !self.sealed_excludes_common_subtype_at(sub, target, depth + 1, visited) {
                         return false;
                     }
                 } else {
@@ -5193,7 +5203,7 @@ impl InferCtx<'_> {
                     return false;
                 }
             } else if data.flags.contains(Modifiers::SEALED) {
-                if !self.sealed_excludes_common_subtype_at(sub, target, depth + 1) {
+                if !self.sealed_excludes_common_subtype_at(sub, target, depth + 1, visited) {
                     return false;
                 }
             } else if !data.flags.contains(Modifiers::FINAL) {
@@ -5452,6 +5462,12 @@ impl InferCtx<'_> {
     /// `ArrayList<String>`），运行时的检查仍然安全，javac 接受。
     fn cast_needs_unchecked(&self, from: &Ty, to: &Ty) -> bool {
         let db = self.db;
+        // 数组转换按组件类型判断：`List<String>[]` 到 `ArrayList<String>[]` 的类型实参
+        // 在运行时仍然检查得了。`Object` 到参数化数组的递归会落到下面从 `Object`
+        // 向下转换的分支，仍然算未经检查。
+        if let (Ty::Array(from_element), Ty::Array(to_element)) = (from, to) {
+            return self.cast_needs_unchecked(from_element, to_element);
+        }
         let (Ty::Class(from_class, from_args), Ty::Class(..)) = (from, to) else {
             return true;
         };
@@ -5465,17 +5481,37 @@ impl InferCtx<'_> {
         if lifted_args.len() != from_args.len() {
             return true;
         }
+        // 一对类型实参可以安全比较：具体的类 / 数组 / 基本类型互相是对方的子类型，或者
+        // 是同一个当前作用域里的类型变量（`List<T>` 到 `ArrayList<T>`）。不同的类型变量
+        // 不能互换。
+        fn same_argument(db: &dyn Db, target: &Ty, source: &Ty) -> bool {
+            match (target, source) {
+                (Ty::TypeParam(a), Ty::TypeParam(b)) => a == b,
+                (Ty::Array(a), Ty::Array(b)) => same_argument(db, a, b),
+                (Ty::Class(_, target_args), Ty::Class(_, source_args))
+                    if target_args.len() == source_args.len() =>
+                {
+                    target_args
+                        .iter()
+                        .zip(source_args.iter())
+                        .all(|(target, source)| same_argument(db, target, source))
+                        && is_subtype(db, target, source)
+                        && is_subtype(db, source, target)
+                }
+                _ => {
+                    let concrete =
+                        |ty: &Ty| matches!(ty, Ty::Class(..) | Ty::Array(_) | Ty::Primitive(_));
+                    concrete(target)
+                        && concrete(source)
+                        && is_subtype(db, target, source)
+                        && is_subtype(db, source, target)
+                }
+            }
+        }
         !lifted_args
             .iter()
             .zip(from_args.iter())
-            .all(|(target, source)| {
-                let concrete =
-                    |ty: &Ty| matches!(ty, Ty::Class(..) | Ty::Array(_) | Ty::Primitive(_));
-                concrete(target)
-                    && concrete(source)
-                    && is_subtype(db, target, source)
-                    && is_subtype(db, source, target)
-            })
+            .all(|(target, source)| same_argument(db, target, source))
     }
 
     /// 可具体化的类型（JLS §4.7）：运行时能完整检查的类型。类型未知时按可具体化处理。
