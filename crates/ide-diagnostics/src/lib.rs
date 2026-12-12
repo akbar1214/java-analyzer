@@ -5218,6 +5218,81 @@ class Main {
         );
     }
 
+    /// #590：接收者参数的类型 / 名字要和所在的类（构造器是外层类）一致，静态方法不能有。
+    #[test]
+    fn receiver_parameter_type_and_name_are_checked() {
+        let diags = check(
+            r#"
+class Outer1 { class Inner { Inner(Outer1 Outer1.this, int x) {} } }
+class Outer2 { class Inner { Inner(Inner this, int x) {} } }
+class Outer3 { void m(int this) {} }
+class Outer4 { static void m(Outer4 this) {} }
+class Outer5 { class Inner { void m(Outer5 this) {} } }
+"#,
+        );
+        let found: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::InvalidDeclaration | DiagnosticCode::StaticContext
+                )
+            })
+            .map(|(code, text)| (*code, text.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (DiagnosticCode::InvalidDeclaration, "Inner"),
+                (DiagnosticCode::InvalidDeclaration, "this"),
+                (DiagnosticCode::InvalidDeclaration, "int"),
+                (DiagnosticCode::StaticContext, "this"),
+                (DiagnosticCode::InvalidDeclaration, "Outer5"),
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// #590：合法的接收者参数写法不能被误报。
+    #[test]
+    fn accepts_legal_receiver_parameters() {
+        let diags = check(
+            r#"
+class Outer { class Inner { Inner(Outer Outer.this, int x) {} } }
+class Plain { void m(Plain this) {} }
+class Nested { class Inner { void m(Inner this) {} } }
+interface Iface { default void m(Iface this) {} }
+class Generic<T> {
+    class Inner { Inner(Generic<T> Generic.this) {} }
+    void m(Generic<T> this) {}
+}
+"#,
+        );
+        let found: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::InvalidDeclaration | DiagnosticCode::StaticContext
+                )
+            })
+            .collect();
+        assert!(found.is_empty(), "{diags:?}");
+    }
+
+    /// #590：顶层类的构造器不能有接收者参数（javac: receiver parameter not applicable
+    /// for constructor of top-level class）。
+    #[test]
+    fn top_level_constructor_has_no_receiver_parameter() {
+        let diags = check("class Top { Top(Top this) {} }");
+        let found: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InvalidDeclaration)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(found, ["Top this"], "{diags:?}");
+    }
+
     /// #589：普通局部变量声明上的注解要求 `@Target` 有 `LOCAL_VARIABLE` 或 `TYPE_USE`，
     /// 只有 `TYPE` 不能放行；局部类声明仍然接受 `TYPE`。
     #[test]
