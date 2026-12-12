@@ -1188,6 +1188,29 @@ fn folding_and_matching_brace() {
 }
 
 #[test]
+fn range_highlight_matches_full_highlight_at_token_boundaries() {
+    let fx =
+        fixture("class Foo { void before() {} void run(int α) { var next = α; } void after() {} }");
+    let file = fx.file().source;
+    let full = highlight::highlight(&fx.db, file, None);
+    assert!(full.len() >= 7);
+    for token in &full {
+        for range in [
+            token.range,
+            TextRange::empty(token.range.start()),
+            TextRange::empty(token.range.end()),
+        ] {
+            let expected: Vec<_> = full
+                .iter()
+                .copied()
+                .filter(|hl| range.intersect(hl.range).is_some())
+                .collect();
+            assert_eq!(highlight::highlight(&fx.db, file, Some(range)), expected);
+        }
+    }
+}
+
+#[test]
 fn semantic_highlight_distinguishes_symbols() {
     let fx = fixture(
         r#"
