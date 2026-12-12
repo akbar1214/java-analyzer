@@ -13490,6 +13490,83 @@ class InBase<T> {
         );
     }
 
+    /// #581：泛型外层类的实例方法返回的内部类要带上外层实参（`Outer<String>` 上 `make()`
+    /// 是 `Outer<String>.Inner`），链式调用里的方法 / 字段才能把 `T` 代换成 `String`。
+    #[test]
+    fn method_returned_inner_class_uses_enclosing_type_args() {
+        let text = r#"
+class Outer<T> {
+    private final T t;
+    Outer(T t) { this.t = t; }
+    class Inner {
+        T field;
+        T outer() { return t; }
+    }
+    Inner make() { return new Inner(); }
+    Inner direct() { return null; }
+}
+
+class Main {
+    void m() {
+        Outer<String> o = new Outer<>("x");
+        Outer<String>.Inner in = o.new Inner();
+        String s = in.outer()/*@directCall*/;
+        String s2 = o.make().outer()/*@chained*/;
+        String s3 = o.direct().outer()/*@nullBody*/;
+        String f = o.make().field/*@field*/;
+        var v = o.make()/*@makeType*/;
+    }
+}
+"#;
+        let types = marked_types(text);
+        assert_eq!(types["directCall"], "String", "{types:?}");
+        assert_eq!(types["chained"], "String", "{types:?}");
+        assert_eq!(types["nullBody"], "String", "{types:?}");
+        assert_eq!(types["field"], "String", "{types:?}");
+        assert_eq!(types["makeType"], "Outer<String>.Inner", "{types:?}");
+        assert!(
+            error_diagnostics(text).is_empty(),
+            "{:?}",
+            error_diagnostics(text)
+        );
+    }
+
+    /// #581：同一个形状跨文件（别的源文件里的外层类）也要代换。
+    #[test]
+    fn method_returned_inner_class_uses_enclosing_type_args_across_files() {
+        let text = r#"
+//- /app/Main.java
+package app;
+
+import api.Outer;
+
+class Main {
+    void m() {
+        Outer<String> o = new Outer<>("x");
+        String s = o.make().outer()/*@chained*/;
+    }
+}
+//- /api/Outer.java
+package api;
+
+public class Outer<T> {
+    private final T t;
+    public Outer(T t) { this.t = t; }
+    public class Inner {
+        public T outer() { return t; }
+    }
+    public Inner make() { return new Inner(); }
+}
+"#;
+        let types = marked_types(text);
+        assert_eq!(types["chained"], "String", "{types:?}");
+        assert!(
+            error_diagnostics(text).is_empty(),
+            "{:?}",
+            error_diagnostics(text)
+        );
+    }
+
     /// #581 审查：菱形匿名类的类体里 `this` 是推断出的父类型（`Generic<String>`），
     /// 继承来的内部类要用它的实参，不能退回声明里的 `Generic<V>`。
     #[test]
