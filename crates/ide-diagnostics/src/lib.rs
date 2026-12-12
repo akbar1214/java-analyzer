@@ -5218,6 +5218,44 @@ class Main {
         );
     }
 
+    /// #589：普通局部变量声明上的注解要求 `@Target` 有 `LOCAL_VARIABLE` 或 `TYPE_USE`，
+    /// 只有 `TYPE` 不能放行；局部类声明仍然接受 `TYPE`。
+    #[test]
+    fn local_variable_declaration_rejects_type_only_annotation() {
+        let diags = check(
+            r#"
+import java.lang.annotation.ElementType;
+import java.lang.annotation.Target;
+
+@Target(ElementType.TYPE) @interface TypeOnly {}
+@Target(ElementType.TYPE_USE) @interface UseOnly {}
+@Target(ElementType.LOCAL_VARIABLE) @interface LocalOnly {}
+
+class Main {
+    void f() {
+        @TypeOnly int a = 0;
+        @TypeOnly var b = 0;
+        @TypeOnly int[] c = new int[0];
+        @TypeOnly final int d = 0, e = 0;
+        @UseOnly int ok1 = 0;
+        @LocalOnly int ok2 = 0;
+        @TypeOnly class Local {}
+    }
+}
+"#,
+        );
+        let found: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::AnnotationNotApplicable)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            found,
+            ["TypeOnly", "TypeOnly", "TypeOnly", "TypeOnly"],
+            "{diags:?}"
+        );
+    }
+
     #[test]
     fn annotation_element_value_type_mismatches() {
         let diags = check(
