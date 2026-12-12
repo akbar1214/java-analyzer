@@ -11112,6 +11112,53 @@ class Outer {
         );
     }
 
+    /// #591：序言里声明的局部类 / 匿名类体读外层实例字段，也是在构造前捕获正在构造的实例。
+    #[test]
+    fn constructor_prologue_nested_class_captures() {
+        let diags = check(
+            r#"
+class A { A(int x) {} }
+class B1 extends A { int f; B1() { Object o = new Object() { int g = f; }; super(1); } }
+class B2 extends A { int f; B2() { Object o = new Object() { void m() { f++; } }; super(1); } }
+class B3 extends A { int f; B3() { Object o = new Object() { void m() { B3.this.f++; } }; super(1); } }
+class B4 extends A { int f; B4() { class L { void g() { f++; } } Object o = new L(); super(1); } }
+class B5 extends A { int f; B5() { class L { int g = f; } Object o = new L(); super(1); } }
+class B6 extends A { int f; B6() { class L { int g() { Runnable r = () -> f++; } } Object o = new L(); super(1); } }
+class B7 extends A { int f; B7() { class L { int g() { return B7.this.f; } } Object o = new L(); super(1); } }
+"#,
+        );
+        let found: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::ConstructorPrologue)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            found,
+            ["f", "f", "this", "f", "f", "f", "this"],
+            "{diags:?}"
+        );
+    }
+
+    /// #591：嵌套类自己的成员、局部变量和静态成员，以及嵌套类的 `this` 都不算引用正在
+    /// 构造的实例。
+    #[test]
+    fn constructor_prologue_nested_class_legal_shapes() {
+        let diags = check(
+            r#"
+class A { A(int x) {} }
+class C1 extends A { int f; C1() { class L { int f; int g() { return f; } } Object o = new L(); super(1); } }
+class C2 extends A { int f; C2() { class L { void g() { int f = 0; Runnable r = () -> System.out.println(f); } } Object o = new L(); super(1); } }
+class C3 extends A { int f; C3() { Object o = new Object() { int g = this.hashCode(); }; super(1); } }
+class C4 extends A { static int s; C4() { class L { int g() { return s; } } Object o = new L(); super(1); } }
+"#,
+        );
+        let found: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::ConstructorPrologue)
+            .collect();
+        assert!(found.is_empty(), "{diags:?}");
+    }
+
     /// `Current.this` 引用正在构造的实例；`Outer.this` 指外层实例，合法。
     #[test]
     fn constructor_prologue_qualified_this() {
