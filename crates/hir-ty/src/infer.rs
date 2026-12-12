@@ -17,8 +17,9 @@ use std::sync::Arc;
 
 use base_db::{Db, SourceFile};
 use hir_def::{
-    class_data, class_decl_file, class_header, file_scope, lower_type, source_map, ClassId,
-    ClassKind, DeclIdx, FieldId, FileScope, MethodId, Name, TypeParamId, TypeScope,
+    class_data, class_decl_file, class_header, file_scope, local_class_owner, lower_type,
+    source_map, ClassId, ClassKind, DeclIdx, FieldId, FileScope, MethodId, Name, TypeParamId,
+    TypeScope,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
@@ -395,6 +396,10 @@ pub enum InferDiagnosticKind {
     RecordPatternArity {
         required: String,
         found: String,
+    },
+    /// 记录模式的类型不是记录类（`o instanceof String(s)`）
+    RecordPatternNotRecord {
+        ty: String,
     },
     /// `new T()`：用类型变量创建实例（JLS 15.9 要求类型是类类型）
     NewTypeVariable {
@@ -2639,6 +2644,7 @@ impl<'a> InferCtx<'a> {
                 // `Box<String> b instanceof Box(var v)` 里的 `v` 是 String。
                 let mut components: Vec<Ty> = Vec::new();
                 let mut is_record = false;
+                let mut not_record = false;
                 if let Ty::Class(class, args) = &record_ty {
                     if let Some(data) = class_data(self.db, *class) {
                         if data.kind == ClassKind::Record {
@@ -2670,6 +2676,8 @@ impl<'a> InferCtx<'a> {
                                     .subst(&subst)
                                 })
                                 .collect();
+                        } else {
+                            not_record = true;
                         }
                     }
                 }
@@ -2693,6 +2701,8 @@ impl<'a> InferCtx<'a> {
                             },
                         );
                     }
+                    // 参数化的记录模式同样不允许未经检查的转换（JLS 14.30.3、5.5）
+                    self.check_record_pattern_castable(type_range, matched, &record_ty);
                     if nested.len() != components.len() {
                         let required = components
                             .iter()
@@ -2709,6 +2719,21 @@ impl<'a> InferCtx<'a> {
                             InferDiagnosticKind::RecordPatternArity { required, found },
                         );
                     }
+                } else if not_record
+                    && !self.suppress_unresolved
+                    // 局部类的解析可能把已经离开作用域的同名类当成候选（`{ class Point {} }`
+                    // 之后的 `Point` 应解析到外层的记录），这种地方不下结论
+                    && !matches!(
+                        &record_ty,
+                        Ty::Class(class, _) if local_class_owner(self.db, *class).is_some()
+                    )
+                {
+                    self.diagnostic(
+                        type_range,
+                        InferDiagnosticKind::RecordPatternNotRecord {
+                            ty: record_ty.display(self.db),
+                        },
+                    );
                 }
                 for (i, sub) in nested.into_iter().enumerate() {
                     let component = components.get(i).cloned().unwrap_or(Ty::Unknown);

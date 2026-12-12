@@ -833,6 +833,13 @@ fn infer_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     ),
                     DiagnosticCode::InvalidPattern,
                 ),
+                InferDiagnosticKind::RecordPatternNotRecord { ty } => (
+                    base_db::tr!(
+                        "解构模式只能用在记录类上，`{ty}` 不是记录类",
+                        "deconstruction patterns can only be applied to records, {ty} is not a record"
+                    ),
+                    DiagnosticCode::InvalidPattern,
+                ),
                 InferDiagnosticKind::NewTypeVariable { ty } => (
                     base_db::tr!(
                         "不能实例化类型变量 `{ty}`：`new` 后面需要类类型",
