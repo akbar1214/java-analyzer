@@ -338,11 +338,33 @@ fn expr_ty(ctx: &Ctx<'_, '_>, expr: &ast::Expr) -> Option<Ty> {
         ast::Expr::CastExpr(cast) => Some(ctx.sema.resolve_type(ctx.file, &cast.ty()?)),
         ast::Expr::NameExpr(name) => name_ty(ctx, &name.name_ref()?),
         ast::Expr::FieldAccess(field) => name_ty(ctx, &field.name_ref()?),
-        // `Foo.class` 的类型是 `Class<Foo>`；组件类型拿不到时用 ?，对赋值检查最宽松
-        ast::Expr::ClassLiteral(_) => lookup_class(ctx.db, "java/lang/Class")
-            .map(|class| Ty::class_with_args(class, vec![Ty::Unknown])),
+        ast::Expr::ClassLiteral(literal) => class_literal_ty(ctx, literal),
         _ => None,
     }
+}
+
+/// 类字面量 `Foo.class` / `int.class` 的类型 `Class<Foo>` / `Class<Integer>`。组件类型
+/// 拿不到时用 ?，对赋值检查最宽松。
+fn class_literal_ty(ctx: &Ctx<'_, '_>, literal: &ast::ClassLiteral) -> Option<Ty> {
+    let class = lookup_class(ctx.db, "java/lang/Class")?;
+    let inner = if let Some(ty) = literal.ty() {
+        ctx.sema.resolve_type(ctx.file, &ty)
+    } else {
+        // `Foo.class` / `a.b.Foo.class` 在表达式位置上是名字（NameExpr / FieldAccess）
+        let segments = crate::typeck::class_literal_segments(&literal.expr()?)?;
+        let scope = ctx.sema.type_scope(ctx.file, literal.syntax());
+        match resolve_type_path(ctx.db, &scope, &segments)? {
+            TypeNs::Class(class) => Ty::class(class),
+            TypeNs::TypeParam(param) => Ty::TypeParam(param),
+        }
+    };
+    // `void.class` 的类型是 `Class<Void>`：类字面量里的组件类型也要装箱
+    let element = if inner == Ty::Void {
+        Ty::well_known(ctx.db, "java/lang/Void")
+    } else {
+        inner.boxed(ctx.db)
+    };
+    Some(Ty::class_with_args(class, vec![element]))
 }
 
 fn literal_ty(db: &dyn Db, literal: &ast::Literal) -> Option<Ty> {
