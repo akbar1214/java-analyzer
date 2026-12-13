@@ -307,6 +307,10 @@ pub enum InferDiagnosticKind {
     AmbiguousImport {
         name: Name,
     },
+    /// 简单名从不同的父类型继承来了同名字段（JLS §8.3、§6.5.5.1）
+    AmbiguousField {
+        name: Name,
+    },
     /// lambda 的形参个数和目标函数式接口的方法对不上
     LambdaArity {
         target: String,
@@ -387,6 +391,12 @@ pub enum InferDiagnosticKind {
     },
     /// `instanceof` 的类型模式需要未经检查的转换（`Object o; o instanceof List<String> l`）
     InstanceofPatternUnchecked {
+        from: String,
+        to: String,
+    },
+    /// `instanceof` 后面不是可具体化的类型（`o instanceof List<String>`）：运行时的类型擦除
+    /// 之后没法检查（JLS §15.20.2）
+    InstanceofUnchecked {
         from: String,
         to: String,
     },
