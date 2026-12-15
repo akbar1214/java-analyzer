@@ -95,7 +95,10 @@ pub use crate::{
     library::{locate_in_library_source, LibraryMember, LibraryMemberKind, LibrarySource},
     move_refactoring::{MoveChoice, MoveDestination, MoveInfo, MoveKind},
     navigation::{NavFile, NavigationTarget},
-    references::{AccessKind, FindUsages, HighlightedRange, ReferenceItem, UsageKind, UsagesScope},
+    references::{
+        AccessKind, FindUsages, HighlightedRange, LibraryTarget, ReferenceItem, UsageKind,
+        UsagesScope,
+    },
     rename::SourceChange,
     signature_help::{SignatureHelp, SignatureInfo},
     signature_tracker::{SignatureTracker, TrackedSignature},
@@ -630,6 +633,16 @@ impl Analysis {
         })
     }
 
+    /// 光标下的符号是依赖库里的符号时，它的类和成员名（见 [`LibraryTarget`]）。
+    pub fn library_target(&self, position: FilePosition) -> Cancellable<Option<LibraryTarget>> {
+        self.with_db(|db| references::library_target(db, position))
+    }
+
+    /// 当前的类路径。
+    pub fn class_path(&self) -> Cancellable<Arc<ClassPath>> {
+        self.with_db(|db| workspace(db).class_path(db).clone())
+    }
+
     /// 语义查找用法（#181）：访问方式和用法种类，`scope` 可以排除打开的库源码。
     pub fn find_usages(
         &self,
@@ -659,7 +672,17 @@ impl Analysis {
         query: &str,
         limit: usize,
     ) -> Cancellable<Vec<NavigationTarget>> {
-        self.with_db(|db| navigation::workspace_symbols(db, query, limit))
+        self.workspace_symbols_with_library_limit(query, limit, limit)
+    }
+
+    /// 在解析导航目标前应用宿主的库位置上限。工作区和已打开的库源码不受此限制。
+    pub fn workspace_symbols_with_library_limit(
+        &self,
+        query: &str,
+        limit: usize,
+        library_limit: usize,
+    ) -> Cancellable<Vec<NavigationTarget>> {
+        self.with_db(|db| navigation::workspace_symbols(db, query, limit, library_limit))
     }
 
     pub fn file_structure(&self, file_id: FileId) -> Cancellable<Vec<StructureNode>> {

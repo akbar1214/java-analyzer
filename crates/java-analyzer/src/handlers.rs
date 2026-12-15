@@ -17,7 +17,7 @@ use crate::{
 /// 一次请求里允许物化的依赖库文件个数上限（每个都可能要解压）。
 const LIBRARY_BUDGET: usize = 20;
 
-fn position(
+pub(crate) fn position(
     snap: &Snapshot,
     params: &lsp::TextDocumentPositionParams,
 ) -> anyhow::Result<(FilePosition, Doc)> {
@@ -459,9 +459,11 @@ pub fn workspace_symbol(
     snap: Snapshot,
     params: lsp::WorkspaceSymbolParams,
 ) -> anyhow::Result<Option<lsp::WorkspaceSymbolResponse>> {
-    let navs = snap.analysis.workspace_symbols(&params.query, 128)?;
     // 依赖库里的类要物化成文件才有位置（有缓存），每次最多物化排在前面的这么多个
     const LIBRARY_SYMBOLS: usize = 20;
+    let navs =
+        snap.analysis
+            .workspace_symbols_with_library_limit(&params.query, 128, LIBRARY_SYMBOLS)?;
     let symbols = proto::nav_locations(&snap, &navs, LIBRARY_SYMBOLS)?
         .into_iter()
         .map(|(idx, location)| proto::symbol_information(&navs[idx], location))

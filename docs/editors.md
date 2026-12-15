@@ -1055,10 +1055,21 @@ A simple field assignment is `write`; a compound assignment and `++` / `--` are
 `unknown`. Getter calls are `read`; setter, builder and wither calls are `write`. A
 field query groups the field with its Lombok accessors and builder methods, and a
 record component with its accessor, so `kind` tells them apart. `scope: "sources"`
-searches workspace sources only; `"all"` also searches dependency source files that are
-open. The result is incomplete when the symbol lives in a dependency and `scope` is
-`"all"`, because other dependency sources may not be attached. A position without a
-resolvable symbol returns `null`.
+searches workspace sources only; `"all"` also searches the dependencies. A position
+without a resolvable symbol returns `null`.
+
+A server that declares `java-analyzer/findUsagesInLibraries` in
+`capabilities.experimental` searches every dependency on the class path for a symbol that
+lives in a dependency, not only the library sources the client has open. It looks for
+the library classes whose bytecode mentions the symbol (and, for a member, the type that
+declares it or one of its subtypes), reads their source from the attached sources jar
+or decompiles them, searches them, and unloads them again. The client sends no
+`didOpen` / `didClose` for them, and no diagnostics are published for them. JDK classes
+and directories of compiled workspace output are not searched. Constants the compiler
+inlines (`static final` primitives and strings) leave no reference in bytecode, so uses
+of those are not found. `complete` is `false` when more than 2000 library classes match
+and the rest were skipped. Without that capability `"all"` only covers the library
+sources that are open, and `complete` is `false` for dependency symbols.
 
 ## Debugging
 
@@ -1073,9 +1084,10 @@ The adapter supports line, conditional, hit-count and exception breakpoints and 
 Breakpoints can wait for class loading or move to the next executable line. Hit conditions
 include `5`, `>= 5` and `% 5`. A logpoint interpolates expressions inside braces. The
 adapter supports continue, step over, step in, step out and pause, with source for
-workspace files and `sourceReference` for source archives. It shows threads, stack frames,
-locals, `this`, static and instance fields, arrays, and string and boxed values. You can
-set variables from an expression.
+workspace files, files where breakpoints were set, and `-sources.jar` archives beside class
+path jars (`sourceReference` for archive entries). Stack frame names include the fully
+qualified class name. It shows threads, stack frames, locals, `this`, static and instance
+fields, arrays, and string and boxed values. You can set variables from an expression.
 
 Watches, the debug console, conditional breakpoints and logpoints share an expression
 evaluator. It supports the following Java constructs.

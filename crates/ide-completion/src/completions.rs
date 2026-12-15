@@ -305,7 +305,7 @@ pub(crate) fn complete_dot(
             instance_members(acc, ctx, &local.ty, method_ref);
             return Some(local.ty);
         }
-        for class in ctx.enclosing_classes() {
+        for &class in ctx.enclosing_classes() {
             if let Some(field) = lookup_field(db, &this_ty(db, class), name) {
                 instance_members(acc, ctx, &field.ty, method_ref);
                 return Some(field.ty);
@@ -506,7 +506,7 @@ pub(crate) fn types_in_scope(
                 }
             }
         }
-        for class in ctx.enclosing_classes() {
+        for &class in ctx.enclosing_classes() {
             if let Some(data) = class_data(db, class) {
                 add_params(data.type_params.iter().map(|p| p.name.clone()).collect());
             }
@@ -525,7 +525,7 @@ pub(crate) fn types_in_scope(
     }
 
     // 外层类及其父类的成员类型
-    for class in ctx.enclosing_classes() {
+    for &class in ctx.enclosing_classes() {
         let anonymous = class_data(db, class)
             .is_some_and(|data| data.flags.contains(hir::Modifiers::ANONYMOUS));
         if !anonymous {
@@ -633,12 +633,10 @@ pub(crate) fn types_in_scope(
     let limit = ctx.config.unimported_limit;
     let source = source_type_index(db);
     let binary = binary_class_index(db);
-    let hits = source.search(&ctx.prefix, limit * 2).into_iter().chain(
-        binary
-            .search(&ctx.prefix, limit)
-            .into_iter()
-            .map(|(fuzzy, name, entry)| (fuzzy, name, entry.clone())),
-    );
+    let hits = source
+        .search(&ctx.prefix, limit * 2)
+        .into_iter()
+        .chain(binary.search(db, &ctx.prefix, limit));
     for (fuzzy, name, entry) in hits {
         let Definition::Class(class) = &entry.def else {
             continue;
@@ -872,7 +870,7 @@ pub(crate) fn complete_expr(
         );
     }
 
-    for (depth, class) in ctx.enclosing_classes().into_iter().enumerate() {
+    for (depth, &class) in ctx.enclosing_classes().iter().enumerate() {
         // 只有光标处确实有这个类的实例时才能不加限定地用它自己的成员：静态上下文，
         // 以及静态成员类、静态方法里的局部类都会断开外层实例
         let filter = MemberFilter::Unqualified {

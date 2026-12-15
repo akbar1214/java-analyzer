@@ -12,6 +12,7 @@ mod global_state;
 mod handlers;
 mod library_files;
 mod library_snapshot;
+mod library_usages;
 mod lsp_ext;
 mod project_classpath;
 mod proto;
@@ -397,6 +398,8 @@ fn server_capabilities(config: &Config) -> anyhow::Result<serde_json::Value> {
                 <lsp_ext::MoveInfo as lsp::request::Request>::METHOD,
                 <lsp_ext::Move as lsp::request::Request>::METHOD,
                 <lsp_ext::FindUsages as lsp::request::Request>::METHOD,
+                // `findUsages` 的 `scope: "all"` 搜索全部依赖库，不只是打开的库源码
+                lsp_ext::FIND_USAGES_IN_LIBRARIES,
                 project_classpath::METHOD,
             ]
             .into_iter()
@@ -417,6 +420,14 @@ fn server_capabilities(config: &Config) -> anyhow::Result<serde_json::Value> {
 }
 
 fn run_server() -> anyhow::Result<()> {
+    // 索引后工作线程可能直接空闲，等不到下一次分配触发延迟回收。
+    // 缩短 mimalloc 的回收延迟，保留 MIMALLOC_PURGE_DELAY 的显式设置。
+    extern "C" {
+        fn mi_option_set_default(option: std::ffi::c_int, value: std::ffi::c_long);
+    }
+    const PURGE_DELAY: std::ffi::c_int = 15; // mi_option_purge_delay，单位毫秒
+    unsafe { mi_option_set_default(PURGE_DELAY, 1) };
+
     let (connection, io_threads) = Connection::stdio();
     serve(connection)?;
     io_threads.join()?;

@@ -126,6 +126,7 @@ impl Client {
             "java-analyzer/extractInterfaceInfo",
             "java-analyzer/extractInterface",
             "java-analyzer/findUsages",
+            "java-analyzer/findUsagesInLibraries",
         ] {
             assert_eq!(result["capabilities"]["experimental"][method], true);
         }
@@ -1766,6 +1767,136 @@ fn write_jar(path: &Path, entries: &[(&str, Vec<u8>)]) {
         jar.write_all(bytes).unwrap();
     }
     jar.finish().unwrap();
+}
+
+#[test]
+fn binary_symbols_are_interned_on_demand_and_follow_the_class_path() {
+    use base_db::Db;
+    use std::sync::Arc;
+
+    let source = "class NeedleSource {}";
+    let project = TempProject::new(&[("src/NeedleSource.java", source)]);
+    let library = |package: &str| {
+        let jar = project.path(&format!("{package}.jar"));
+        let name = format!("{package}/Needle");
+        write_jar(
+            &jar,
+            &[
+                (&format!("{name}.class"), class_bytes(&name)),
+                ("lib/Unrelated.class", class_bytes("lib/Unrelated")),
+            ],
+        );
+        Arc::new(classfile::ClassPath::build(vec![Arc::new(
+            classfile::JarContainer::new(jar),
+        )]))
+    };
+    let file = ide::FileChange::at_path(
+        "/src/NeedleSource.java",
+        Arc::from(source),
+        ide::FileKind::Workspace {
+            module: None,
+            root: base_db::SourceRootKind::Main,
+        },
+    );
+    let mut host = ide::AnalysisHost::new();
+    host.apply_change(ide::Change {
+        class_path: Some(library("original")),
+        files: vec![(ide::FileId(0), Some(file))],
+        ..Default::default()
+    });
+    host.analysis().prime_caches().unwrap();
+    assert_eq!(host.raw_database().interner().get("original/Needle"), None);
+    let hits = host
+        .analysis()
+        .workspace_symbols_with_library_limit("Needle", 10, 0)
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].name, "NeedleSource");
+    assert_eq!(host.raw_database().interner().get("lib/Unrelated"), None);
+    // 相同的简单名和摘要下标，类路径替换后必须使用新包名。
+    for package in ["original", "replacement"] {
+        if package == "replacement" {
+            host.apply_change(ide::Change {
+                class_path: Some(library(package)),
+                ..Default::default()
+            });
+        }
+        let hits = host.analysis().workspace_symbols("Needle", 10).unwrap();
+        assert_eq!(hits.len(), 2);
+        let expected = format!("{package}/Needle");
+        assert!(hits.iter().any(|hit| {
+            matches!(&hit.file, ide::NavFile::Library { class, .. } if class.as_str() == expected)
+        }));
+    }
+}
+
+/// 反编译出来的依赖库类保留类、字段、方法和形参上的声明注解（#694）。
+#[test]
+fn decompiled_library_class_keeps_declaration_annotations() {
+    let Some(java_home) = std::env::var_os("JAVA_HOME").map(PathBuf::from) else {
+        return;
+    };
+    let config = "[[module]]\nname = \"app\"\nroot = \"app\"\nsources = [\"src\"]\nclasspath = [\"../lib/demo.jar\"]\n";
+    let use_text = "package app;\n\nclass Use {\n    demo.BillEntity entity;\n}\n";
+    let source = "package demo;\n\nimport java.lang.annotation.*;\n\n@Retention(RetentionPolicy.RUNTIME)\n@Target({ElementType.TYPE, ElementType.FIELD, ElementType.METHOD, ElementType.PARAMETER})\n@interface TableField {\n    String value();\n}\n\n@TableField(\"class\")\npublic class BillEntity {\n    @TableField(\"field\")\n    private String dept;\n\n    @TableField(\"method\")\n    public String get(@TableField(\"param\") String id) {\n        return dept;\n    }\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", config),
+        ("app/src/app/Use.java", use_text),
+        ("build/demo/BillEntity.java", source),
+    ]);
+    let javac = java_home
+        .join("bin")
+        .join(format!("javac{}", std::env::consts::EXE_SUFFIX));
+    let status = std::process::Command::new(javac)
+        .current_dir(project.path("build"))
+        .args(["-g", "-parameters", "-d", "classes", "demo/BillEntity.java"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let class = |name: &str| {
+        std::fs::read(project.path(&format!("build/classes/demo/{name}.class"))).unwrap()
+    };
+    write_jar(
+        &project.path("lib/demo.jar"),
+        &[
+            ("demo/BillEntity.class", class("BillEntity")),
+            ("demo/TableField.class", class("TableField")),
+        ],
+    );
+
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({ "workspace": { "semanticTokens": { "refreshSupport": true } } }),
+        json!({ "downloadSources": false }),
+    );
+    client.open(&project.url("app/src/app/Use.java"), use_text);
+    client.wait_server_request("workspace/semanticTokens/refresh");
+    let result = client.request_raw(
+        "java-analyzer/classFile",
+        json!({ "binaryName": "demo.BillEntity" }),
+    );
+    let uri: Url = serde_json::from_value(result["uri"].clone()).expect("应该返回 uri");
+    let stub = std::fs::read_to_string(uri.to_file_path().unwrap()).unwrap();
+    for expected in [
+        "@TableField(\"class\")\npublic class BillEntity",
+        "    @TableField(\"field\")\n    private String dept;",
+        "    @TableField(\"method\")\n    public String get(@TableField(\"param\") String id)",
+    ] {
+        assert!(stub.contains(expected), "缺少 `{expected}`:\n{stub}");
+    }
+    // 注解类型的 `@Target` 只写一次
+    let result = client.request_raw(
+        "java-analyzer/classFile",
+        json!({ "binaryName": "demo.TableField" }),
+    );
+    let uri: Url = serde_json::from_value(result["uri"].clone()).expect("应该返回 uri");
+    let stub = std::fs::read_to_string(uri.to_file_path().unwrap()).unwrap();
+    assert_eq!(stub.matches("Target(").count(), 1, "{stub}");
+    assert!(
+        stub.contains("@Retention(RetentionPolicy.RUNTIME)\n"),
+        "{stub}"
+    );
+    client.shutdown();
 }
 
 /// 接口和中间的实现类都在依赖库里：工作区里继承那个中间类的覆写也算接口方法的实现（#578）。
@@ -5489,6 +5620,100 @@ fn references_locations_are_unchanged_for_lombok_accessors() {
     expected.extend(starts(&without_declaration));
     assert_eq!(starts(&with_declaration), expected, "{with_declaration}");
     client.shutdown();
+}
+
+/// `scope: "all"` 搜索类路径上全部依赖库：别的库里没打开过的类对库符号的引用也找得到，
+/// 搜完就卸掉，之后的 `sources` 搜索和从前一样。
+#[test]
+fn find_usages_in_libraries_searches_unopened_library_classes() {
+    let config = "[[module]]\nname = \"app\"\nroot = \"app\"\nsources = [\"src\"]\nclasspath = [\"../lib/api.jar\", \"../lib/consumer.jar\"]\n";
+    let main = "package app;\n\nimport api.Same;\n\nclass Main {\n    int run() {\n        return Same.id();\n    }\n}\n";
+    let api_src =
+        "package api;\npublic class Same {\n    public static int id() { return 1; }\n}\n";
+    let consumer_src = "package lib;\n\nimport api.Same;\n\npublic class Consumer {\n    public static int twice() {\n        return Same.id() * 2;\n    }\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", config),
+        ("app/src/app/Main.java", main),
+    ]);
+    write_jar(
+        &project.path("lib/api.jar"),
+        &[(
+            "api/Same.class",
+            class_bytes_with_static_method("api/Same", "id", "()I"),
+        )],
+    );
+    write_jar(
+        &project.path("lib/api-sources.jar"),
+        &[("api/Same.java", api_src.as_bytes().to_vec())],
+    );
+    // 引用了 `api.Same` 和 `id` 的库类：常量池里有这两个名字
+    write_jar(
+        &project.path("lib/consumer.jar"),
+        &[(
+            "lib/Consumer.class",
+            class_bytes_full(
+                "lib/Consumer",
+                0x0021,
+                "api/Same",
+                &[],
+                Some(("id", "()I", 0x0009)),
+            ),
+        )],
+    );
+    write_jar(
+        &project.path("lib/consumer-sources.jar"),
+        &[("lib/Consumer.java", consumer_src.as_bytes().to_vec())],
+    );
+
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({ "workspace": { "semanticTokens": { "refreshSupport": true } } }),
+        json!({ "downloadSources": false }),
+    );
+    let url = project.url("app/src/app/Main.java");
+    client.open(&url, main);
+    client.wait_server_request("workspace/semanticTokens/refresh");
+    let request = |client: &mut Client, scope: &str| {
+        client.request_raw(
+            "java-analyzer/findUsages",
+            json!({
+                "textDocument": { "uri": url },
+                "position": position_of(main, "id()", 0, 0),
+                "scope": scope,
+                "includeDeclaration": false,
+            }),
+        )
+    };
+    let files = |result: &Value| -> Vec<String> {
+        let mut files: Vec<String> = result["usages"]
+            .as_array()
+            .expect("usages 应当返回数组")
+            .iter()
+            .map(|usage| {
+                let uri = usage["location"]["uri"].as_str().unwrap_or_default();
+                uri.rsplit('/').next().unwrap_or_default().to_owned()
+            })
+            .collect();
+        files.sort();
+        files
+    };
+
+    let sources = request(&mut client, "sources");
+    assert_eq!(files(&sources), vec!["Main.java"]);
+
+    let all = request(&mut client, "all");
+    assert_eq!(files(&all), vec!["Consumer.java", "Main.java"]);
+    assert_eq!(all["complete"], true);
+
+    // 临时载入的库文件已经卸掉：搜索范围回到工作区
+    let again = request(&mut client, "sources");
+    assert_eq!(files(&again), vec!["Main.java"]);
+    // 库文件不经过编辑器打开，不会为它们推送诊断
+    assert!(client
+        .notifications
+        .iter()
+        .all(|n| n.method != "textDocument/publishDiagnostics"
+            || !n.params.to_string().contains("Consumer.java")));
 }
 
 /// `java-analyzer/findUsages`：字段的读、写、复合赋值和 `++` 带上访问方式，
