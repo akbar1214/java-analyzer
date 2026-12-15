@@ -998,7 +998,13 @@ impl<'a> CompletionContext<'a> {
         let Some(target) = classes.iter().position(|c| *c == class) else {
             return false;
         };
-        let mut available = !self.in_static_context;
+        // `in_static_context` 说的是体所属的具名类；光标在局部类 / 匿名类里时，
+        // 最内层是它们自己的实例
+        let innermost_local = classes
+            .first()
+            .and_then(|c| class_data(self.db, *c))
+            .is_some_and(|d| d.flags.contains(Modifiers::LOCAL_CLASS));
+        let mut available = innermost_local || !self.in_static_context;
         for inner in &classes[..target] {
             if !available {
                 return false;
@@ -1013,10 +1019,7 @@ impl<'a> CompletionContext<'a> {
         let Some(data) = class_data(self.db, inner) else {
             return false;
         };
-        if data
-            .flags
-            .contains(Modifiers::LOCAL_CLASS | Modifiers::ANONYMOUS)
-        {
+        if data.flags.contains(Modifiers::LOCAL_CLASS) {
             self.local_class_declared_in_instance_context(inner)
         } else {
             !data.flags.is_static()
@@ -1072,9 +1075,7 @@ impl<'a> CompletionContext<'a> {
         };
         if data.outer.is_none()
             || data.flags.is_static()
-            || data
-                .flags
-                .contains(Modifiers::LOCAL_CLASS | Modifiers::ANONYMOUS)
+            || data.flags.contains(Modifiers::LOCAL_CLASS)
         {
             return true;
         }
