@@ -2273,6 +2273,38 @@ public class Poi$0nt {
 }
 
 #[test]
+fn rename_rejects_overload_capture_and_ambiguity() {
+    for src in [
+        r#"class A { int old$0(String s) { return 1; } int target(Object o) { return 2; } int f() { return target("x"); } }"#,
+        r#"class A { int old$0(Object o) { return 1; } int target(String s) { return 2; } int f() { return old("x"); } }"#,
+        r#"class A { int old$0(String s) { return 1; } int target(Integer n) { return 2; } int f() { return target(null); } }"#,
+        r#"class A { int old$0(String s) { return 1; } int target(Object o) { return 2; } } class B { int f(A a, String s) { return a.target(s); } }"#,
+        r#"class A { int old$0(int n) { return 1; } int target(long n) { return 2; } int f() { return target(1); } }"#,
+    ] {
+        let fx = fixture(src);
+        assert!(
+            crate::rename::rename(&fx.db, position(&fx), "target").is_err(),
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn rename_keeps_overloads_with_unchanged_call_resolution() {
+    for src in [
+        r#"class A { int old$0(String s) { return 1; } int target(int n) { return 2; } int f() { return old("x") + target(1); } }"#,
+        r#"class A { int old$0(Object o) { return 1; } int target(String s) { return 2; } int f() { return old(new Object()) + target("x"); } }"#,
+        r#"class A { int old$0(Integer n) { return 1; } int target(long n) { return 2; } int f() { return target(1); } }"#,
+    ] {
+        let fx = fixture(src);
+        assert!(
+            crate::rename::rename(&fx.db, position(&fx), "target").is_ok(),
+            "{src}"
+        );
+    }
+}
+
+#[test]
 fn rename_rejects_conflicts_and_bad_names() {
     let fx = fixture(
         "class Main {\n    void f() {\n        int a$0 = 1;\n        int b = 2;\n    }\n}\n",
