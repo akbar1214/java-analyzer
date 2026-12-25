@@ -164,6 +164,7 @@ pub(crate) fn hover(
             signature: format!("{keyword} {name}"),
             container,
             docs: (!docs.is_empty()).then(|| docs.join("\n\n")),
+            doc_links: Vec::new(),
         },
     })
 }

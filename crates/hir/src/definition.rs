@@ -9,7 +9,7 @@ use hir_ty::{body_syntax, infer, BodyId, LocalId};
 use smol_str::SmolStr;
 use syntax::{
     ast::{self, AstNode},
-    SyntaxNode, TextRange,
+    SyntaxNode, SyntaxToken, TextRange,
 };
 
 /// 方法体里的一个局部符号（局部变量、形参、lambda 形参、模式变量 …）。
@@ -154,21 +154,36 @@ impl Definition {
         let Some(source) = self.source(db) else {
             return self.library_doc_comment(db);
         };
+        ast::doc_comment_text(&Self::doc_owner(db, source)?)
+    }
+
+    /// Source block Javadoc token, when it is the actual selected comment.
+    pub fn block_doc_comment(&self, db: &dyn Db) -> Option<(SourceFile, SyntaxToken)> {
+        if matches!(
+            self,
+            Definition::Local(_) | Definition::TypeParam(_) | Definition::Package(_)
+        ) {
+            return None;
+        }
+        let source = self.source(db)?;
+        let owner = Self::doc_owner(db, source)?;
+        let token = ast::doc_comment(&owner)?;
+        let raw = ast::doc_comment_text(&owner)?;
+        (raw == token.text() && raw.starts_with("/**")).then_some((source.file, token))
+    }
+
+    fn doc_owner(db: &dyn Db, source: DeclSource) -> Option<SyntaxNode> {
         let root = base_db::parse(db, source.file).syntax_node();
-        // 没有初始值的字段（`int count;`）的 VARIABLE_DECLARATOR 和里面的 NAME 范围相同，
-        // 要跳过 NAME 才拿到声明节点
         let node = root
             .covering_element(source.full_range)
             .ancestors()
             .filter(|n| n.text_range() == source.full_range)
             .find(|n| n.kind() != syntax::SyntaxKind::NAME)?;
-        // 字段的声明节点是 VARIABLE_DECLARATOR，文档注释挂在外层的 FIELD_DECL 上
-        let doc_owner = if node.kind() == syntax::SyntaxKind::VARIABLE_DECLARATOR {
-            node.parent()?
+        if node.kind() == syntax::SyntaxKind::VARIABLE_DECLARATOR {
+            node.parent()
         } else {
-            node
-        };
-        ast::doc_comment_text(&doc_owner)
+            Some(node)
+        }
     }
 
     /// 依赖库 / JDK 里的定义：文档注释来自源码包（`src.zip`、sources jar）。

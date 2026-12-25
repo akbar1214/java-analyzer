@@ -47,7 +47,7 @@ fn strip_markdown_markers(raw: &str) -> String {
 }
 
 /// Markdown 的每一行是否在代码块里（围栏，或空行之后缩进 4 格）。
-fn markdown_code_lines(text: &str) -> Vec<bool> {
+pub(crate) fn markdown_code_lines(text: &str) -> Vec<bool> {
     let mut fence: Option<&str> = None;
     let mut indented = false;
     let mut after_blank = true;
@@ -105,7 +105,7 @@ fn render_link_target(content: &str) -> String {
 }
 
 /// 行内标签配对的右花括号在哪里，`after` 从 `{@` 后面开始（`{@code}` 里可以嵌套花括号）。
-fn inline_tag_end(after: &str) -> Option<usize> {
+pub(crate) fn inline_tag_end(after: &str) -> Option<usize> {
     let mut depth = 1i32;
     for (i, c) in after.char_indices() {
         match c {
