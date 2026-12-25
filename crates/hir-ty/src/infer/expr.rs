@@ -7833,6 +7833,59 @@ impl InferCtx<'_> {
         ))
     }
 
+    // A raw functional interface can still have an exact descriptor for a
+    // method reference: its raw generic declaration supplies erased parameter
+    // and result types (JLS 4.6, 4.8 and 9.9). Do not use the ordinary
+    // substitution, which can retain parameterized types such as List<Object>.
+    // Restrict this to a fully resolved raw target and raw declaring interface;
+    // a non-generic ancestor may retain a fixed parameterized descriptor.
+    fn raw_method_ref_sig(
+        &self,
+        method_ref: &ast::MethodRef,
+        target: &Ty,
+    ) -> Option<(Vec<Ty>, Ty)> {
+        let db = self.db;
+        let Ty::Class(class, args) = target else {
+            return None;
+        };
+        if !args.is_empty()
+            || !class_header(db, *class).is_some_and(|h| !h.type_params.is_empty())
+            || self.target_uncertain
+            || self.in_inferred_argument(method_ref.syntax())
+            || !self.hierarchy_is_reliable(*class)
+        {
+            return None;
+        }
+        let method = functional_method(db, self.platform, target)?;
+        if !class_header(db, method.id.class).is_some_and(|h| !h.type_params.is_empty())
+            || !crate::subtype::find_super_keeping_raw(db, self.platform, target, method.id.class)?
+                .type_args()
+                .is_empty()
+        {
+            return None;
+        }
+        let sig = method_sig(db, method.id);
+        if sig.n_type_params != 0
+            || sig.params.iter().any(Ty::contains_unknown)
+            || sig.ret.contains_unknown()
+        {
+            return None;
+        }
+        let params: Vec<_> = sig
+            .params
+            .iter()
+            .map(|p| p.erasure(db, self.platform))
+            .collect();
+        let ret = sig.ret.erasure(db, self.platform);
+        let certain = params.iter().chain([&ret]).all(|ty| {
+            !ty.contains_unknown()
+                && !mentions_type_param(ty)
+                && !super::contains_wildcard(ty)
+                && self.ty_hierarchy_reliable(ty)
+        });
+        certain.then_some((params, ret))
+    }
+
     /// 目标类型确定的 lambda（已经按这个目标类型推断过）：检查形参个数、函数体和 void /
     /// 返回值的兼容性，以及返回值的类型。只在目标是层次结构完整、没有未知部分的函数式接口时下结论。
     pub(super) fn check_lambda(&mut self, lambda: &ast::LambdaExpr, target: &Ty) {
@@ -8631,12 +8684,17 @@ impl InferCtx<'_> {
             .find_map(ast::TypeArgList::cast)
             .map(|list| list.args().map(|t| self.lower_ty(&t)).collect())
             .unwrap_or_default();
-        let approximate_target = target
-            .is_some_and(|t| super::contains_wildcard(t) || crate::subtype::involves_raw(db, t));
-        let functional = target.and_then(|t| self.functional_sig(t));
+        let raw_functional = target.and_then(|t| self.raw_method_ref_sig(method_ref, t));
+        let exact_raw_target = raw_functional.is_some();
+        let approximate_target = !exact_raw_target
+            && target.is_some_and(|t| {
+                super::contains_wildcard(t) || crate::subtype::involves_raw(db, t)
+            });
+        let functional = raw_functional.or_else(|| target.and_then(|t| self.functional_sig(t)));
         let fn_params = functional.as_ref().map(|(params, _)| params.clone());
-        let target_certain =
-            target.is_some_and(|t| self.functional_target_is_certain(t)) && !approximate_target;
+        let target_certain = exact_raw_target
+            || (target.is_some_and(|t| self.functional_target_is_certain(t))
+                && !approximate_target);
         // (接收者类型, 接收者是否是类型名)
         let (receiver, is_type) = if let Some(t) = method_ref.receiver_type() {
             (self.lower_ty(&t), true)
@@ -9222,7 +9280,10 @@ impl InferCtx<'_> {
         {
             return;
         }
-        let Some((_, expected)) = self.functional_sig(target) else {
+        let Some((_, expected)) = self
+            .raw_method_ref_sig(method_ref, target)
+            .or_else(|| self.functional_sig(target))
+        else {
             return;
         };
         // 函数类型的返回类型是 void：方法引用的结果被丢弃，返回什么都行（JLS §15.13.2）
