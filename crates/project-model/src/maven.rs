@@ -8244,6 +8244,235 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn reactor_dependencies_match_the_requested_version() {
+        // Maven 3.9.9 compiles against the requested repository version even
+        // when a different version of the same artifact is in the reactor.
+        let dir = temp_dir("reactor-version-matching");
+        let repo = dir.join("repo");
+        for version in ["7", "99", "101"] {
+            install_version(&repo, "lib", version, "");
+        }
+        write(
+            &repo.join("g/lib/maven-metadata-local.xml"),
+            "<metadata><versioning><latest>101</latest><release>101</release>\
+             <versions><version>7</version><version>99</version><version>101</version></versions>\
+             </versioning></metadata>",
+        );
+        let lib99 = dir.join("lib99/pom.xml");
+        let lib7 = dir.join("lib7/pom.xml");
+        let module = |version: &str| {
+            format!(
+            "<project><groupId>g</groupId><artifactId>lib</artifactId><version>{version}</version></project>"
+        )
+        };
+        write(
+            &lib99,
+            "<project><groupId>g</groupId><artifactId>lib</artifactId><version>${revision}</version>\
+             <properties><revision>99</revision></properties></project>",
+        );
+        write(&lib7, &module("7"));
+        let app = dir.join("app/pom.xml");
+        let mut failures = Vec::new();
+        for (label, version, duplicate, wanted) in [
+            ("repository-exact", "7", false, "g:lib:7"),
+            ("reactor-exact", "99", false, "lib99"),
+            ("range-below", "[1,8)", false, "g:lib:7"),
+            ("range-reactor", "[1,100)", false, "lib99"),
+            ("range-higher-repo", "[1,200)", false, "g:lib:101"),
+            ("latest", "LATEST", false, "g:lib:101"),
+            ("release", "RELEASE", false, "g:lib:101"),
+            ("unique-no-version", "", false, "lib99"),
+            ("missing-exact", "500", false, "missing"),
+            ("duplicate-7", "7", true, "lib7"),
+            ("duplicate-99", "99", true, "lib99"),
+        ] {
+            let version_tag = if version.is_empty() {
+                String::new()
+            } else {
+                format!("<version>{version}</version>")
+            };
+            write(
+                &app,
+                &pom(
+                    "g",
+                    "app",
+                    &format!(
+                        "<dependency><groupId>g</groupId><artifactId>lib</artifactId>\
+                     {version_tag}</dependency>"
+                    ),
+                ),
+            );
+            let mut poms = vec![lib99.clone(), app.clone()];
+            if duplicate {
+                // Last module used to win regardless of requested version.
+                poms.insert(0, lib7.clone());
+            }
+            let (import, missing) = import_once(&poms, &repo, None);
+            if wanted == "missing"
+                && !missing.iter().any(|artifact| {
+                    artifact.group == "g" && artifact.artifact == "lib" && artifact.version == "500"
+                })
+            {
+                failures.push(format!("{label}: requested missing artifact not recorded"));
+            }
+            let app_module = import.modules.iter().find(|m| m.name == "app").unwrap();
+            let actual: Vec<String> = app_module
+                .dependencies
+                .iter()
+                .map(|d| match d.target {
+                    DependencyTarget::Module(id) => import.modules[id.0 as usize]
+                        .root
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned(),
+                    DependencyTarget::Library(id) => import.libraries[id.0 as usize].name.clone(),
+                    _ => "other".to_owned(),
+                })
+                .collect();
+            let expected = if wanted == "missing" {
+                Vec::new()
+            } else {
+                vec![wanted.to_owned()]
+            };
+            if actual != expected {
+                failures.push(format!("{label}: {actual:?} != {expected:?}"));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn reactor_version_is_resolved_for_interpolated_coordinates_and_boms() {
+        let dir = temp_dir("reactor-interpolated-version");
+        let repo = dir.join("repo");
+        install_version(&repo, "lib", "7", "");
+        let local_bom = dir.join("bom/pom.xml");
+        let repository_bom = repo.join("g/bom/7/bom-7.pom");
+        let bom = |version: &str, managed: &str| {
+            format!(
+            "<project><groupId>g</groupId><artifactId>bom</artifactId><version>{version}</version>\
+             <packaging>pom</packaging><properties><revision>99</revision></properties>\
+             <dependencyManagement><dependencies><dependency><groupId>g</groupId>\
+             <artifactId>lib</artifactId><version>{managed}</version></dependency>\
+             </dependencies></dependencyManagement></project>"
+        )
+        };
+        write(&local_bom, &bom("${revision}", "99"));
+        write(&repository_bom, &bom("7", "7"));
+        let app = dir.join("app/pom.xml");
+        write(
+            &app,
+            "<project><groupId>g</groupId><artifactId>app</artifactId><version>1</version>\
+                <dependencyManagement><dependencies><dependency><groupId>g</groupId>\
+                <artifactId>bom</artifactId><version>7</version><type>pom</type><scope>import</scope>\
+                </dependency></dependencies></dependencyManagement><dependencies><dependency>\
+                <groupId>g</groupId><artifactId>lib</artifactId></dependency></dependencies></project>",
+        );
+        let (import, missing) = import_once(&[local_bom, app], &repo, None);
+        assert!(missing.is_empty(), "{missing:?}");
+        assert_eq!(
+            import
+                .libraries
+                .iter()
+                .map(|l| l.name.as_str())
+                .collect::<Vec<_>>(),
+            ["g:lib:7"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn maven_cli_listing_does_not_substitute_a_different_reactor_version() {
+        let dir = temp_dir("reactor-version-cli-list");
+        let repo = dir.join("repo");
+        install_version(&repo, "lib", "7", "");
+        let lib = dir.join("lib/pom.xml");
+        let app = dir.join("app/pom.xml");
+        write(&lib, "<project><groupId>g</groupId><artifactId>lib</artifactId><version>99</version></project>");
+        write(&app, &pom("g", "app", &dep("missing", "")));
+        let jar = repo.join("g/lib/7/lib-7.jar");
+        let mut lists = DependencyLists::default();
+        lists.insert(
+            dir.join("app"),
+            parse_dependency_list(&format!("   g:lib:jar:7:compile:{}\n", jar.display())),
+        );
+        let (import, _) = import_once(&[lib, app], &repo, Some(&lists));
+        let module = import.modules.iter().find(|m| m.name == "app").unwrap();
+        assert!(
+            matches!(
+                module.dependencies.as_slice(),
+                [Dependency { target: DependencyTarget::Library(id), .. }]
+                    if import.libraries[id.0 as usize].name == "g:lib:7"
+            ),
+            "{:?}",
+            module.dependencies
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn widened_reactor_scope_keeps_the_winning_version() {
+        let dir = temp_dir("reactor-version-scope-widen");
+        let repo = dir.join("repo");
+        install(&repo, "old-child", "");
+        install(&repo, "new-child", "");
+        let deps = |artifact: &str, version: &str| {
+            format!(
+                "<dependencies><dependency><groupId>g</groupId><artifactId>{artifact}</artifactId>\
+             <version>{version}</version></dependency></dependencies>"
+            )
+        };
+        install_version(&repo, "lib", "7", &deps("old-child", "1"));
+        install_version(&repo, "a", "1", &deps("lib", "99"));
+        install_version(&repo, "b", "1", &deps("lib", "7"));
+        let lib = dir.join("lib/pom.xml");
+        write(&lib, &format!(
+            "<project><groupId>g</groupId><artifactId>lib</artifactId><version>99</version>{}</project>",
+            deps("new-child", "1")
+        ));
+        let app = dir.join("app/pom.xml");
+        write(
+            &app,
+            &pom(
+                "g",
+                "app",
+                &(dep("a", "<scope>test</scope>") + &dep("b", "")),
+            ),
+        );
+        let (import, missing) = import_once(&[lib, app], &repo, None);
+        assert!(missing.is_empty(), "{missing:?}");
+        let module = import.modules.iter().find(|m| m.name == "app").unwrap();
+        let names: Vec<_> = module
+            .dependencies
+            .iter()
+            .map(|d| match d.target {
+                DependencyTarget::Module(id) => {
+                    (import.modules[id.0 as usize].name.clone(), d.scope)
+                }
+                DependencyTarget::Library(id) => {
+                    (import.libraries[id.0 as usize].name.clone(), d.scope)
+                }
+                _ => ("other".to_owned(), d.scope),
+            })
+            .collect();
+        assert!(
+            names.contains(&("lib".to_owned(), Scope::Compile)),
+            "{names:?}"
+        );
+        assert!(
+            names.contains(&("g:new-child:1".to_owned(), Scope::Compile)),
+            "{names:?}"
+        );
+        assert!(
+            !names.iter().any(|(name, _)| name == "g:old-child:1"),
+            "{names:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 依赖 reactor 里的模块时版本号取不到（管理它的 BOM 没算全）：照样是模块依赖，
     /// 直接依赖和传递依赖都是，不报"没有版本号"
     #[test]
