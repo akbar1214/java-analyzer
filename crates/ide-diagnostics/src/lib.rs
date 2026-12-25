@@ -18640,6 +18640,52 @@ class Use {
         );
     }
 
+    #[test]
+    fn explicit_call_type_arguments_validate_bounds_and_arity() {
+        let diags = without_unused(check(
+            r#"
+class B { <T extends Number> B(T x) {} }
+class Zero { <T extends Number> Zero() {} }
+class C<T> { <U extends T> C(U x) {} }
+class Raw<T> {
+    <U extends Number> Raw(U x) {}
+    <U extends Number> void m(U x) {}
+    static <U extends Number> void s() {}
+}
+class Use {
+    static <T extends Number> void zero() {}
+    static <T> void one(T x) {}
+    static <T extends Number> void many(T... xs) {}
+    static void plain() {}
+    void f(Raw raw) {
+        new <String>B(1);
+        new <Integer, Long>B(1);
+        new <String>Zero();
+        new <String>C<Number>(null);
+        Use.<String>zero();
+        Use.<Integer, Long>one(1);
+        Use.<String>many();
+        Raw.<String>s();
+        new <Integer>B(1);
+        new <Number>Zero();
+        new <String>Raw(1);
+        new <Integer, Long>Raw(1);
+        raw.<String>m(1);
+        raw.<Integer, Long>m(1);
+        Raw.<Integer>s();
+        Use.<String>plain();
+    }
+}
+"#,
+        ));
+        let errors: Vec<_> = diags
+            .into_iter()
+            .filter(|(code, _)| *code == DiagnosticCode::ArgumentMismatch)
+            .map(|(_, text)| text)
+            .collect();
+        assert_eq!(errors, ["B", "B", "Zero", "C", "zero", "one", "many", "s"]);
+    }
+
     /// #505 / #506：交叉类型的界必须两两不同；转换时每个界都必须有可能。
     #[test]
     fn intersection_cast_rules() {
