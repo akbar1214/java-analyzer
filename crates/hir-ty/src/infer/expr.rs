@@ -6192,11 +6192,26 @@ impl InferCtx<'_> {
                 }
                 return false;
             }
-            let Some(arg) = self.erased_arg(arg, &arg_exprs[idx]) else {
-                return false;
+            let (arg, fixed_class_result) = match self.erased_arg(arg, &arg_exprs[idx]) {
+                Some(arg) => (arg, false),
+                None => {
+                    let Some(arg) = self.fixed_call_result_class(arg, &arg_exprs[idx]) else {
+                        return false;
+                    };
+                    (arg, true)
+                }
             };
-            // 基本类型永远不能转换成数组类型：`p(1)` 对 `void p(String[])` 确定不适用
-            if arg.is_primitive() && matches!(param, Ty::Array(_)) {
+            // Raw members are checked against their erased formal types, not the
+            // class's uninstantiated type variables.
+            let erased_param;
+            let param = if candidate.raw {
+                erased_param = param.erasure(db, self.platform);
+                &erased_param
+            } else {
+                param
+            };
+            // Neither a primitive nor a fixed class result can adapt to an array.
+            if (arg.is_primitive() || fixed_class_result) && matches!(param, Ty::Array(_)) {
                 return true;
             }
             let param = match param {
@@ -6456,6 +6471,80 @@ impl InferCtx<'_> {
             }
             _ => None,
         }
+    }
+
+    /// A poly invocation can adapt its type arguments, but cannot change the
+    /// outer class of a declared return such as `<T> List<T> values()`. Do not
+    /// use the inferred arguments (often Object placeholders), or the erasure
+    /// of a bare type variable: `<T> T any()` really can adapt to the target.
+    fn fixed_call_result_class(&self, ty: &Ty, expr: &ast::Expr) -> Option<Ty> {
+        let Ty::Class(class, _) = ty else {
+            return None;
+        };
+        if self.suppress_unresolved || self.extension_methods {
+            return None;
+        }
+        if let ast::Expr::ParenExpr(paren) = expr {
+            return self.fixed_call_result_class(ty, &paren.expr()?);
+        }
+        let ast::Expr::MethodCall(call) = expr else {
+            return None;
+        };
+        let args = call.arg_list()?;
+        let info = self.result.calls.get(&args.syntax().text_range())?;
+        if !info.choice_certain || info.throws.is_none() {
+            return None;
+        }
+        let name = call.name_ref()?;
+        let Some(Resolution::Method(chosen)) = self.result.resolution(name.syntax().text_range())
+        else {
+            return None;
+        };
+        if info.chosen != Some(*chosen)
+            || !self.hierarchy_is_reliable(chosen.class)
+            || !self.supertypes_are_certain(*class)
+            || hir_def::has_versioned_copy(self.db, chosen.class)
+            || hir_def::has_versioned_copy(self.db, *class)
+            || call.receiver().is_some_and(|receiver| {
+                if self.type_is_certain(&receiver) {
+                    return false;
+                }
+                // Static calls qualified by a class name do not have a value
+                // expression as their receiver.
+                let name = match receiver {
+                    ast::Expr::NameExpr(name) => name.name_ref(),
+                    ast::Expr::FieldAccess(field) => field.name_ref(),
+                    _ => None,
+                };
+                !name.is_some_and(|name| {
+                    matches!(
+                        self.result.resolution(name.syntax().text_range()),
+                        Some(Resolution::Class(_))
+                    )
+                })
+            })
+        {
+            return None;
+        }
+        // Target typing of nested arguments may select a different overload.
+        // All arity-compatible declarations must agree on the fixed class.
+        let n = args.args().count();
+        let mut matching = info.candidates.iter().filter_map(|candidate| {
+            let sig = method_sig(self.db, candidate.id);
+            let fits = if sig.varargs {
+                n + 1 >= sig.params.len()
+            } else {
+                n == sig.params.len()
+            };
+            fits.then_some(sig)
+        });
+        let first = matching.next()?;
+        if first.ret.as_class() != Some(*class)
+            || matching.any(|sig| sig.ret.as_class() != Some(*class))
+        {
+            return None;
+        }
+        Some(Ty::class(*class))
     }
 
     /// 二元运算符的操作数类型检查（只看两边都是简单类型或 `null` 类型的情形）。
