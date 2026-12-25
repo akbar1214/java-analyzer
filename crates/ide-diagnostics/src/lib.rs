@@ -19025,6 +19025,51 @@ class Main {
         assert_eq!(errors, [(DiagnosticCode::TypeMismatch, "1".to_owned())]);
     }
 
+    #[test]
+    fn explicit_method_ref_witnesses_constrain_selection_and_return() {
+        let diags = check(
+            r#"
+import java.util.function.Function;
+import java.util.function.Supplier;
+class Ref {
+    static class B { <T extends Number> B(T t) {} }
+    static class Z { <T extends Number> Z() {} }
+    static <T extends Number> T num(T t) { return t; }
+    static <T> T any() { return null; }
+    static <T extends Number> T varargs(T... xs) { return null; }
+    Function<String,B> badCtor = B::<String>new;
+    Function<String,B> badCtorParam = B::<Integer>new;
+    Function<Integer,B> badCount = B::<Integer,Long>new;
+    Supplier<Z> badBound = Z::<String>new;
+    Function<String,String> badMethod = Ref::<String>num;
+    Supplier<String> badReturn = Ref::<Integer>any;
+    Function<String,Integer> badVararg = Ref::<Integer>varargs;
+    Function<Integer,B> goodCtor = B::<Integer>new;
+    Supplier<Number> goodReturn = Ref::<Integer>any;
+    Function<Integer[],Integer> fixed = Ref::<Integer>varargs;
+    Function<Integer,Integer> expanded = Ref::<Integer>varargs;
+}
+"#,
+        );
+        let errors: Vec<_> = diags
+            .into_iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text)
+            .collect();
+        assert_eq!(
+            errors,
+            [
+                "B::<String>new",
+                "B::<Integer>new",
+                "B::<Integer,Long>new",
+                "Z::<String>new",
+                "Ref::<String>num",
+                "Ref::<Integer>any",
+                "Ref::<Integer>varargs"
+            ]
+        );
+    }
+
     /// #529：方法引用也要检查成员访问权限；同一个类里的 `this::pm` 合法。
     #[test]
     fn method_reference_checks_member_access() {
