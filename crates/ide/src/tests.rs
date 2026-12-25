@@ -1960,6 +1960,52 @@ class Y implements I { public String m(int a) { return "y"; } public String mm(i
     assert!(crate::rename::rename(&fx.db, position(&fx), "mm").is_err());
 }
 
+#[test]
+fn rename_rejects_new_inherited_method_relationships() {
+    for src in [
+        // An ancestor's final method cannot be overridden after renaming.
+        "class A { final void target(String s) {} } class B extends A { void old$0(String s) {} }",
+        // Generic supertype substitution must be applied in both directions.
+        "class A<T> { final void target(T t) {} } class B extends A<String> { void old$0(String s) {} }",
+        "class A<T> { public void old$0(T t) {} } class B extends A<String> { private void target(String s) {} }",
+        // A static method cannot be overridden by an instance method.
+        "class A { static void target(int n) {} } class B extends A { void old$0(int n) {} }",
+        // Even a legal override would silently change dispatch for existing calls.
+        "class A { int target(int n) { return 1; } } class B extends A { int old$0(int n) { return 2; } }",
+        // Check descendants of every member in the original override family.
+        "interface I { void old$0(String s); } class A implements I { public void old(String s) {} } class B extends A { private void target(String s) {} }",
+    ] {
+        let fx = fixture(src);
+        assert!(
+            crate::rename::rename(&fx.db, position(&fx), "target").is_err(),
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn rename_keeps_unrelated_inherited_overloads_and_private_methods() {
+    for src in [
+        "class A { void target(int n) {} } class B extends A { void old$0(String s) {} }",
+        "class A { private void target(int n) {} } class B extends A { void old$0(int n) {} }",
+        r#"
+//- /a/A.java
+package a;
+public class A { void target(int n) {} }
+//- /b/B.java
+package b;
+class B extends a.A { void old$0(int n) {} }
+"#,
+        "class A { <T extends Number> void target(T t) {} } class B extends A { <T extends CharSequence> void old$0(T t) {} }",
+    ] {
+        let fx = fixture(src);
+        assert!(
+            crate::rename::rename(&fx.db, position(&fx), "target").is_ok(),
+            "{src}"
+        );
+    }
+}
+
 /// 泛型方法的类型参数上界不同就不是覆写（JLS §8.4.4）：兄弟实现里这样的同名重载不跟着改；
 /// 上界相同的泛型覆写照常改名。
 #[test]
