@@ -4506,6 +4506,31 @@ class Main {
 }
 
 #[test]
+fn fix_all_preserves_boxing_receiver_effects_and_valid_unboxing_syntax() {
+    let fx = fixture(
+        r#"
+class Main {
+    static Integer receiver() { throw new RuntimeException(); }
+    void f(Integer n, int x) {
+        Integer a = receiver().valueOf(x);
+        Integer b = Integer.valueOf(x);
+        int c = n . intValue();
+        System.out.println(a + b + c);
+    }
+}
+"#,
+    );
+    let fix = crate::assists::fix_all(&fx.db, fx.file().file_id).expect("safe boxing edits");
+    let text = apply_change(&fx, &fix.change).remove(0).1;
+    assert!(
+        text.contains("Integer a = receiver().valueOf(x);"),
+        "{text}"
+    );
+    assert!(text.contains("Integer b = x;"), "{text}");
+    assert!(text.contains("int c = n ;"), "{text}");
+}
+
+#[test]
 fn same_name_classes_in_different_modules_are_distinct() {
     use base_db::{
         salsa::Setter, workspace, FileEntry, FileKind, ModuleData, ModuleId, ProjectGraph,

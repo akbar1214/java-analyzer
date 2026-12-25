@@ -321,3 +321,59 @@ pub fn unnecessary_boxing_fixes(db: &dyn Db, file: SourceFile) -> Vec<(TextRange
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use test_fixture::fixture;
+
+    #[test]
+    fn boxing_fixes_preserve_evaluated_static_receivers() {
+        let src = r#"
+class Main {
+    static Integer factory() { throw new RuntimeException(); }
+    Integer direct(int n) { return Integer.valueOf(n); }
+    Integer qualified(int n) { return java.lang.Integer.valueOf(n); }
+    Integer evaluated(int n) { return factory().valueOf(n); }
+    Integer variable(Integer receiver, int n) { return receiver.valueOf(n); }
+}
+"#;
+        let fx = fixture(src);
+        let fixes = unnecessary_boxing_fixes(&fx.db, fx.file().source);
+        let src: &str = fx.file().source.text(&fx.db);
+        let edits: Vec<_> = fixes
+            .iter()
+            .map(|(range, replacement)| {
+                (
+                    &src[usize::from(range.start())..usize::from(range.end())],
+                    replacement.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            edits,
+            vec![
+                ("Integer.valueOf(n)", "n"),
+                ("java.lang.Integer.valueOf(n)", "n"),
+            ]
+        );
+    }
+
+    #[test]
+    fn unboxing_fixes_remove_the_dot_even_with_trivia() {
+        let src = "class Main { int convert(Integer n) { return n . intValue(); } }";
+        let fx = fixture(src);
+        let fixes = unnecessary_boxing_fixes(&fx.db, fx.file().source);
+        assert_eq!(fixes.len(), 1);
+        let (range, replacement) = &fixes[0];
+        let mut edited = src.to_owned();
+        edited.replace_range(
+            usize::from(range.start())..usize::from(range.end()),
+            replacement,
+        );
+        assert_eq!(
+            edited,
+            "class Main { int convert(Integer n) { return n ; } }"
+        );
+    }
+}
