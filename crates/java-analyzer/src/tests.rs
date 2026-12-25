@@ -3872,6 +3872,89 @@ fn dependent_diagnostics_refresh_when_a_class_path_jar_changes() {
     client.shutdown();
 }
 
+/// The Maven repository can be outside the workspace, where client glob
+/// watchers do not report SNAPSHOT replacements. Refresh without client events.
+#[test]
+fn external_dependency_jar_refreshes_without_client_notification() {
+    if std::env::var_os("JAVA_HOME").is_none() {
+        return;
+    }
+    let config = "[[module]]\nname = \"app\"\nsources = [\"src\"]\nclasspath = [\"../repo/deps-SNAPSHOT.jar\"]\n";
+    let caller =
+        "package app; import api.Meta; class Caller { void run() { Meta.m(); } api.Added added; }";
+    let project = TempProject::new(&[
+        ("workspace/java-analyzer.toml", config),
+        ("workspace/src/app/Caller.java", caller),
+    ]);
+    let jar = project.path("repo/deps-SNAPSHOT.jar");
+    let caller_url = project.url("workspace/src/app/Caller.java");
+    for dynamic in [true, false] {
+        write_jar(&jar, &[("api/Meta.class", class_bytes("api/Meta"))]);
+        let mut client = Client::start_with_options(
+            &project.path("workspace"),
+            json!({
+                "textDocument": { "diagnostic": {} },
+                "workspace": {
+                    "semanticTokens": { "refreshSupport": true },
+                    "didChangeWatchedFiles": { "dynamicRegistration": dynamic },
+                }
+            }),
+            json!({ "downloadSources": false }),
+        );
+        client.open(&caller_url, caller);
+        client.wait_server_request("workspace/semanticTokens/refresh");
+        wait_pulled_unresolved(&mut client, &caller_url, 1);
+        wait_pulled(&mut client, &caller_url, "unresolved-type", 1);
+
+        let replacement = project.path("repo/deps-SNAPSHOT.jar.tmp");
+        write_jar(
+            &replacement,
+            &[
+                (
+                    "api/Meta.class",
+                    class_bytes_with_static_method("api/Meta", "m", "()V"),
+                ),
+                ("api/Added.class", class_bytes("api/Added")),
+            ],
+        );
+        std::fs::rename(&replacement, &jar).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let report = client.request_raw(
+                "textDocument/diagnostic",
+                json!({ "textDocument": { "uri": caller_url } }),
+            );
+            let errors = report["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|d| d["code"] == "unresolved-method" || d["code"] == "unresolved-type")
+                .count();
+            if errors == 0 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "external jar change was not detected (dynamic={dynamic}): {report}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let added = definition_target(&mut client, &caller_url, caller, "Added");
+        assert_ne!(added, caller_url);
+        assert!(std::fs::read_to_string(added.to_file_path().unwrap())
+            .unwrap()
+            .contains("class Added"));
+        // Replacing the same archive again must invalidate the new symbols too.
+        // This also exercises a direct overwrite, rather than a rename.
+        if dynamic {
+            write_jar(&jar, &[("api/Meta.class", class_bytes("api/Meta"))]);
+            wait_pulled_unresolved(&mut client, &caller_url, 1);
+            wait_pulled(&mut client, &caller_url, "unresolved-type", 1);
+        }
+        client.shutdown();
+    }
+}
+
 /// 依赖 jar 里带着 JDK 的类（`xml-apis` 里旧版的 `org.w3c.dom`、打进 jar 的 `java.util`）：
 /// 和 javac 一样用 JDK 的那一份，jar 里的遮不住它。
 #[test]
