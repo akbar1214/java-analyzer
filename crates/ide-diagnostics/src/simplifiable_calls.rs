@@ -11,7 +11,7 @@
 //! 每个改写都要求调用确实解析到了 JDK 里的那个方法。
 
 use base_db::Db;
-use hir::{class_header, InferenceResult, Ty};
+use hir::{class_header, InferenceResult, Resolution, Ty};
 use syntax::{
     ast::{self, AstNode},
     SyntaxKind, TextRange,
@@ -65,6 +65,25 @@ fn declaring_class(
     let arg_list = call.arg_list()?;
     let method = result.call_info(arg_list.syntax().text_range())?.chosen?;
     class_header(db, method.class).map(|d| d.binary_name.to_string())
+}
+
+/// A static call can be qualified by an expression. Java evaluates that
+/// expression even when its result is null; a replacement must not discard it.
+fn no_evaluated_static_receiver(result: &InferenceResult, call: &ast::MethodCall) -> bool {
+    let Some(receiver) = call.receiver() else {
+        return true;
+    };
+    let name = match receiver {
+        ast::Expr::NameExpr(n) => n.name_ref(),
+        ast::Expr::FieldAccess(a) => a.name_ref(),
+        _ => None,
+    };
+    name.is_some_and(|n| {
+        matches!(
+            result.resolution(n.syntax().text_range()),
+            Some(Resolution::Class(_))
+        )
+    })
 }
 
 fn class_name(db: &dyn Db, ty: Option<&Ty>) -> Option<String> {
@@ -175,13 +194,19 @@ fn any_match(
         call.name_ref()?.syntax().text_range(),
         DiagnosticCode::StreamApiChain,
         base_db::tr!(
-            "可以换成 `{replacement}()`",
-            "Can be replaced with `{replacement}()`"
+            "可换成 `{replacement}()`（需确认 null 处理和求值顺序）",
+            "Can be replaced with `{replacement}()` (review null handling and evaluation order)"
         ),
         if replacement == "anyMatch" {
-            base_db::trs!("换成 `anyMatch()`", "Replace with `anyMatch()`")
+            base_db::trs!(
+                "换成 `anyMatch()`（需确认行为）",
+                "Replace with `anyMatch()` (review behavior)"
+            )
         } else {
-            base_db::trs!("换成 `noneMatch()`", "Replace with `noneMatch()`")
+            base_db::trs!(
+                "换成 `noneMatch()`（需确认行为）",
+                "Replace with `noneMatch()` (review behavior)"
+            )
         },
         vec![(range, format!(".{replacement}({})", text_of(&predicate)))],
     ));
@@ -200,7 +225,11 @@ fn stream_for_each(
         return None;
     }
     let stream = receiver_call(call)?;
-    if name(&stream) != "stream" || !args(&stream).is_empty() {
+    if name(&stream) != "stream"
+        || !args(&stream).is_empty()
+        // A statically known custom override need not traverse the collection.
+        || declaring_class(db, result, &stream)? != "java/util/Collection"
+    {
         return None;
     }
     let collection = stream.receiver()?;
@@ -217,11 +246,11 @@ fn stream_for_each(
         stream.name_ref()?.syntax().text_range(),
         DiagnosticCode::StreamApiChain,
         base_db::trs!(
-            "`stream().forEach()` 可以直接写成 `forEach()`",
-            "`stream().forEach()` can be simplified to `forEach()`"
+            "`stream().forEach()` 可写成 `forEach()`（需确认自定义实现的行为）",
+            "`stream().forEach()` can be simplified to `forEach()` (review custom implementation behavior)"
         )
         .to_owned(),
-        base_db::trs!("去掉 `stream()`", "Remove `stream()`"),
+        base_db::trs!("去掉 `stream()`（需确认行为）", "Remove `stream()` (review behavior)"),
         vec![(range, String::new())],
     ));
     Some(())
@@ -242,10 +271,17 @@ fn arrays_stream(
         return None;
     }
     let [array] = args(&as_list).try_into().ok()?;
-    if !matches!(
-        result.type_of(array.syntax().text_range()),
-        Some(Ty::Array(_))
-    ) {
+    let Some(Ty::Array(element)) = result.type_of(array.syntax().text_range()) else {
+        return None;
+    };
+    // asList(int[]) produces a singleton List<int[]>, whereas stream(int[])
+    // produces an IntStream (and some primitive arrays have no overload).
+    // Explicit asList type arguments can also select a singleton vararg,
+    // e.g. Arrays.<String[]>asList(String[]). Do not erase that choice.
+    if matches!(element.as_ref(), Ty::Primitive(_))
+        || element.contains_unknown()
+        || as_list.type_arg_list().is_some()
+    {
         return None;
     }
     let qualifier = as_list.receiver()?;
@@ -323,7 +359,9 @@ fn collections_sort(
     call: &ast::MethodCall,
     out: &mut Vec<RedundancyFix>,
 ) -> Option<()> {
-    if declaring_class(db, result, call)? != "java/util/Collections" {
+    if declaring_class(db, result, call)? != "java/util/Collections"
+        || !no_evaluated_static_receiver(result, call)
+    {
         return None;
     }
     let list_args = args(call);
@@ -448,13 +486,16 @@ fn string_value_of(
     call: &ast::MethodCall,
     out: &mut Vec<RedundancyFix>,
 ) -> Option<()> {
-    if declaring_class(db, result, call)? != "java/lang/String" {
+    if declaring_class(db, result, call)? != "java/lang/String"
+        || !no_evaluated_static_receiver(result, call)
+    {
         return None;
     }
     let [arg] = args(call).try_into().ok()?;
     let arg_ty = result.type_of(arg.syntax().text_range())?;
-    // `String.valueOf(char[])` 拼的是内容，直接拼数组是它的地址
-    if matches!(arg_ty, Ty::Array(_)) || arg_ty.contains_unknown() {
+    // char[] is formatted by contents. A bare null selects the more
+    // specific char[] overload, which throws; concatenating null does not.
+    if matches!(arg_ty, Ty::Array(_) | Ty::Null) || arg_ty.contains_unknown() {
         return None;
     }
     let binary = ast::BinaryExpr::cast(call.syntax().parent()?)?;
