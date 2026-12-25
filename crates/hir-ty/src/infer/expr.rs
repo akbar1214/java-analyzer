@@ -6163,6 +6163,24 @@ impl InferCtx<'_> {
             if matches!(arg, Ty::Null) && param.is_primitive() {
                 return true;
             }
+            // Target typing a diamond may change type arguments, not its constructed class.
+            if matches!(
+                arg_exprs[idx],
+                ast::Expr::NewExpr(_) | ast::Expr::ParenExpr(_)
+            ) {
+                let erased;
+                let diamond_target = if candidate.raw {
+                    erased = param.erasure(db, self.platform);
+                    &erased
+                } else {
+                    param
+                };
+                if self.fixed_diamond_class_mismatch(arg, diamond_target, &arg_exprs[idx])
+                    && (candidate.raw || self.candidate_subst_certain(call_receiver, candidate.id))
+                {
+                    return true;
+                }
+            }
             // 泛型调用的结果（`List.of(x)`）在实参位置还会按形参调整类型实参，只有调整也救不
             // 回来时才算传不进
             let certain = self.type_is_certain(&arg_exprs[idx]);
@@ -6701,6 +6719,67 @@ impl InferCtx<'_> {
                 );
             }
         }
+    }
+
+    /// Diamond inference changes the type arguments of the class written in a
+    /// construction, never that class itself. A resolved construction cannot
+    /// adapt to an unrelated class, a primitive or an array target.
+    pub(super) fn fixed_diamond_class_mismatch(
+        &self,
+        from: &Ty,
+        to: &Ty,
+        expr: &ast::Expr,
+    ) -> bool {
+        if self.suppress_unresolved || self.extension_methods {
+            return false;
+        }
+        let Ty::Class(class, _) = from else {
+            return false;
+        };
+        let mut inner = expr.clone();
+        while let ast::Expr::ParenExpr(paren) = inner {
+            let Some(expr) = paren.expr() else {
+                return false;
+            };
+            inner = expr;
+        }
+        if !is_diamond_new_expr(&inner) {
+            return false;
+        }
+        let ast::Expr::NewExpr(new) = inner else {
+            return false;
+        };
+        if new.qualifier().is_some()
+            || !self.hierarchy_is_reliable(*class)
+            || hir_def::has_versioned_copy(self.db, *class)
+        {
+            return false;
+        }
+        let resolved = new.arg_list().is_some_and(|args| {
+            self.result
+                .calls
+                .get(&args.syntax().text_range())
+                .is_some_and(|info| {
+                    info.choice_certain
+                        && info.throws.is_some()
+                        && info.chosen.is_some_and(|method| method.class == *class)
+                })
+        });
+        if !resolved {
+            return false;
+        }
+        let target = match to {
+            Ty::Class(target, _)
+                if self.supertypes_are_certain(*target)
+                    && !hir_def::has_versioned_copy(self.db, *target) =>
+            {
+                Ty::class(*target)
+            }
+            Ty::Array(_) => return true,
+            Ty::Primitive(_) => to.clone(),
+            _ => return false,
+        };
+        !crate::subtype::is_assignable(self.db, self.platform, &Ty::class(*class), &target)
     }
 
     /// 表达式的类型不依赖目标类型：声明出来的类型、字面量、运算结果、数组创建、非泛型方法的调用。
