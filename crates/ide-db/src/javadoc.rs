@@ -521,6 +521,98 @@ mod tests {
     }
 
     #[test]
+    fn html_anchor_preserves_http_destination_and_label() {
+        let md = javadoc_to_markdown(
+            r#"/** Read <a href="https://example.org/guide">the guide</a>.
+              * And <A title="a > b" HREF='https://example.org/path(a)?x=1&amp;y=2'>a [label] &amp; code</A>.
+              * <a href=https://example.org/other><code>foo[0]</code> and <b>bold</b></a>.
+              * @see <a href="http://example.org/reference">reference</a>
+              */"#,
+        );
+        assert!(
+            md.contains("[the guide](<https://example.org/guide>)"),
+            "{md}"
+        );
+        assert!(
+            md.contains("[a \\[label\\] &amp; code](<https://example.org/path(a)?x=1&amp;y=2>)"),
+            "{md}"
+        );
+        assert!(
+            md.contains("[`foo[0]` and **bold**](<https://example.org/other>)"),
+            "{md}"
+        );
+        assert!(
+            md.contains("- [reference](<http://example.org/reference>)"),
+            "{md}"
+        );
+    }
+
+    #[test]
+    fn html_anchor_preserves_list_and_inline_whitespace() {
+        let before = render_html("<ul><li>One: the guide</li><li>Two: more</li></ul><p>Next</p>");
+        let after = render_html(
+            r#"<ul><li>One: <a href="https://example.org/guide">the guide</a></li><li>Two: more</li></ul><p>Next</p>"#,
+        );
+        assert_eq!(
+            after,
+            before.replace("the guide", "[the guide](<https://example.org/guide>)")
+        );
+        assert_eq!(
+            render_html(r#"a<a href="https://example.org/guide"> text </a>b"#),
+            "a[ text ](<https://example.org/guide>)b"
+        );
+        assert_eq!(
+            render_html(r#"!<a href="https://example.org/guide">guide</a>"#),
+            r"\![guide](<https://example.org/guide>)"
+        );
+        assert_eq!(
+            render_html("<a href='https://example.org/guide'>the\n guide</a>"),
+            "[the  guide](<https://example.org/guide>)"
+        );
+    }
+
+    #[test]
+    fn html_anchor_does_not_activate_unsafe_or_code_links() {
+        for doc in [
+            r#"/** <a href="javascript:alert(1)">unsafe</a> */"#,
+            r#"/** <a href="command:workbench.action.openSettings">unsafe</a> */"#,
+            r#"/** <a href="file:///tmp/file">local</a> */"#,
+            r#"/** <a href="relative.html">relative</a> */"#,
+            r#"/** <a data-href="https://example.org">not href</a> */"#,
+            r#"/** <a href="https://example.org/&gt;)(command:test)">unsafe</a> */"#,
+            r#"/** <a href="https://example.org/">unclosed */"#,
+            r#"/** <a href="https://example.org/"><p>block</p></a> */"#,
+            r#"/** {@code <a href="https://example.org/">example</a>} */"#,
+            r#"/** <pre><a href="https://example.org/">example</a></pre> */"#,
+            r#"/** <code><a href="https://example.org/">example</a></code> */"#,
+        ] {
+            let md = javadoc_to_markdown(doc);
+            assert!(!md.contains("](<"), "{doc}: {md}");
+        }
+    }
+
+    #[test]
+    fn html_anchor_preserves_entities_and_does_not_wrap_inherited_documentation() {
+        let md = render_html(
+            r#"<a href="https://example.org/?x=&amp;copy;"><code>a&amp;b</code> &amp;copy;</a>"#,
+        );
+        assert_eq!(
+            md,
+            "[`a&b` &amp;copy;](<https://example.org/?x=&amp;copy;>)"
+        );
+        let (description, _) = javadoc_inheriting(
+            r#"/** <a href="https://example.org/">{@inheritDoc}</a> */"#,
+            || "inherited paragraph".to_owned(),
+        );
+        assert_eq!(description, "inherited paragraph");
+        let (description, _) = javadoc_inheriting(
+            r#"/** <a href="https://example.org/{@inheritDoc}">label</a> */"#,
+            || "inherited paragraph".to_owned(),
+        );
+        assert_eq!(description, "label");
+    }
+
+    #[test]
     fn keeps_non_tag_angle_brackets() {
         let md = javadoc_to_markdown("/** a < b and List<String> */");
         assert!(md.contains("a < b"), "{md}");

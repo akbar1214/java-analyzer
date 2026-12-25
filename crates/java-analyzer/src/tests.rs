@@ -10727,3 +10727,44 @@ fn file_open_in_another_window_survives_unloading_its_project() {
     drop(other);
     daemon.join();
 }
+
+#[test]
+fn hover_preserves_external_javadoc_link_target() {
+    let source = r#"
+/**
+ * Read <a href="https://example.org/guide">the guide</a>.
+ * See {@link Widget} and {@link #refresh() reload}.
+ */
+public class Demo {
+    public void refresh() {}
+}
+class Widget {}
+"#;
+    let project = TempProject::new(&[("Demo.java", source)]);
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("Demo.java");
+    client.open(&url, source);
+    let hover = client.request_raw(
+        "textDocument/hover",
+        json!({
+            "textDocument": { "uri": url },
+            "position": position_of(source, "class Demo", 0, 7)
+        }),
+    );
+    assert_eq!(hover["contents"]["kind"], "markdown");
+    let markdown = hover["contents"]["value"].as_str().unwrap();
+    let links = client.request_raw(
+        "textDocument/documentLink",
+        json!({ "textDocument": { "uri": url } }),
+    );
+    assert_eq!(links[0]["target"], "https://example.org/guide");
+    client.shutdown();
+    assert!(
+        markdown.contains("Read [the guide](<https://example.org/guide>)."),
+        "{markdown}"
+    );
+    assert!(
+        markdown.contains("See `Widget` and `reload`."),
+        "{markdown}"
+    );
+}
