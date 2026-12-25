@@ -127,6 +127,9 @@ struct RawParent {
     artifact: String,
     version: String,
     relative_path: Option<String>,
+    /// Maven 4 may fill an omitted parent version from the local model,
+    /// including an interpolated CI-friendly version.
+    version_inferred: bool,
 }
 
 /// `<distributionManagement><relocation>`：构件已经搬到别的坐标，Maven 解析时改按新坐标找。
@@ -641,7 +644,7 @@ fn aggregated_module_roots(root: &Path, pom: &RawPom) -> Option<Vec<PathBuf>> {
         parent_pom = parent_pom.join("pom.xml");
     }
     let found = read_raw_pom(&parent_pom)
-        .filter(|aggregator| aggregator.artifact == parent.artifact)
+        .filter(|aggregator| local_parent_matches(parent, aggregator))
         .and_then(|aggregator| modules_besides(root, &parent_pom, &aggregator));
     if found.is_some() || parent.relative_path.is_some() {
         return found;
@@ -649,22 +652,59 @@ fn aggregated_module_roots(root: &Path, pom: &RawPom) -> Option<Vec<PathBuf>> {
     sibling_dirs(root).into_iter().find_map(|dir| {
         let path = dir.join("pom.xml");
         let aggregator = read_raw_pom(&path)?;
-        let group = aggregator
-            .group
-            .as_deref()
-            .or(aggregator.parent.as_ref().map(|p| p.group.as_str()));
-        let version = aggregator
-            .version
-            .as_deref()
-            .or(aggregator.parent.as_ref().map(|p| p.version.as_str()));
-        let matches = aggregator.artifact == parent.artifact
-            && group == Some(parent.group.as_str())
-            && (parent.version.is_empty() || version == Some(parent.version.as_str()));
-        if !matches {
+        if !local_parent_matches(parent, &aggregator) {
             return None;
         }
         modules_besides(root, &path, &aggregator)
     })
+}
+
+/// A relative path is only a hint. Maven checks the candidate's raw GAV
+/// (including group and version inherited from its own parent), and otherwise
+/// resolves the declared parent from the repository. Version ranges may match
+/// a local version, but a different literal version must not be used.
+fn local_parent_matches(parent: &RawParent, candidate: &RawPom) -> bool {
+    let Some((group, artifact, version)) = raw_pom_coordinates(candidate) else {
+        return false;
+    };
+    if group != parent.group || artifact != parent.artifact {
+        return false;
+    }
+    if parent.version.is_empty() || version == parent.version {
+        return true;
+    }
+    // Only a version filled in by Maven 4's local-parent inference is
+    // compared after interpolation. Maven 3 compares explicit raw versions,
+    // including literal CI-friendly expressions such as `${revision}`.
+    if parent.version_inferred && interpolated_local_version(candidate, version) == parent.version {
+        return true;
+    }
+    parse_range(&parent.version)
+        .is_some_and(|ranges| ranges.iter().any(|range| in_range(version, range)))
+}
+
+fn raw_pom_coordinates(pom: &RawPom) -> Option<(&str, &str, &str)> {
+    let group = pom
+        .group
+        .as_deref()
+        .or_else(|| pom.parent.as_ref().map(|parent| parent.group.as_str()))?;
+    let version = pom
+        .version
+        .as_deref()
+        .or_else(|| pom.parent.as_ref().map(|parent| parent.version.as_str()))?;
+    Some((group, &pom.artifact, version))
+}
+
+fn interpolated_local_version(pom: &RawPom, version: &str) -> String {
+    let mut properties: FxHashMap<String, String> = pom.properties.iter().cloned().collect();
+    USER_PROPERTIES.with(|user| {
+        properties.extend(
+            user.borrow()
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        )
+    });
+    interpolate(version, &properties)
 }
 
 /// `aggregator`（位于 `aggregator_pom`）的 `<modules>` 列出了 `root` 时，它聚合的其他模块目录。
@@ -738,17 +778,13 @@ fn infer_parent(pom_path: &Path, parent: &mut RawParent, depth: u32) {
         };
         let coordinates =
             read_raw_pom_at(&local, PomRole::Project, Some(depth + 1)).and_then(|found| {
-                let group = found
-                    .group
-                    .or_else(|| found.parent.as_ref().map(|p| p.group.clone()))?;
-                let version = found.version.or_else(|| found.parent.map(|p| p.version))?;
-                // CI 友好的版本号（`${revision}`）：Maven 4 补的是插值后的版本
-                let mut properties: FxHashMap<String, String> =
-                    found.properties.into_iter().collect();
-                USER_PROPERTIES.with(|user| {
-                    properties.extend(user.borrow().iter().map(|(k, v)| (k.clone(), v.clone())))
-                });
-                Some((group, found.artifact, interpolate(&version, &properties)))
+                let (group, artifact, version) = raw_pom_coordinates(&found)?;
+                // Maven 4 fills the interpolated CI-friendly version.
+                Some((
+                    group.to_owned(),
+                    artifact.to_owned(),
+                    interpolated_local_version(&found, version),
+                ))
             });
         LOCAL_PARENTS.with(|m| {
             if let Some(m) = m.borrow_mut().as_mut() {
@@ -765,6 +801,7 @@ fn infer_parent(pom_path: &Path, parent: &mut RawParent, depth: u32) {
         && fits(&parent.artifact, &artifact)
         && fits(&parent.version, &version)
     {
+        parent.version_inferred = parent.version.is_empty();
         parent.group = group;
         parent.artifact = artifact;
         parent.version = version;
@@ -842,6 +879,7 @@ fn parse_raw_pom(path: &Path, content: &str, role: PomRole, depth: Option<u32>) 
             artifact: text(parent, "artifactId").unwrap_or_default(),
             version: text(parent, "version").unwrap_or_default(),
             relative_path: parent.child("relativePath").map(|n| n.text.clone()),
+            version_inferred: false,
         };
         if let Some(depth) = depth {
             if parent.group.is_empty() || parent.artifact.is_empty() || parent.version.is_empty() {
@@ -2020,13 +2058,23 @@ impl Resolver {
                 .and_then(|(lower, upper)| lower.as_ref().or(upper.as_ref()))
                 .map_or_else(|| spec.to_owned(), |(v, _)| v.clone());
         }
+        self.local_range_version(group, artifact, &ranges, suffix)
+            .unwrap_or_else(|| spec.to_owned())
+    }
+
+    fn local_range_version(
+        &self,
+        group: &str,
+        artifact: &str,
+        ranges: &[(RangeBound, RangeBound)],
+        suffix: &str,
+    ) -> Option<String> {
         let in_range_versions: Vec<String> = self
             .local_versions(group, artifact)
             .into_iter()
             .filter(|v| ranges.iter().any(|range| in_range(v, range)))
             .collect();
         self.highest_installed(group, artifact, &in_range_versions, suffix)
-            .unwrap_or_else(|| spec.to_owned())
     }
 
     /// 元版本：`RELEASE` 是最新的正式版，`LATEST` 是最新的版本（含 SNAPSHOT）。先看本地仓库里
@@ -2296,7 +2344,7 @@ impl Resolver {
                 && local.is_file()
                 && self
                     .read_raw_pom_as(&local, PomRole::Project)
-                    .is_some_and(|candidate| candidate.artifact == p.artifact);
+                    .is_some_and(|candidate| local_parent_matches(p, &candidate));
             let path = if local_matches {
                 local
             } else {
@@ -2304,12 +2352,19 @@ impl Resolver {
                     group: p.group.clone(),
                     artifact: p.artifact.clone(),
                 });
+                // A version range that did not match the local parent
+                // still resolves against the repository, not the reactor.
+                let version = parse_range(&p.version)
+                    .and_then(|ranges| {
+                        self.local_range_version(&p.group, &p.artifact, &ranges, ".pom")
+                    })
+                    .unwrap_or_else(|| p.version.clone());
                 let (coord, version) = self.relocate(
                     &Coord {
                         group: p.group.clone(),
                         artifact: p.artifact.clone(),
                     },
-                    &p.version,
+                    &version,
                 );
                 self.repo_pom(&coord.group, &coord.artifact, &version)
             };
