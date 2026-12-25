@@ -1060,7 +1060,7 @@ fn known_type_names(db: &dyn Db, file: SourceFile) -> Arc<FxHashSet<String>> {
             let Some((last, qualifier)) = i.segments.split_last() else {
                 return true;
             };
-            let Some(class) = hir::resolve_qualified_class_visible(db, file, qualifier) else {
+            let Some(class) = hir::resolve_import_class_visible(db, file, qualifier) else {
                 return true;
             };
             hir::member_type(db, class, last).is_none_or(|member| {
@@ -1592,15 +1592,15 @@ fn import_diagnostics(
         // 能否解析
         // 只认这个文件看得到的类和包（模块依赖之外的、主代码里的测试类都不算）
         let resolved = if on_demand {
-            hir::resolve_qualified_class_visible(db, file, &segments).is_some()
+            hir::resolve_import_class_visible(db, file, &segments).is_some()
                 || (!is_static && hir::package_visible_from(db, file, &segments.join("/")))
         } else if is_static {
             // 只确认类存在；成员可能是继承来的或由注解处理器生成
             segments.len() >= 2
-                && hir::resolve_qualified_class_visible(db, file, &segments[..segments.len() - 1])
+                && hir::resolve_import_class_visible(db, file, &segments[..segments.len() - 1])
                     .is_some()
         } else {
-            hir::resolve_qualified_class_visible(db, file, &segments).is_some()
+            hir::resolve_import_class_visible(db, file, &segments).is_some()
                 || hir::class_in_replaced_jar(db, file, &segments)
         };
         if !resolved && !borrowed_import(db, file, &segments, is_static, on_demand) {
@@ -1622,9 +1622,9 @@ fn import_diagnostics(
         let imported_class = if on_demand {
             None
         } else if is_static {
-            hir::resolve_qualified_class_visible(db, file, &segments[..segments.len() - 1])
+            hir::resolve_import_class_visible(db, file, &segments[..segments.len() - 1])
         } else {
-            hir::resolve_qualified_class_visible(db, file, &segments)
+            hir::resolve_import_class_visible(db, file, &segments)
         };
         if imported_class
             .and_then(|class| hir::class_header(db, class))
@@ -1651,7 +1651,7 @@ fn import_diagnostics(
             } else {
                 &segments[..]
             };
-            let message = match hir::resolve_qualified_class_visible(db, file, class_segments) {
+            let message = match hir::resolve_import_class_visible(db, file, class_segments) {
                 Some(class) => access.check_class(db, graph, class),
                 None if on_demand && !is_static => access.check_package(graph, &segments.join("/")),
                 None => None,
@@ -1672,7 +1672,7 @@ fn import_diagnostics(
         // 按需导入（`Type.*`）没法逐个确认，不在这里检查。
         if is_static && !on_demand {
             if let Some(class) =
-                hir::resolve_qualified_class_visible(db, file, &segments[..segments.len() - 1])
+                hir::resolve_import_class_visible(db, file, &segments[..segments.len() - 1])
             {
                 static_import_member(
                     db,
@@ -7304,6 +7304,76 @@ class C {
                 .iter()
                 .any(|(code, _)| *code == DiagnosticCode::SyntaxError),
             "{diags:?}"
+        );
+    }
+
+    /// 无名包里的类和被 import 的包首段同名时，javac 仍按包路径解析 import（JLS 7.5.1）；
+    /// 不能把这个类当成前缀、把后面的段落当成它的成员。
+    #[test]
+    fn imports_resolve_when_an_unnamed_class_shadows_the_first_package_segment() {
+        let diags = check(
+            r####"
+//- /P11.java
+import P11.lib.Lib;
+import static P11.lib.Lib.build;
+import static P11.lib.Lib.LIMIT;
+
+class P11 {
+    Lib lib;
+    int limit = LIMIT;
+    java.util.List<String> xs = build(String.class);
+}
+//- /P11/lib/Lib.java
+package P11.lib;
+
+public class Lib {
+    public static final int LIMIT = 3;
+    public static java.util.List<String> build(String type) { return java.util.List.of(type); }
+}
+"####,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    /// javac 也拒绝的写法照常报：static on-demand 只能作用于类型，不能作用于包。
+    #[test]
+    fn static_on_demand_import_of_a_package_is_still_reported() {
+        let diags = check(
+            r####"
+//- /P11.java
+import static P11.lib.*;
+
+class P11 { int n = 1; }
+//- /P11/lib/Lib.java
+package P11.lib;
+
+public class Lib { public static final int LIMIT = 3; }
+"####,
+        );
+        assert_eq!(
+            diags,
+            vec![(DiagnosticCode::UnresolvedImport, "P11.lib".to_owned())]
+        );
+    }
+
+    /// 表达式里首段类型名仍遮住同名包（JLS 6.5.3），javac 也报错：不能把这条一起放行。
+    #[test]
+    fn expression_leading_type_still_shadows_the_same_named_package() {
+        let diags = check(
+            r####"
+//- /P11.java
+class P11 {
+    void m() { P11.lib.Lib.build("a"); }
+}
+//- /P11/lib/Lib.java
+package P11.lib;
+
+public class Lib { public static void build(String s) {} }
+"####,
+        );
+        assert_eq!(
+            diags,
+            vec![(DiagnosticCode::UnresolvedField, "lib".to_owned())]
         );
     }
 

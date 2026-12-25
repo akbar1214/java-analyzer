@@ -349,14 +349,14 @@ fn resolve_in_file(db: &dyn Db, file: SourceFile, name: &str) -> Option<ClassId>
         if import.segments.last().is_some_and(|last| last == name) {
             let found = if import.is_static {
                 let (_, qualifier) = import.segments.split_last()?;
-                resolve_qualified_class_visible(db, file, qualifier)
+                resolve_import_class_visible(db, file, qualifier)
                     .and_then(|c| member_type(db, c, name))
                     // 静态导入只带进静态成员类型；非静态成员类型要靠外层实例
                     .filter(|found| {
                         class_header(db, *found).is_none_or(|data| data.flags.is_static())
                     })
             } else {
-                resolve_qualified_class_visible(db, file, &import.segments)
+                resolve_import_class_visible(db, file, &import.segments)
             };
             if found.is_some() {
                 return found;
@@ -409,7 +409,7 @@ pub fn on_demand_import_candidates(db: &dyn Db, file: SourceFile, name: &str) ->
         // `import a.b.Outer.*` / `import static a.b.Outer.*` 都能带进成员类型。
         // 和 javac 一致：非静态的只带进 `Outer` 自己声明的，静态的还包括继承来的。
         let found = found.or_else(|| {
-            resolve_qualified_class_visible(db, file, &import.segments).and_then(|outer| {
+            resolve_import_class_visible(db, file, &import.segments).and_then(|outer| {
                 if import.is_static {
                     member_type(db, outer, name)
                 } else {
@@ -453,7 +453,20 @@ pub fn resolve_qualified_class_visible(
     file: SourceFile,
     segments: &[Name],
 ) -> Option<ClassId> {
-    resolve_qualified_class_with(db, segments, |binary_name| {
+    resolve_qualified_class_with(db, segments, false, |binary_name| {
+        lookup_class_from(db, Some(file), binary_name)
+    })
+}
+
+/// 按包路径解析一条 import 里的完全限定名：前面的段落是包名，最后一段才是类型名。
+/// javac 解析 import 时只看包，不管无名包里有没有和首段同名的类（JLS 7.5）；类型名遮住包名
+/// 的规则只适用于表达式，这里不适用。
+pub fn resolve_import_class_visible(
+    db: &dyn Db,
+    file: SourceFile,
+    segments: &[Name],
+) -> Option<ClassId> {
+    resolve_qualified_class_with(db, segments, true, |binary_name| {
         lookup_class_from(db, Some(file), binary_name)
     })
 }
@@ -464,7 +477,7 @@ pub fn resolve_qualified_class(
     platform: Platform,
     segments: &[Name],
 ) -> Option<ClassId> {
-    resolve_qualified_class_with(db, segments, |binary_name| {
+    resolve_qualified_class_with(db, segments, false, |binary_name| {
         lookup_class(db, platform, binary_name)
     })
 }
@@ -484,9 +497,14 @@ pub fn resolve_qualified_class_from(
 
 /// 同 [`resolve_qualified_class`]，只是最外层的类用 `lookup` 按二进制名查找：
 /// 找不到时把更长的前缀当包名继续找。
+///
+/// `import_path`：某个前缀解析成类、但后面的段落不是它的成员类型时，`true` 继续把更长的前缀
+/// 当包名找（import 的解析和 javac 一致，无名包里的同名类不挡住包路径）；`false` 直接失败
+/// （表达式里类型遮住包，第一段定了类型就不再看包）。
 fn resolve_qualified_class_with(
     db: &dyn Db,
     segments: &[Name],
+    import_path: bool,
     lookup: impl Fn(&str) -> Option<ClassId>,
 ) -> Option<ClassId> {
     for class_pos in 0..segments.len() {
@@ -496,10 +514,22 @@ fn resolve_qualified_class_with(
         }
         binary_name.push_str(&segments[class_pos]);
         if let Some(mut class) = lookup(&binary_name) {
+            let mut resolved = true;
             for nested in &segments[class_pos + 1..] {
-                class = member_type(db, class, nested)?;
+                match member_type(db, class, nested) {
+                    Some(member) => class = member,
+                    None => {
+                        resolved = false;
+                        break;
+                    }
+                }
             }
-            return Some(class);
+            if resolved {
+                return Some(class);
+            }
+            if !import_path {
+                return None;
+            }
         }
     }
     None
