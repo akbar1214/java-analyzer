@@ -4486,6 +4486,13 @@ class Main {
     void f(String s, int[] a) {
         int b[] = a;
         String t = s.toString();
+        String u = new String("x");
+        boolean same = u == "x";
+        String v = new String(s);
+        String q = "p=" + s.toString();
+        String r = new String("fixed").toString();
+        int size = new String(s + t).length();
+        int literalLength = "text".toString().length();
         new RuntimeException("x");
         System.out.println(b.length + t);
     }
@@ -4497,7 +4504,17 @@ class Main {
     assert_eq!(fix.kind, crate::AssistKind::FixAll);
     let text = apply_change(&fx, &fix.change).remove(0).1;
     assert!(text.contains("int[] b = a;"), "{text}");
-    assert!(text.contains("String t = s;"), "{text}");
+    for retained in [
+        "String t = s.toString();",
+        "String u = new String(\"x\");",
+        "String v = new String(s);",
+        "String q = \"p=\" + s.toString();",
+        "String r = new String(\"fixed\");",
+        "int size = (s + t).length();",
+        "int literalLength = \"text\".length();",
+    ] {
+        assert!(text.contains(retained), "missing {retained} in {text}");
+    }
     // 会改变行为的修复（补上 throw）不在其中
     assert!(
         text.contains("        new RuntimeException(\"x\");"),
