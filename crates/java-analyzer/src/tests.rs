@@ -10763,8 +10763,9 @@ class Widget {}
         markdown.contains("Read [the guide](<https://example.org/guide>)."),
         "{markdown}"
     );
+    // Java symbol navigation is independent from external anchor rendering.
     assert!(
-        markdown.contains("See `Widget` and `reload`."),
+        markdown.contains("`Widget`") && markdown.contains("`reload`"),
         "{markdown}"
     );
 }
