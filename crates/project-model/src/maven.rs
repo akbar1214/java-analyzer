@@ -3224,6 +3224,7 @@ fn output_dirs(eff: &Effective) -> Vec<SourceRoot> {
 
 /// reactor 级的 `mvn` 让每个模块把依赖列表写到这里（相对模块目录）。
 const DEPENDENCY_LIST_FILE: &str = "target/java-analyzer-dependencies.txt";
+const DEPENDENCY_CLASSPATH_FILE: &str = "target/java-analyzer-classpath.txt";
 
 /// `mvn dependency:list` 列出的一个依赖。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3306,8 +3307,14 @@ fn reactor_dependency_lists(
     let root_dir = root_pom.parent().unwrap_or(Path::new("."));
     remove_dependency_lists(module_dirs);
     // `-fae`：一个模块失败了也接着算其他模块
+    let mut command = dependency_list_command(root_dir, root_pom, "-fae", setup);
+    // Only this caller consumes the lists. The combined resolution probe
+    // deliberately keeps its original dependency:list-only invocation.
+    command
+        .arg("dependency:build-classpath")
+        .arg(format!("-Dmdep.outputFile={DEPENDENCY_CLASSPATH_FILE}"));
     run_maven(
-        &mut dependency_list_command(root_dir, root_pom, "-fae", setup),
+        &mut command,
         "本地仓库里还缺构件，让 Maven 解析各模块的依赖",
     );
     read_dependency_lists(module_dirs)
@@ -3316,6 +3323,7 @@ fn reactor_dependency_lists(
 fn remove_dependency_lists(module_dirs: &[PathBuf]) {
     for dir in module_dirs {
         let _ = std::fs::remove_file(dir.join(DEPENDENCY_LIST_FILE));
+        let _ = std::fs::remove_file(dir.join(DEPENDENCY_CLASSPATH_FILE));
     }
 }
 
@@ -3341,15 +3349,56 @@ fn dependency_list_command(
     command
 }
 
+/// Older dependency-plugin versions collect `dependency:list` artifacts in a
+/// HashSet, so the printed order can differ from Maven's compile classpath.
+/// Keep the mediated coordinates/scopes from the list, but use the actual
+/// build-classpath order when the two outputs identify the same unique files.
+fn order_dependency_list(listed: &mut [ListedDependency], classpath: &str) {
+    let paths: Vec<_> = std::env::split_paths(classpath.trim_end_matches(['\r', '\n'])).collect();
+    if paths.len() != listed.len() {
+        return;
+    }
+    let normalize = |path: &Path| crate::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut ranks = FxHashMap::default();
+    for (index, path) in paths.iter().enumerate() {
+        if ranks.insert(normalize(path), index).is_some() {
+            return;
+        }
+    }
+    let mut ordered = Vec::with_capacity(listed.len());
+    for dep in listed.iter() {
+        let Some(rank) = dep
+            .file
+            .as_deref()
+            .and_then(|path| ranks.remove(&normalize(path)))
+        else {
+            // Missing, filtered or ambiguous artifacts: don't invent an order.
+            return;
+        };
+        ordered.push((rank, dep.clone()));
+    }
+    ordered.sort_unstable_by_key(|(rank, _)| *rank);
+    for (dep, (_, sorted)) in listed.iter_mut().zip(ordered) {
+        *dep = sorted;
+    }
+}
+
 fn read_dependency_lists(module_dirs: &[PathBuf]) -> DependencyLists {
     let mut result = FxHashMap::default();
     for dir in module_dirs {
         let file = dir.join(DEPENDENCY_LIST_FILE);
+        let classpath_file = dir.join(DEPENDENCY_CLASSPATH_FILE);
+        let classpath = std::fs::read_to_string(&classpath_file).ok();
+        let _ = std::fs::remove_file(&classpath_file);
         let Ok(content) = std::fs::read_to_string(&file) else {
             continue;
         };
         let _ = std::fs::remove_file(&file);
-        result.insert(dir.clone(), parse_dependency_list(&content));
+        let mut listed = parse_dependency_list(&content);
+        if let Some(classpath) = classpath {
+            order_dependency_list(&mut listed, &classpath);
+        }
+        result.insert(dir.clone(), listed);
     }
     result
 }
@@ -6705,6 +6754,7 @@ mod tests {
                 let name = name.to_string_lossy().into_owned();
                 let (name, (lists, output)) = if text.contains("<artifactId>list</artifactId>") {
                     assert!(args.contains(&"-fn".to_owned()));
+                    assert!(!args.contains(&"dependency:build-classpath".to_owned()));
                     let modules = text.matches("<module>").count();
                     for module in text.split("<module>").skip(1) {
                         let module = module.split("</module>").next().unwrap();
@@ -6714,6 +6764,10 @@ mod tests {
                     let at = if in_mvn { " in .mvn" } else { "" };
                     (format!("combined {modules}{at}"), combined.clone())
                 } else {
+                    assert!(args.contains(&"dependency:build-classpath".to_owned()));
+                    assert!(
+                        args.contains(&format!("-Dmdep.outputFile={DEPENDENCY_CLASSPATH_FILE}"))
+                    );
                     let answer = alone.iter().find(|(root, _)| *root == name);
                     let answer = answer.map(|(_, answer)| answer.clone());
                     (name, answer.unwrap_or_default())
