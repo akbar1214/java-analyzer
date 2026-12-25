@@ -19137,6 +19137,51 @@ class Main {
         assert_eq!(mismatches, ["takeStrings"], "{diags:?}");
     }
 
+    #[test]
+    fn fixed_generic_return_classes_do_not_adapt_to_unrelated_formals() {
+        let diags = check(
+            r#"
+import java.util.*;
+class Main {
+    static <T> List<T> values() { return null; }
+    static <T> Set<T> set() { return null; }
+    static <T> T any() { return null; }
+    static <T> List<T> overloaded(T value) { return null; }
+    static <T> T overloaded(String value) { return null; }
+    static void number(Number n) {}
+    static void text(String n) {}
+    static void list(List<String> n) {}
+    static void collection(Collection<Integer> n) {}
+    static class Raw<T extends Number> { void receive(T item) {} }
+    void f(Raw raw) {
+        number(List.of());
+        text(values());
+        list(set());
+        text((values()));
+        raw.receive(List.of());
+
+        list(values());
+        collection(set());
+        list(List.of());
+        number(any());
+        text(overloaded(""));
+        raw.receive(any());
+    }
+}
+"#,
+        );
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::ArgumentMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            mismatches,
+            ["number", "text", "list", "text", "receive"],
+            "{diags:?}"
+        );
+    }
+
     /// 跨包引用包私有的顶层类 / 成员类型，以及不满足访问规则的 protected 成员类型（#308）。
     /// javac 在 import 行和每次使用处都报错；这里只在使用处报。
     #[test]
