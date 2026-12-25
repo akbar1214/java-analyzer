@@ -287,15 +287,228 @@ fn decode_html_entities(text: &str) -> String {
         .replace("&amp;", "&")
 }
 
+// Find the end of an HTML tag without treating a quoted '>' as the end.
+fn quoted_tag_end(text: &str) -> Option<usize> {
+    let mut quote = None;
+    for (offset, ch) in text.char_indices() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            }
+        } else if matches!(ch, '\'' | '"') {
+            quote = Some(ch);
+        } else if ch == '>' {
+            return Some(offset);
+        }
+    }
+    None
+}
+
+fn anchor_open(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.get(1).is_some_and(|c| c.eq_ignore_ascii_case(&b'a'))
+        && bytes
+            .get(2)
+            .is_some_and(|c| c.is_ascii_whitespace() || matches!(c, b'>' | b'/'))
+}
+
+// Parse attribute names (not substrings such as data-href), with the usual
+// quoted and unquoted HTML values.
+fn anchor_href(tag: &str) -> Option<&str> {
+    let mut rest = tag.get(1..)?.trim_start();
+    while !rest.is_empty() {
+        let end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '=' | '/'))
+            .unwrap_or(rest.len());
+        if end == 0 {
+            return None;
+        }
+        let name = &rest[..end];
+        rest = rest[end..].trim_start();
+        let Some(after_eq) = rest.strip_prefix('=') else {
+            if name.eq_ignore_ascii_case("href") {
+                return None;
+            }
+            continue;
+        };
+        rest = after_eq.trim_start();
+        let value;
+        if let Some(q) = rest.chars().next().filter(|c| matches!(c, '\'' | '"')) {
+            let after = &rest[1..];
+            let end = after.find(q)?;
+            value = &after[..end];
+            rest = after[end + 1..].trim_start();
+        } else {
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            value = &rest[..end];
+            rest = rest[end..].trim_start();
+        }
+        if name.eq_ignore_ascii_case("href") {
+            return Some(value);
+        }
+    }
+    None
+}
+
+// A hover is rendered from untrusted project/library documentation. Keep
+// only explicit web URLs and reject characters that could break a Markdown
+// destination. Do not turn relative, command, file or script URLs into links.
+fn web_destination(raw: &str) -> Option<String> {
+    let decoded = decode_html_entities(raw);
+    let href = decoded.trim();
+    let (scheme, rest) = href.split_once("://")?;
+    if href.contains(INHERIT_DOC)
+        || !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        || rest.split(['/', '?', '#']).next()?.is_empty()
+        || href.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '\\' | '\'' | '"')
+        })
+    {
+        return None;
+    }
+    Some(href.to_owned())
+}
+
+// Only convert an inline anchor with a matching end tag. Keep the existing
+// fallback for malformed/nested anchors and block content (which cannot be
+// wrapped in a Markdown link without disturbing paragraph/list structure).
+fn anchor_contents(mut rest: &str) -> Option<(&str, usize)> {
+    let all = rest;
+    while let Some(start) = rest.find('<') {
+        let tail = &rest[start..];
+        let name_end = tail[1..]
+            .find(|c: char| c.is_whitespace() || c == '>')
+            .map_or(tail.len(), |end| end + 1);
+        let name = tail[1..name_end].trim_end_matches('/');
+        if name.is_empty()
+            || !name
+                .trim_start_matches('/')
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric())
+        {
+            rest = &tail[1..];
+            continue;
+        }
+        let end = quoted_tag_end(tail)?;
+        if name.eq_ignore_ascii_case("/a") && tail[2..end].trim().eq_ignore_ascii_case("a") {
+            let label_end = all.len() - tail.len();
+            return Some((&all[..label_end], label_end + end + 1));
+        }
+        let inline = [
+            "b", "strong", "i", "em", "code", "tt", "span", "sub", "sup", "kbd", "var", "samp",
+            "s", "u",
+        ];
+        if !inline
+            .iter()
+            .any(|allowed| name.trim_start_matches('/').eq_ignore_ascii_case(allowed))
+        {
+            return None;
+        }
+        rest = &tail[end + 1..];
+    }
+    None
+}
+
+// Backtick runs introduced by inline Javadoc code tags (or already in the
+// text) delimit Markdown code spans, where we must not introduce links.
+fn escaped_at(bytes: &[u8], offset: usize) -> bool {
+    !bytes[..offset]
+        .iter()
+        .rev()
+        .take_while(|&&b| b == b'\\')
+        .count()
+        .is_multiple_of(2)
+}
+
+fn advance_code_span(text: &str, active: &mut Option<usize>) {
+    let bytes = text.as_bytes();
+    let mut cursor = 0;
+    while let Some(next) = text[cursor..].find('`') {
+        let start = cursor + next;
+        let len = bytes[start..].iter().take_while(|&&b| b == b'`').count();
+        if *active == Some(len) {
+            *active = None;
+        } else if active.is_none() && !escaped_at(bytes, start) {
+            *active = Some(len);
+        }
+        cursor = start + len;
+    }
+}
+
+fn escape_link_label(label: &str) -> Option<String> {
+    let mut out = String::with_capacity(label.len());
+    let mut active = None;
+    let mut cursor = 0;
+    while cursor < label.len() {
+        let rest = &label[cursor..];
+        let ch = rest.chars().next().unwrap();
+        if ch == '`' {
+            let len = rest.bytes().take_while(|&b| b == b'`').count();
+            if active == Some(len) {
+                active = None;
+            } else if active.is_none() && !escaped_at(label.as_bytes(), cursor) {
+                active = Some(len);
+            }
+            out.push_str(&rest[..len]);
+            cursor += len;
+        } else {
+            if active.is_none() && ch == '&' {
+                out.push_str("&amp;");
+            } else {
+                if active.is_none() && matches!(ch, '\\' | '[' | ']' | '<' | '>') {
+                    out.push('\\');
+                }
+                out.push(ch);
+            }
+            cursor += ch.len_utf8();
+        }
+    }
+    active.is_none().then_some(out)
+}
+
+fn render_anchor(tag: &str, after_tag: &str) -> Option<(String, usize)> {
+    let href = web_destination(anchor_href(tag)?)?;
+    let (raw_label, consumed) = anchor_contents(after_tag)?;
+    if raw_label.contains(INHERIT_DOC) {
+        return None;
+    }
+    // Use the same renderer for existing inline formatting. Nested anchors
+    // have already been ruled out by anchor_contents.
+    let label = render_html_impl(raw_label, false);
+    if label.trim().is_empty() || label.contains("\n\n") {
+        return None;
+    }
+    let label = escape_link_label(&label.replace('\n', " "))?;
+    let href = href.replace('&', "&amp;");
+    let link = format!("[{label}](<{href}>)");
+    // render_html decodes entities on the whole result at the end; the label
+    // and href have already been decoded once. Keep their ampersands intact.
+    Some((link.replace('&', "&amp;"), consumed))
+}
+
 /// 把常见的 HTML 标签换成 Markdown，其余标签直接去掉。
 fn render_html(text: &str) -> String {
+    render_html_impl(text, true)
+}
+
+fn render_html_impl(text: &str, allow_anchors: bool) -> String {
+    let allow_anchors = allow_anchors && (text.contains("<a") || text.contains("<A"));
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     let mut in_pre = false;
+    let mut html_code = 0usize;
+    let mut code_span = None;
     while let Some(start) = rest.find('<') {
-        let Some(len) = rest[start..].find('>') else {
-            break;
+        let tail = &rest[start..];
+        let len = if allow_anchors && anchor_open(tail) {
+            quoted_tag_end(tail).or_else(|| tail.find('>'))
+        } else {
+            tail.find('>')
         };
+        let Some(len) = len else { break };
+        if allow_anchors && !in_pre && html_code == 0 {
+            advance_code_span(&rest[..start], &mut code_span);
+        }
         let tag = &rest[start + 1..start + len];
         let name = tag
             .trim_start_matches('/')
@@ -329,7 +542,28 @@ fn render_html(text: &str) -> String {
                 }
                 out.push_str("```\n");
             }
-            ("code" | "tt", _) if !in_pre => out.push('`'),
+            ("code" | "tt", _) if !in_pre => {
+                if closing {
+                    html_code = html_code.saturating_sub(1);
+                } else {
+                    html_code += 1;
+                }
+                out.push('`');
+            }
+            ("a", false) if allow_anchors && !in_pre && html_code == 0 && code_span.is_none() => {
+                if let Some((link, consumed)) = render_anchor(tag, after_tag) {
+                    // A literal '!' immediately before a link must not become
+                    // Markdown image syntax and trigger an image fetch.
+                    if out.ends_with('!') && !escaped_at(out.as_bytes(), out.len() - 1) {
+                        out.insert(out.len() - 1, '\\');
+                    } else if escaped_at(out.as_bytes(), out.len()) {
+                        out.push('\\');
+                    }
+                    out.push_str(&link);
+                    rest = &after_tag[consumed..];
+                    continue;
+                }
+            }
             ("b" | "strong", _) => out.push_str("**"),
             ("i" | "em", _) => out.push('*'),
             ("li", false) => out.push_str("\n- "),
