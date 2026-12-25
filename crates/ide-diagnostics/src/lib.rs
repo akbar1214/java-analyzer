@@ -21199,6 +21199,50 @@ public enum OrderStatus {
     }
 
     #[test]
+    fn method_refs_use_erased_raw_sam_descriptor() {
+        let diags = check(
+            r#"
+import java.util.List;
+import java.util.function.Function;
+
+interface Bounded<T extends Number> { int take(T value); }
+interface Nested<T> { int take(List<T> value); }
+interface Inherited<T> extends Function<String, Integer> {}
+class Example {
+    static int number(Number n) { return 0; }
+    static int integer(Integer n) { return 0; }
+    static int list(List<String> xs) { return 0; }
+    static int arrayList(java.util.ArrayList xs) { return 0; }
+    Function bad = String::length;
+    Function good = Object::toString;
+    Function<String, Integer> parameterized = String::length;
+    Bounded goodBound = Example::number;
+    Bounded badBound = Example::integer;
+    Nested goodNested = Example::list;
+    Nested badNested = Example::arrayList;
+    Inherited badInherited = String::length;
+    Function badArray = String[]::new;
+}
+"#,
+        );
+        let errors: Vec<_> = diags
+            .into_iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text)
+            .collect();
+        assert_eq!(
+            errors,
+            [
+                "String::length",
+                "Example::integer",
+                "Example::arrayList",
+                "String::length",
+                "String[]::new"
+            ]
+        );
+    }
+
+    #[test]
     fn method_ref_overload_selects_compatible_varargs_over_incompatible_fixed() {
         let diags = check(
             r#"
