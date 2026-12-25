@@ -521,6 +521,31 @@ mod tests {
     }
 
     #[test]
+    fn inline_code_keeps_generic_types_and_literal_html() {
+        assert_eq!(
+            javadoc_to_markdown("/** Use {@code List<String>} or {@code Map<K,V>}. */"),
+            "Use `List<String>` or `Map<K,V>`."
+        );
+        assert_eq!(
+            javadoc_to_markdown("/** Literal {@literal <b>text</b>} and {@code &lt;}. */"),
+            "Literal `<b>text</b>` and `&lt;`."
+        );
+        assert_eq!(
+            javadoc_to_markdown("/** <b>Bold</b>, <code>&lt;b&gt;</code> and {@code <b>}. */"),
+            "**Bold**, `<b>` and `<b>`."
+        );
+    }
+
+    #[test]
+    fn inline_code_uses_a_delimiter_longer_than_embedded_backticks() {
+        assert_eq!(
+            javadoc_to_markdown("/** {@code a`b} and {@code `edge`}. */"),
+            "``a`b`` and `` `edge` ``."
+        );
+        assert_eq!(javadoc_to_markdown("/// {@code a`b}"), "``a`b``");
+    }
+
+    #[test]
     fn keeps_non_tag_angle_brackets() {
         let md = javadoc_to_markdown("/** a < b and List<String> */");
         assert!(md.contains("a < b"), "{md}");
