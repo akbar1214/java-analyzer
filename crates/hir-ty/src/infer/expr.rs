@@ -25,8 +25,8 @@ use crate::{
         InheritedField, MethodCandidate,
     },
     method_resolution::{
-        certainly_violates_bounds, explicit_type_args_within_bounds, mentions_type_param,
-        resolve_call, Arg, Call, Inference,
+        certainly_violates_bounds, effective_sig, explicit_type_args_within_bounds,
+        mentions_type_param, resolve_call, Arg, Call, Inference,
     },
     subtype::{binary_numeric_promotion, is_subtype, lub, primitive_widens},
     ty::{Subst, Ty, Wildcard},
@@ -3805,6 +3805,88 @@ impl InferCtx<'_> {
         Ty::Class(inner, args.into())
     }
 
+    // For an explicitly typed instance, type arguments are stored in order:
+    // the class's own arguments, then its enclosing classes' arguments.
+    // Stop at a static member, which does not inherit a raw enclosing type.
+    fn raw_member_type(&self, ty: &Ty) -> bool {
+        let db = self.db;
+        let Ty::Class(mut class, args) = ty else {
+            return false;
+        };
+        let mut offset = 0;
+        loop {
+            let Some(header) = class_header(db, class) else {
+                return false;
+            };
+            offset += header.type_params.len();
+            if args.len() < offset {
+                return true;
+            }
+            if !crate::lower::is_inner_member(db, class) || is_local_class(db, class) {
+                return false;
+            }
+            let Some(outer) = hir_def::outer_class(db, class) else {
+                return false;
+            };
+            class = outer;
+        }
+    }
+
+    // A non-static member of a raw outer class is also raw (JLS 4.8).
+    // Confirm the enclosing receiver's actual type: a lexical this type
+    // may omit its outer arguments even though the declaration is generic.
+    fn raw_constructor_target(&self, class: ClassId, class_ty: &Ty, args: &ast::ArgList) -> bool {
+        let db = self.db;
+        if class_header(db, class).is_some_and(|h| class_ty.type_args().len() < h.type_params.len())
+        {
+            return true;
+        }
+        if !crate::lower::is_inner_member(db, class) || is_local_class(db, class) {
+            return false;
+        }
+        let Some(outer) = hir_def::outer_class(db, class) else {
+            return false;
+        };
+        let project =
+            |site: &Ty| crate::subtype::find_super_keeping_raw(db, self.platform, site, outer);
+        if let Some(qualifier) = args
+            .syntax()
+            .parent()
+            .and_then(ast::NewExpr::cast)
+            .and_then(|new| new.qualifier())
+        {
+            return self
+                .result
+                .expr_types
+                .get(&qualifier.syntax().text_range())
+                .and_then(project)
+                .is_some_and(|ty| self.raw_member_type(&ty));
+        }
+        // Inherited inner class: a subclass may inherit a raw outer's
+        // member even though it is not itself a generic class.
+        for mut site_ty in self
+            .frames
+            .iter()
+            .rev()
+            .map(|f| f.this_ty.clone())
+            .chain(std::iter::once(this_ty(db, self.class)))
+        {
+            while let Some(site) = site_ty.as_class() {
+                if crate::subtype::same_class(db, site, outer) {
+                    return false;
+                }
+                if let Some(projected) = project(&site_ty) {
+                    return self.raw_member_type(&projected);
+                }
+                let Some(enclosing) = hir_def::outer_class(db, site) else {
+                    break;
+                };
+                site_ty = this_ty(db, enclosing);
+            }
+        }
+        false
+    }
+
     /// 构造器调用（`new`、`this(...)`、`super(...)`、枚举常量）。返回被构造对象的类型。
     /// `via_subclass`：经由 `super(...)` 或匿名类的实例创建表达式调用（见
     /// [`crate::members::is_constructor_accessible`]）。
@@ -3831,12 +3913,18 @@ impl InferCtx<'_> {
         };
 
         // 显式写出的构造器类型实参（`new <T> C(..)`）：决议时用它固定构造器的类型参数
-        let explicit_type_args: Vec<Ty> = args
+        let mut explicit_type_args: Vec<Ty> = args
             .syntax()
             .parent()
             .and_then(|p| p.children().find_map(ast::TypeArgList::cast))
             .map(|list| list.args().map(|t| self.lower_ty(&t)).collect())
             .unwrap_or_default();
+        // A constructor of a raw class has an erased signature (JLS 4.8).
+        // Explicit constructor type arguments do not constrain that member.
+        let raw_constructor = !diamond && self.raw_constructor_target(class, class_ty, args);
+        if raw_constructor {
+            explicit_type_args.clear();
+        }
         // 菱形构造在调用上下文里是多态表达式：目标类型能定下它自己的类型实参时
         // （`Box<Number> b = id(new Box<>(1))`），用目标类型覆盖由构造器实参推出的绑定，
         // 让类型实参和目标类型一起定下来。先按实参推断、检查完再覆盖，保留真正不兼容的诊断。
@@ -3874,7 +3962,13 @@ impl InferCtx<'_> {
         let candidates = if is_interface {
             Vec::new()
         } else {
-            constructors(db, class, &subst)
+            let mut candidates = constructors(db, class, &subst);
+            if raw_constructor {
+                for candidate in &mut candidates {
+                    candidate.raw = true;
+                }
+            }
+            candidates
         };
         if candidates.is_empty() {
             self.infer_args_untargeted(args);
@@ -5933,7 +6027,7 @@ impl InferCtx<'_> {
         }
         let sigs: Vec<_> = candidates
             .iter()
-            .map(|candidate| (candidate, method_sig(db, candidate.id)))
+            .map(|candidate| (candidate, effective_sig(db, self.platform, candidate)))
             .collect();
         // 每个候选要么参数个数对不上，要么按实参推出的类型参数确定违反了上界。菱形构造的
         // 类型实参要和形参一起推断（`new TreeSet<>(cmp)` 传给 `T extends Collection<String>`
@@ -6029,6 +6123,57 @@ impl InferCtx<'_> {
         subst
     }
 
+    // Explicit witnesses already fix the method's type parameters. Their
+    // declared bounds can reject a candidate even with no value arguments,
+    // null arguments, or varargs. Unknown or capture-dependent bounds must
+    // not turn an incomplete inference result into a definitive diagnostic.
+    fn explicit_call_type_args_reject(
+        &self,
+        candidate: &MethodCandidate,
+        sig: &crate::lower::MethodSig,
+        explicit: &[Ty],
+    ) -> bool {
+        if explicit.is_empty() || candidate.raw || sig.n_type_params == 0 {
+            return false;
+        }
+        if explicit.len() != sig.n_type_params as usize {
+            return true;
+        }
+        let db = self.db;
+        let owner = GenericOwner::Method(candidate.id);
+        let mut subst = Subst::empty();
+        for (idx, ty) in explicit.iter().enumerate() {
+            subst.insert(
+                TypeParamId {
+                    owner,
+                    idx: idx as u32,
+                },
+                ty.clone(),
+            );
+        }
+        let certain = |ty: &Ty| {
+            !ty.contains_unknown()
+                && !mentions_type_param(ty)
+                && !super::contains_wildcard(ty)
+                && self.ty_hierarchy_reliable(ty)
+        };
+        explicit.iter().enumerate().any(|(idx, arg)| {
+            certain(arg)
+                && type_param_bounds(
+                    db,
+                    TypeParamId {
+                        owner,
+                        idx: idx as u32,
+                    },
+                )
+                .iter()
+                .any(|bound| {
+                    let bound = bound.subst(&candidate.subst).subst(&subst);
+                    certain(&bound) && !is_subtype(db, self.platform, arg, &bound)
+                })
+        })
+    }
+
     /// 候选确定不接受这组实参：参数个数对不上，或者有一个实参确定传不进对应的形参。一般只看擦除
     /// 后的类，类型实参（包括通配符和方法自己的类型参数）不影响结论（`addAll("x")` 对
     /// `Collection<? extends E>`）；实参和形参的类型都确定时按带类型实参的子类型判断
@@ -6043,6 +6188,14 @@ impl InferCtx<'_> {
         explicit_type_args: &[Ty],
     ) -> bool {
         let db = self.db;
+        if self.explicit_call_type_args_reject(candidate, sig, explicit_type_args) {
+            return true;
+        }
+        let explicit_type_args = if candidate.raw {
+            &[]
+        } else {
+            explicit_type_args
+        };
         let fixed = if sig.varargs {
             if args.len() + 1 < sig.params.len() {
                 return true;
@@ -6055,7 +6208,11 @@ impl InferCtx<'_> {
         };
         // 显式写出的类型实参（`Expl.<String>self(1)`）：形参先按它们代换，再检查实参。
         // 不代换时 `T` 还是类型变量，`int` 传不传得进去看不出来
-        let mut explicit_subst = self.explicit_arg_subst(candidate, sig, arg_exprs);
+        let mut explicit_subst = if candidate.raw {
+            Subst::empty()
+        } else {
+            self.explicit_arg_subst(candidate, sig, arg_exprs)
+        };
         // 构造器的显式类型实参（`new <String>C(1)`）不在 MethodCall 上，单独代换进形参
         if explicit_subst.is_empty() && explicit_type_args.len() == sig.n_type_params as usize {
             let owner = GenericOwner::Method(candidate.id);
@@ -6172,7 +6329,7 @@ impl InferCtx<'_> {
                 && self.call_result_is_certain(&arg_exprs[idx]);
             let generic = !self.suppress_unresolved
                 && !self.inference_overlaps_scope(&[owner])
-                && self.candidate_subst_certain(call_receiver, candidate.id)
+                && (candidate.raw || self.candidate_subst_certain(call_receiver, candidate.id))
                 && (certain || poly)
                 && self.certainly_incompatible_inferring(arg, param, &inferred)
                 && (!poly
@@ -6430,7 +6587,7 @@ impl InferCtx<'_> {
             .iter()
             .filter(|candidate| candidate.id != chosen)
             .all(|candidate| {
-                let sig = method_sig(self.db, candidate.id);
+                let sig = effective_sig(self.db, self.platform, candidate);
                 self.candidate_rejects(candidate, &sig, &args, &arg_exprs, call_receiver, &[])
             })
     }
