@@ -14240,6 +14240,55 @@ class Use {
             .collect()
     }
 
+    #[test]
+    fn wildcard_class_bounds_check_intersections_and_lower_bounds() {
+        let diags = type_diags(check(
+            r#"
+class Root {}
+class Other {}
+final class Closed extends Root {}
+interface Marker {}
+interface G<T> {}
+interface A extends G<Root> {}
+interface B extends G<Other> {}
+
+class Box<T extends Root> {}
+class ClosedBox<T extends Closed> {}
+class IBox<T extends A> {}
+class GBox<T extends G<? extends Root>> {}
+class Pair<T, U extends T> {}
+class Use {
+    Box<? extends Other> wrongUpper;
+    Box<? super Other> wrongLower;
+    Box<? extends Marker> legalIntersection;
+    ClosedBox<? extends Marker> wrongFinal;
+    IBox<? extends B> wrongSharedGeneric;
+    GBox<? extends G<? extends Other>> wrongNested;
+    GBox<? extends G<? super Closed>> legalOverlap;
+    GBox<? super G<?>> wrongAnyLower;
+    Pair<Root, ? super Other> wrongDependent;
+    Pair<? super Root, ? super Closed> legalCapture;
+}
+"#,
+        ));
+        let mut actual = diags;
+        actual.sort_by(|a, b| a.1.cmp(&b.1));
+        let mut expected = [
+            "? extends Other",
+            "? super Other",
+            "? extends Marker",
+            "? extends B",
+            "? extends G<? extends Other>",
+            "? super G<?>",
+            "? super Other",
+        ]
+        .into_iter()
+        .map(|text| (DiagnosticCode::TypeArgOutOfBounds, text.to_owned()))
+        .collect::<Vec<_>>();
+        expected.sort_by(|a, b| a.1.cmp(&b.1));
+        assert_eq!(actual, expected);
+    }
+
     /// `fx` 里文本恰好是 `needle` 的第一个表达式的类型（显示成 `List<Proc>` 这样）。
     fn expr_types_at(fx: &test_fixture::Fixture, needles: &[&str]) -> Vec<String> {
         let file = fx.file().source;
