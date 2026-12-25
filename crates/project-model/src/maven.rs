@@ -8300,6 +8300,108 @@ The following files have been resolved:\n\
     }
 
     #[test]
+    fn dependency_list_uses_maven_classpath_order_for_shadowed_classes() {
+        let dir = temp_dir("listed-classpath");
+        let repo = dir.join("repo");
+        install(&repo, "external", "");
+        let root = reactor(&dir, &dep("absent", ""));
+        write(
+            &dir.join("core/pom.xml"),
+            &pom("g", "core", &dep("external", "")),
+        );
+        let mut poms = Vec::new();
+        collect_reactor(&root, &mut poms);
+        let core = dir.join("core/target/classes");
+        let external = repo.join("g/external/1/external-1.jar");
+        let resolved = dir.join("elsewhere/absent-2.jar");
+        write(&resolved, "");
+        std::fs::create_dir_all(&core).unwrap();
+        let app_dir = dir.join("app");
+        let listing = format!(
+            "g:external:jar:1:compile:{}\ng:absent:jar:2:runtime:{}\ng:core:jar:1:compile:{}\n",
+            external.display(),
+            resolved.display(),
+            core.display(),
+        );
+        write(&app_dir.join(DEPENDENCY_LIST_FILE), &listing);
+        let classpath = std::env::join_paths([&core, &external, &resolved]).unwrap();
+        let classpath_file = app_dir.join("target/java-analyzer-classpath.txt");
+        write(&classpath_file, classpath.to_str().unwrap());
+        let lists = read_dependency_lists(std::slice::from_ref(&app_dir));
+        let (import, _) = import_once(&poms, &repo, Some(&lists));
+        let app = import.modules.iter().find(|m| m.name == "app").unwrap();
+        let deps: Vec<_> = app
+            .dependencies
+            .iter()
+            .map(|d| {
+                let name = match d.target {
+                    DependencyTarget::Module(id) => import.modules[id.0 as usize].name.clone(),
+                    DependencyTarget::Library(id) => import.libraries[id.0 as usize].name.clone(),
+                    other => panic!("unexpected {other:?}"),
+                };
+                (name, d.scope)
+            })
+            .collect();
+        assert_eq!(
+            deps,
+            [
+                ("core".to_owned(), Scope::Compile),
+                ("g:external:1".to_owned(), Scope::Compile),
+                ("g:absent:2".to_owned(), Scope::Runtime),
+            ]
+        );
+        assert!(!classpath_file.exists());
+        assert!(!app_dir.join(DEPENDENCY_LIST_FILE).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dependency_list_keeps_unmatched_artifacts_and_falls_back_without_classpath() {
+        let dir = temp_dir("listed-partial-classpath");
+        let a = dir.join("first.jar");
+        let b = dir.join("second.jar");
+        let c = dir.join("unknown.jar");
+        let listing = format!(
+            "g:b:jar:1:compile:{}\ng:c:jar:2:runtime:{}\ng:a:jar:3:test:{}\n",
+            b.display(),
+            c.display(),
+            a.display(),
+        );
+        let expected = parse_dependency_list(&listing);
+        let list_file = dir.join(DEPENDENCY_LIST_FILE);
+        let cp_file = dir.join("target/java-analyzer-classpath.txt");
+        write(&list_file, &listing);
+        let classpath = std::env::join_paths([&a, &b]).unwrap();
+        write(&cp_file, classpath.to_str().unwrap());
+        let lists = read_dependency_lists(std::slice::from_ref(&dir));
+        // An incomplete classpath is not enough to infer the relative order
+        // reliably. The existing dependency:list fallback must stay intact.
+        assert_eq!(lists[&dir], expected);
+        assert!(!cp_file.exists());
+        write(&list_file, &listing);
+        assert_eq!(
+            read_dependency_lists(std::slice::from_ref(&dir))[&dir],
+            expected
+        );
+        // Duplicated paths are ambiguous even if both outputs have equal lengths.
+        write(&list_file, &listing);
+        let duplicate = std::env::join_paths([&a, &a, &b]).unwrap();
+        write(&cp_file, duplicate.to_str().unwrap());
+        assert_eq!(
+            read_dependency_lists(std::slice::from_ref(&dir))[&dir],
+            expected
+        );
+        // A stale classpath must not survive a failed Maven run or an absent listing.
+        write(&cp_file, duplicate.to_str().unwrap());
+        remove_dependency_lists(std::slice::from_ref(&dir));
+        assert!(!cp_file.exists());
+        write(&cp_file, duplicate.to_str().unwrap());
+        assert!(read_dependency_lists(std::slice::from_ref(&dir)).is_empty());
+        assert!(!cp_file.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn dependency_list_from_maven_replaces_static_resolution() {
         let dir = temp_dir("listed");
         let repo = dir.join("repo");
