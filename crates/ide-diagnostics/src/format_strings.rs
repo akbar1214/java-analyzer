@@ -53,8 +53,8 @@ fn parse_format(format: &str) -> Parsed {
         }
         if i < chars.len() && chars[i] == '$' && i > digits_start {
             let n: String = chars[digits_start..i].iter().collect();
-            match n.parse::<usize>() {
-                Ok(n) if n > 0 => explicit = Some(n - 1),
+            match n.parse::<i32>() {
+                Ok(n) if n > 0 => explicit = Some((n - 1) as usize),
                 _ => return Parsed::Malformed,
             }
             i += 1;
@@ -93,7 +93,12 @@ fn parse_format(format: &str) -> Parsed {
         }
         if conversion == 't' || conversion == 'T' {
             // 日期时间还要一个后缀字符
-            if i >= chars.len() {
+            // Formatter accepts only the specified date/time suffixes (case-sensitive).
+            const DATE_TIME_SUFFIXES: &str = "HIklMSLNpzZsQBbhAaCYyjmdeRTrDFc";
+            if !chars
+                .get(i)
+                .is_some_and(|c| DATE_TIME_SUFFIXES.contains(*c))
+            {
                 return Parsed::Malformed;
             }
             i += 1;
@@ -163,17 +168,25 @@ fn mismatch(db: &dyn Db, conversion: char, ty: &Ty) -> bool {
         other => other.unboxed(db),
     };
     let is_string = is_class(db, ty, "java/lang/String");
+    let character = unboxed == Some(PrimitiveType::Char);
+    let long = unboxed == Some(PrimitiveType::Long);
+    let big_integer = is_class(db, ty, "java/math/BigInteger");
+    let big_decimal = is_class(db, ty, "java/math/BigDecimal");
     let integral = matches!(
         unboxed,
         Some(PrimitiveType::Byte | PrimitiveType::Short | PrimitiveType::Int | PrimitiveType::Long)
-    ) || is_class(db, ty, "java/math/BigInteger");
-    let floating = matches!(unboxed, Some(PrimitiveType::Float | PrimitiveType::Double))
-        || is_class(db, ty, "java/math/BigDecimal");
+    ) || big_integer;
+    let floating =
+        matches!(unboxed, Some(PrimitiveType::Float | PrimitiveType::Double)) || big_decimal;
     let boolean = unboxed == Some(PrimitiveType::Boolean);
     match conversion {
-        'd' | 'o' | 'x' | 'X' => is_string || boolean || floating,
-        'e' | 'E' | 'f' | 'g' | 'G' | 'a' | 'A' => is_string || boolean || integral,
-        'c' | 'C' => is_string || boolean || floating,
+        'd' | 'o' | 'x' | 'X' => is_string || boolean || floating || character,
+        'e' | 'E' | 'f' | 'g' | 'G' => is_string || boolean || integral || character,
+        'a' | 'A' => is_string || boolean || integral || character || big_decimal,
+        'c' | 'C' => is_string || boolean || floating || long || big_integer,
+        // Long is the only supported primitive/wrapper for date/time conversions.
+        // Other reference types may implement TemporalAccessor, so remain conservative.
+        't' | 'T' => is_string || unboxed.is_some_and(|p| p != PrimitiveType::Long),
         _ => false,
     }
 }
@@ -307,6 +320,73 @@ mod tests {
             Parsed::Ok(specs) => specs.into_iter().map(|s| s.index).collect(),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn rejects_invalid_date_suffix_and_out_of_range_argument_index() {
+        assert_eq!(parse_format("%tq"), Parsed::Malformed);
+        assert_eq!(parse_format("%T0"), Parsed::Malformed);
+        assert_eq!(parse_format("%2147483648$s"), Parsed::Malformed);
+        assert_eq!(indices("%tY %<tm %tQ %Tc"), vec![0, 0, 1, 2]);
+        assert_eq!(indices("%2147483647$s"), vec![2147483646]);
+    }
+
+    #[test]
+    fn detects_formatter_incompatible_char_long_and_big_number_types() {
+        let fx = test_fixture::fixture(
+            r#"
+//- /Main.java
+class Main {
+    void run(char ch, Character boxed, long lng, Long boxedLong,
+             java.math.BigInteger bigInt, java.math.BigDecimal bigDec, int small) {
+        String.format("%d", ch);
+        String.format("%x", boxed);
+        String.format("%f", ch);
+        String.format("%c", lng);
+        String.format("%C", boxedLong);
+        String.format("%c", bigInt);
+        String.format("%a", bigDec);
+        String.format("%tY", small);
+        String.format("%tY", "text");
+        String.format("%c", ch);
+        String.format("%c", 65);
+        String.format("%d", bigInt);
+        String.format("%f", bigDec);
+        String.format("%a", 1.0);
+        String.format("%tQ", lng);
+        String.format("%tY", (Object) null);
+    }
+}
+//- /java/math/BigInteger.java
+package java.math;
+public class BigInteger {}
+//- /java/math/BigDecimal.java
+package java.math;
+public class BigDecimal {}
+"#,
+        );
+        let file = fx.file_by_path("/Main.java").source;
+        let source = file.text(&fx.db);
+        let diags = crate::diagnostics(&fx.db, file, &crate::DiagnosticsConfig::default());
+        let bad: Vec<_> = diags
+            .iter()
+            .filter(|diag| diag.code == DiagnosticCode::MalformedFormatString)
+            .map(|diag| &source[usize::from(diag.range.start())..usize::from(diag.range.end())])
+            .collect();
+        assert_eq!(
+            bad,
+            [
+                "ch",
+                "boxed",
+                "ch",
+                "lng",
+                "boxedLong",
+                "bigInt",
+                "bigDec",
+                "small",
+                "\"text\""
+            ]
+        );
     }
 
     #[test]
