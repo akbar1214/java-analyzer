@@ -7,7 +7,7 @@
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::Context;
@@ -70,6 +70,7 @@ pub enum Task {
         snapshot: library_snapshot::Snapshot,
         graph: Arc<ProjectGraph>,
         class_path: Arc<base_db::ClassPaths>,
+        archive_stamps: ArchiveStamps,
         fingerprint: u64,
         path_changed: u32,
         missing: Vec<String>,
@@ -77,9 +78,68 @@ pub enum Task {
     },
 }
 
+/// Only stat the archives already on the class path. Watching entire external
+/// Maven/Gradle repositories (or registering thousands of native watches) is
+/// unnecessary, and client watchers are usually limited to the workspace.
+type ArchiveStamps = FxHashMap<PathBuf, Option<(u64, SystemTime)>>;
+
+fn archive_stamp(path: &Path) -> Option<(u64, SystemTime)> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    Some((meta.len(), meta.modified().ok()?))
+}
+
+fn archive_stamps(graph: &ProjectGraph) -> ArchiveStamps {
+    graph
+        .libraries
+        .iter()
+        .filter(|lib| !lib.jar.is_dir())
+        .map(|lib| (lib.jar.clone(), archive_stamp(&lib.jar)))
+        .collect()
+}
+
+/// The sender is the lifetime of the polling thread. Polling uses full
+/// timestamp precision and length, like the classfile index cache, and opens
+/// no archive handles (important when Maven renames a SNAPSHOT on Windows).
+fn watch_archives(mut stamps: ArchiveStamps, tx: Sender<Task>) -> Option<Sender<()>> {
+    if stamps.is_empty() {
+        return None;
+    }
+    let (stop, stopped) = crossbeam_channel::bounded::<()>(0);
+    match std::thread::Builder::new()
+        .name("ja-archive-watch".to_owned())
+        .spawn(move || {
+            while matches!(
+                stopped.recv_timeout(Duration::from_secs(2)),
+                Err(crossbeam_channel::RecvTimeoutError::Timeout)
+            ) {
+                let mut changed = Vec::new();
+                for (path, previous) in &mut stamps {
+                    let current = archive_stamp(path);
+                    if current != *previous {
+                        *previous = current;
+                        changed.push(path.clone());
+                    }
+                }
+                if !changed.is_empty() && tx.send(Task::FilesChanged(changed)).is_err() {
+                    return;
+                }
+            }
+        }) {
+        Ok(_) => Some(stop),
+        Err(err) => {
+            tracing::warn!("无法启动依赖包监听: {err}");
+            None
+        }
+    }
+}
+
 pub struct ProjectLoad {
     pub project: LoadedProject,
     pub class_path: base_db::ClassPaths,
+    archive_stamps: ArchiveStamps,
     pub files: Vec<LoadedFile>,
     /// Spring 配置文件
     pub configs: Vec<LoadedFile>,
@@ -95,6 +155,8 @@ pub struct Snapshot {
     pub config: Arc<Config>,
     pub lang: base_db::Lang,
     pub vfs: Arc<RwLock<Vfs>>,
+    /// 编辑器里打开着的文件：文本是客户端的，开头的 BOM 占一列（见 [`Doc::on_disk`]）
+    pub open_files: Vec<FileId>,
     pub libraries: Arc<LibraryFiles>,
     pub semantic_tokens: Arc<proto::SemanticTokensCache>,
     pub signatures: Arc<RwLock<Signatures>>,
@@ -137,11 +199,42 @@ impl Snapshot {
             "文件不在数据库里",
             "The file is not in the database"
         ))?;
-        Ok(Doc {
+        let doc = Doc {
             text,
             index,
             encoding: self.config.encoding,
+        };
+        if !doc.text.starts_with('\u{feff}') || self.open_files.contains(&file_id) {
+            return Ok(doc);
+        }
+        let path = {
+            let vfs = self.vfs.read().unwrap_or_else(|e| e.into_inner());
+            vfs.file_path(file_id).to_path_buf()
+        };
+        // 其他编码（如 GB18030）解出来的 U+FEFF，客户端不一定去掉：照旧占一列
+        let java = path.extension() == Some("java".as_ref());
+        Ok(if java && vfs::starts_with_utf8_bom(&path) {
+            doc.on_disk()
+        } else {
+            doc
         })
+    }
+
+    /// 物化出来的库源码，按磁盘上的内容。
+    pub fn library_doc(&self, path: &Path) -> anyhow::Result<Doc> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| base_db::tr!("读取 {}", "Reading {}", path.display()))?;
+        let doc = Doc::new(Arc::from(text), self.config.encoding);
+        let vfs = self.vfs.read().unwrap_or_else(|e| e.into_inner());
+        let file_id = vfs.file_id(path);
+        drop(vfs);
+        if let Some(file_id) = file_id.filter(|id| self.open_files.contains(id)) {
+            let text = self.analysis.file_text(file_id)?;
+            if text.is_some_and(|text| text.starts_with('\u{feff}')) {
+                return Ok(doc);
+            }
+        }
+        Ok(doc.on_disk())
     }
 }
 
@@ -294,6 +387,7 @@ pub struct GlobalState {
     release_replaced_at: Option<Instant>,
     /// 客户端不支持动态注册文件监听时的兜底监听器
     watcher: Option<notify::RecommendedWatcher>,
+    archive_watcher: Option<Sender<()>>,
     /// 打开时为空、等工程导入完再填初始内容的 `.java` 文件，以及打开它的客户端
     /// （初始内容模板/applyEdit 能力按该客户端的配置来）
     pending_skeletons: Vec<(PathBuf, ClientId)>,
@@ -371,6 +465,7 @@ impl GlobalState {
             class_path_refresh_at: None,
             release_replaced_at: None,
             watcher: None,
+            archive_watcher: None,
             pending_skeletons: Vec::new(),
             skeleton_done: Default::default(),
             source_downloads: Vec::new(),
@@ -418,6 +513,7 @@ impl GlobalState {
             config: self.config.clone(),
             lang: base_db::lang(),
             vfs: self.vfs.clone(),
+            open_files: self.open_files.keys().copied().collect(),
             libraries: self.libraries.clone(),
             semantic_tokens: self.semantic_tokens.clone(),
             signatures: self.signatures.clone(),
@@ -633,6 +729,7 @@ impl GlobalState {
             return;
         }
         self.watcher = None;
+        self.archive_watcher = None;
         for root in roots {
             if !self.unload_roots.contains(&root) {
                 self.unload_roots.push(root);
@@ -1627,6 +1724,7 @@ impl GlobalState {
             let plan = self.class_path.plan().clone();
             self.pool.spawn(Tier::Background, move || {
                 base_db::set_lang(lang);
+                let archive_stamps = archive_stamps(&graph);
                 let class_path = Arc::new(project_model::build_class_paths(&graph, &plan));
                 let managed = library_snapshot::managed_library_ids(&graph, &snapshot);
                 let fingerprint = class_path.fingerprint_of(&managed);
@@ -1637,6 +1735,7 @@ impl GlobalState {
                     snapshot,
                     graph: Arc::new(graph),
                     class_path,
+                    archive_stamps,
                     fingerprint,
                     path_changed,
                     missing,
@@ -1951,15 +2050,19 @@ impl GlobalState {
     /// 类文件的读取本身会按包的时间戳重新打开，但 `ClassData` 等按类缓存的查询和文件的诊断
     /// 不会知道依赖包变了。把新的类路径写进输入，依赖它的查询才会重新执行。
     fn reload_class_path(&mut self) {
-        // 工程正在导入：它结束时会把新的类路径写进来
+        // A change may arrive after the import thread already indexed the
+        // archive. Defer the refresh, rather than dropping the event.
         if self.loading {
+            self.class_path_refresh_at = Some(Instant::now() + Duration::from_secs(2));
             return;
         }
+        let archive_stamps = archive_stamps(&self.project);
         let class_path = Arc::new(project_model::build_class_paths(
             &self.project,
             self.class_path.plan(),
         ));
         self.class_path = class_path.clone();
+        self.archive_watcher = watch_archives(archive_stamps, self.task_tx.clone());
         // 物化过的库源码桩来自旧的类，重新打开时再生成
         self.libraries.clear();
         self.host.apply_change(Change {
@@ -2388,6 +2491,7 @@ impl GlobalState {
             .spawn(move || {
                 base_db::set_lang(load_lang);
                 let project = project_model::load_window_projects(&windows, &options);
+                let archive_stamps = archive_stamps(&project.graph);
                 let class_path =
                     project_model::build_class_paths(&project.graph, &project.platforms);
                 let encodings = vfs::SourceEncodings::new(project.graph.source_root_encodings())
@@ -2410,6 +2514,7 @@ impl GlobalState {
                 let _ = tx.send(Task::ProjectLoaded(Box::new(ProjectLoad {
                     project,
                     class_path,
+                    archive_stamps,
                     files,
                     configs,
                     fallback_encoding,
@@ -2592,6 +2697,7 @@ impl GlobalState {
         let ProjectLoad {
             project,
             class_path,
+            mut archive_stamps,
             files,
             configs,
             fallback_encoding,
@@ -2622,6 +2728,7 @@ impl GlobalState {
             self.class_path = Arc::new(class_path);
             self.managed_fingerprint = None;
         } else {
+            archive_stamps = self::archive_stamps(&self.project);
             self.class_path = Arc::new(project_model::build_class_paths(
                 &self.project,
                 class_path.plan(),
@@ -2791,6 +2898,7 @@ impl GlobalState {
             self.reload_requested = false;
             self.start_project_load();
         }
+        self.archive_watcher = watch_archives(archive_stamps, self.task_tx.clone());
         self.start_fallback_watcher();
         self.start_priming();
         self.refresh_client();
@@ -2926,6 +3034,7 @@ impl GlobalState {
                 snapshot,
                 graph,
                 class_path,
+                archive_stamps,
                 fingerprint,
                 path_changed,
                 missing,
@@ -2962,6 +3071,7 @@ impl GlobalState {
                     self.managed_fingerprint = Some(fingerprint);
                     self.project = graph;
                     self.class_path = class_path;
+                    self.archive_watcher = watch_archives(archive_stamps, self.task_tx.clone());
                     self.libraries.clear();
                     let (kinds, files, opened, resources) = self.after_class_path_replaced();
                     self.host.apply_change(Change {

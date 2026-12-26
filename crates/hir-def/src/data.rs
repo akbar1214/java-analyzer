@@ -269,6 +269,11 @@ impl Modifiers {
     pub const LOMBOK_BUILDER: u32 = 1 << 26;
     /// 类：成员上有 Lombok 注解，它生成的方法没有合成（`@WithBy`、方法和记录组件上的 `@Delegate` 等）
     pub const LOMBOK_UNMODELED_METHODS: u32 = 1 << 27;
+    /// 类：Lombok 往类里加哪些成员都是确定的，方法的名字也是。和 `LOMBOK_KNOWN_CONSTRUCTORS` 互不包含：
+    /// 影响方法的写法和影响构造器的不一样（见 `lombok_constructors`）
+    pub const LOMBOK_KNOWN_MEMBERS: u32 = 1 << 28;
+    /// 构建器类：Lombok 往里加的方法全都合成了，名字也都是确定的
+    pub const LOMBOK_KNOWN_BUILDER: u32 = 1 << 29;
 
     /// `flags` 里的所有位是否都已置位。
     pub fn contains(self, flags: u32) -> bool {
@@ -812,6 +817,8 @@ pub struct LocalClass {
     pub owner: Option<u32>,
     /// 类型声明节点；匿名类是它的 `CLASS_BODY`
     pub decl: DeclIdx,
+    /// 声明它的块（或 `case` 分支）结束处的声明下标：声明下标界限大于它的位置已经在块外
+    pub scope_end: DeclIdx,
 }
 
 impl ItemTree {

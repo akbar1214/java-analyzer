@@ -4,6 +4,8 @@
 //! 合成构造器时（[`crate::lombok`]）注解只按简单名匹配，参数和配置也有没建模的。这里反过来，只承认
 //! 完全认得的写法，有一处不认得就当作不确定。清单按 Lombok 1.18.46 的行为核对过。
 //!
+//! 构建器和带构建器的类有哪些成员也用同样的办法确定（[`Known::Members`]，按 1.18.48 核对）。
+//!
 //! [`Modifiers::LOMBOK_KNOWN_CONSTRUCTORS`]: crate::data::Modifiers::LOMBOK_KNOWN_CONSTRUCTORS
 
 use std::cell::OnceCell;
@@ -16,6 +18,15 @@ use syntax::{
 };
 
 use crate::{data::Import, lombok::config_key};
+
+/// 要确定的是 Lombok 往类里加的哪些成员。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Known {
+    /// 有哪些构造器、各有几个形参
+    Constructors,
+    /// 全部成员，包括方法叫什么（字段的访问器除外，它们还受 `lombok.accessors.*` 影响）
+    Members,
+}
 
 /// 生成构造器的注解。
 const CONSTRUCTORS: &[&str] = &[
@@ -57,6 +68,50 @@ const ON_FIELD: &[&str] = &[
     "lombok.EqualsAndHashCode.Include",
     "jakarta.validation.constraints.NotNull",
     "javax.validation.constraints.NotNull",
+];
+
+/// 类上、字段上和方法上不影响构造器的其他注解，只用于 [`Known::Constructors`]。
+const ON_CLASS_FOR_COUNT: &[&str] = &["lombok.experimental.Accessors"];
+const ON_FIELD_FOR_COUNT: &[&str] = &[
+    "lombok.experimental.Accessors",
+    "org.springframework.beans.factory.annotation.Value",
+];
+const ON_METHOD_FOR_COUNT: &[&str] = &[
+    "lombok.SneakyThrows",
+    "lombok.Synchronized",
+    "lombok.experimental.Tolerate",
+];
+
+/// 可以用按需导入带进来的字段注解。
+const ON_DEMAND: &[&str] = &[
+    "jakarta/validation/constraints/NotNull",
+    "javax/validation/constraints/NotNull",
+    "org/springframework/beans/factory/annotation/Value",
+];
+
+/// Lombok 当作 `@NonNull` 的 `@NotNull` 所在的包（1.18.20 到 1.18.48 的都算）。
+const NOT_NULL_PACKAGES: &[&str] = &[
+    "com/google/firebase/database/annotations",
+    "com/sun/istack",
+    "com/sun/istack/internal",
+    "com/unboundid/util",
+    "org/codehaus/commons/nullanalysis",
+    "org/jetbrains/annotations",
+];
+
+/// 只用于 [`Known::Members`]。类上另外认得的注解：这些生成构建器。
+const SUPER_BUILDER: &[&str] = &["lombok.SuperBuilder", "lombok.experimental.SuperBuilder"];
+/// 同上，这些不加成员。
+const ON_CLASS_WITH_BUILDER: &[&str] = &[
+    "lombok.experimental.FieldDefaults",
+    "lombok.extern.jackson.Jacksonized",
+];
+
+/// 同上，字段上另外认得的注解。
+const ON_FIELD_WITH_BUILDER: &[&str] = &[
+    "lombok.Builder.Default",
+    "lombok.Builder.ObtainVia",
+    "lombok.Singular",
 ];
 
 /// Lombok 的注解的简单名（嵌套的也算）。叫这些名字而不在上面的清单里的注解都算不认得，
@@ -164,8 +219,12 @@ pub(crate) fn config_is_harmless(text: &str) -> bool {
 }
 
 fn is_lombok_name(name: &str) -> bool {
+    LOMBOK_NAMES.contains(&name) || is_non_null_name(name)
+}
+
+fn is_non_null_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    LOMBOK_NAMES.contains(&name) || lower.contains("nonnull") || lower.contains("notnull")
+    lower.contains("nonnull") || lower.contains("notnull")
 }
 
 /// 可能影响构造器的注解：名字的第一段或最后一段和 Lombok 的（或者某个非空注解）一样。合成时把 `$`
@@ -183,6 +242,8 @@ fn matters(segments: &[SmolStr]) -> bool {
 /// 一个文件的 import，按带进来的简单名找。每个文件只整理一次，没有相关的注解时不整理。
 pub(crate) struct Imports<'a> {
     all: &'a [Import],
+    /// 文件的包，用 `/` 分隔
+    package: &'a str,
     by_name: OnceCell<ByName<'a>>,
 }
 
@@ -194,9 +255,10 @@ struct ByName<'a> {
 }
 
 impl<'a> Imports<'a> {
-    pub(crate) fn new(all: &'a [Import]) -> Self {
+    pub(crate) fn new(all: &'a [Import], package: &'a str) -> Self {
         Imports {
             all,
+            package,
             by_name: OnceCell::new(),
         }
     }
@@ -245,6 +307,30 @@ fn known_annotation(
             .iter()
             .find_map(|i| find(&i.segments, segments))
     })
+}
+
+/// 写成 `segments` 的注解来自 [`ON_DEMAND`] 里的按需导入。Lombok 不管这个名字实际是哪一个，只要也导入了
+/// [`NOT_NULL_PACKAGES`] 里的包（或者文件就在里面），`@NotNull` 就让字段成为必需的。
+fn is_known_on_demand(segments: &[SmolStr], imports: &Imports<'_>) -> bool {
+    let [name] = segments else {
+        return false;
+    };
+    if imports.by_name().single.contains_key(name) || NOT_NULL_PACKAGES.contains(&imports.package) {
+        return false;
+    }
+    let mut found = false;
+    for import in imports
+        .all
+        .iter()
+        .filter(|i| i.is_on_demand && !i.is_static)
+    {
+        let package = import.segments.join("/");
+        if NOT_NULL_PACKAGES.contains(&package.as_str()) {
+            return false;
+        }
+        found |= ON_DEMAND.contains(&format!("{package}/{name}").as_str());
+    }
+    found
 }
 
 /// `class` 或它的成员上的注解 `annotation`（`ClassData` 里的写法）会不会是 Lombok 的。不会的只有名字和 Lombok 的一样、
@@ -316,7 +402,7 @@ fn has_plain_arguments(annotation: &ast::Annotation) -> bool {
         };
         let value = value.trim();
         match key.trim() {
-            "access" => value
+            "access" | "level" => value
                 .strip_prefix("lombok.")
                 .unwrap_or(value)
                 .strip_prefix("AccessLevel.")
@@ -336,7 +422,7 @@ fn has_plain_arguments(annotation: &ast::Annotation) -> bool {
                 .strip_prefix('"')
                 .and_then(|v| v.strip_suffix('"'))
                 .is_some_and(|name| name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')),
-            "force" | "toBuilder" => matches!(value, "true" | "false"),
+            "force" | "toBuilder" | "makeFinal" => matches!(value, "true" | "false"),
             "onConstructor" | "onConstructor_" => true,
             _ => false,
         }
@@ -410,26 +496,96 @@ fn is_static_for_lombok(class: &ast::TypeDecl, imports: &Imports<'_>) -> bool {
         }
 }
 
-/// `class` 有哪些构造器、各有几个形参是确定的。还要看整个文件（[`file_is_plain`]）和
+/// `@Singular` 能确定生成哪些方法：单数名直接写成字符串或者不写，类型不是 `ImmutableTable`（没有建模）。
+fn has_plain_singular(annotation: &ast::Annotation, field: &ast::FieldDecl) -> bool {
+    let plain_name = |arg: ast::AnnotationArg| {
+        let text = arg.syntax().text().to_string();
+        let (key, value) = text.split_once('=').unwrap_or(("value", &text));
+        key.trim() == "ignoreNullCollections"
+            || key.trim() == "value"
+                && value
+                    .trim()
+                    .strip_prefix('"')
+                    .and_then(|v| v.strip_suffix('"'))
+                    .is_some_and(|name| name.is_ascii() && !name.contains(['"', '\\']))
+    };
+    annotation
+        .arg_list()
+        .is_none_or(|args| args.args().all(plain_name))
+        && field
+            .ty()
+            .is_some_and(|ty| !ty.syntax().text().to_string().contains("ImmutableTable"))
+}
+
+/// `class` 里没有名为 `name` 的成员类，或者它和它的成员都没有 Lombok 的注解；外层类也没有改方法名的注解。
+pub(crate) fn declares_plain_builder(class: &ast::TypeDecl, name: &str) -> bool {
+    !outer_has_accessors(class)
+        && class
+            .body()
+            .into_iter()
+            .flat_map(|body| body.syntax().children().filter_map(ast::TypeDecl::cast))
+            .filter(|decl| decl.name().is_some_and(|n| n.text() == name))
+            .all(|decl| {
+                !decl
+                    .syntax()
+                    .descendants()
+                    .filter_map(ast::Annotation::cast)
+                    .any(|annotation| matters(&segments(&annotation)))
+            })
+}
+
+/// Lombok 往 `class` 里加的成员（`what`）是确定的。还要看整个文件（[`file_is_plain`]）和
 /// `lombok.config`（[`config_is_harmless`]）。
-pub(crate) fn is_known(class: &ast::TypeDecl, imports: &Imports<'_>) -> bool {
+pub(crate) fn is_known(class: &ast::TypeDecl, imports: &Imports<'_>, what: Known) -> bool {
+    let for_count = what == Known::Constructors;
+    let known = |segments: &[SmolStr], always, only_for_count, only_with_builder| {
+        known_annotation(segments, imports, always).or_else(|| {
+            let more = if for_count {
+                only_for_count
+            } else {
+                only_with_builder
+            };
+            known_annotation(segments, imports, more)
+        })
+    };
     let mut generating = Vec::new();
+    let mut uses_lombok = false;
+    let mut named_factory = false;
     for annotation in class.modifier_list().iter().flat_map(|m| m.annotations()) {
         let segments = segments(&annotation);
         if !matters(&segments) {
             continue;
         }
-        if let Some(name) = known_annotation(&segments, imports, CONSTRUCTORS) {
+        if let Some(name) = known(&segments, CONSTRUCTORS, &[], SUPER_BUILDER) {
             if !has_plain_arguments(&annotation) {
                 return false;
             }
+            // `@Data(staticConstructor = ..)` 遇到 `@SuperBuilder` 时工厂方法的形参没有建模
+            named_factory |= annotation.syntax().descendants_with_tokens().any(|e| {
+                e.as_token()
+                    .is_some_and(|t| t.text() == "staticConstructor")
+            });
             generating.push(name);
-        } else if known_annotation(&segments, imports, ON_CLASS).is_none() {
-            return false;
+        } else {
+            match known(
+                &segments,
+                ON_CLASS,
+                ON_CLASS_FOR_COUNT,
+                ON_CLASS_WITH_BUILDER,
+            ) {
+                None => return false,
+                // 字段是不是 final 决定有初值的字段在不在构建器里
+                Some("lombok.experimental.FieldDefaults") if !has_plain_arguments(&annotation) => {
+                    return false
+                }
+                Some(_) => {}
+            }
         }
+        uses_lombok = true;
     }
-    if generating.is_empty()
+    if (generating.is_empty() && !for_count)
         || (generating.contains(&"lombok.Data") && generating.contains(&"lombok.Value"))
+        || named_factory && generating.iter().any(|name| SUPER_BUILDER.contains(name))
     {
         return false;
     }
@@ -443,10 +599,13 @@ pub(crate) fn is_known(class: &ast::TypeDecl, imports: &Imports<'_>) -> bool {
         return false;
     }
     let unknown = |modifiers: Option<ast::ModifierList>| {
-        modifiers
-            .iter()
-            .flat_map(|m| m.annotations())
-            .any(|a| matters(&self::segments(&a)))
+        modifiers.iter().flat_map(|m| m.annotations()).any(|a| {
+            let segments = self::segments(&a);
+            // 非空注解写在方法上不影响构造器
+            matters(&segments)
+                && !(for_count && segments.last().is_some_and(|name| is_non_null_name(name)))
+                && known(&segments, &[], ON_METHOD_FOR_COUNT, &[]).is_none()
+        })
     };
     let Some(body) = class.body() else {
         return false;
@@ -460,7 +619,7 @@ pub(crate) fn is_known(class: &ast::TypeDecl, imports: &Imports<'_>) -> bool {
     {
         return false;
     }
-    body.members().all(|member| match member {
+    let plain = body.members().all(|member| match member {
         ast::Member::FieldDecl(field) => {
             // 正在输入的字段（`int }`）：还不知道有几个
             let incomplete = field
@@ -480,31 +639,98 @@ pub(crate) fn is_known(class: &ast::TypeDecl, imports: &Imports<'_>) -> bool {
                 .filter_map(ast::Annotation::cast)
                 .all(|annotation| {
                     let segments = segments(&annotation);
-                    !matters(&segments)
-                        || (annotation.syntax().parent().as_ref()
-                            == modifiers.as_ref().map(|m| m.syntax())
-                            && known_annotation(&segments, imports, ON_FIELD).is_some())
+                    if !matters(&segments) {
+                        return true;
+                    }
+                    let name = known(
+                        &segments,
+                        ON_FIELD,
+                        ON_FIELD_FOR_COUNT,
+                        ON_FIELD_WITH_BUILDER,
+                    );
+                    uses_lombok |= name.is_some_and(|name| name.starts_with("lombok."));
+                    annotation.syntax().parent().as_ref() == modifiers.as_ref().map(|m| m.syntax())
+                        && match name {
+                            None => for_count && is_known_on_demand(&segments, imports),
+                            Some("lombok.Singular") => has_plain_singular(&annotation, &field),
+                            // 合成时按写出来的 `Builder.Default` 找
+                            Some("lombok.Builder.Default") => segments.len() > 1,
+                            Some(_) => true,
+                        }
                 })
         }
         ast::Member::MethodDecl(method) => !unknown(method.modifier_list()),
         ast::Member::ConstructorDecl(constructor) => !unknown(constructor.modifier_list()),
         _ => true,
-    })
+    });
+    // 外层类的 `@Accessors` 会改变方法名，没有建模：只放过构造器也确定的类，它们早就在报
+    let names_are_known = || {
+        !outer_has_accessors(class)
+            || is_known(class, imports, Known::Constructors)
+                && in_plain_file(class, Known::Constructors)
+    };
+    plain && uses_lombok && (for_count || names_are_known())
+}
+
+/// 有手写的构造器，并且都带 `@Tolerate`。只看名字，用在 [`is_known`] 的类上。
+pub(crate) fn only_tolerated_constructors(class: &ast::TypeDecl) -> bool {
+    let tolerated = |constructor: &ast::ConstructorDecl| {
+        constructor
+            .modifier_list()
+            .iter()
+            .flat_map(|m| m.annotations())
+            .any(|a| segments(&a).last().is_some_and(|name| name == "Tolerate"))
+    };
+    let constructors: Vec<_> = class
+        .body()
+        .iter()
+        .flat_map(|body| body.members())
+        .filter_map(|member| match member {
+            ast::Member::ConstructorDecl(constructor) => Some(constructor),
+            _ => None,
+        })
+        .collect();
+    !constructors.is_empty()
+        && constructors.iter().all(tolerated)
+        && in_plain_file(class, Known::Constructors)
+}
+
+/// `class` 所在的文件符合 [`file_is_plain`]。
+fn in_plain_file(class: &ast::TypeDecl, what: Known) -> bool {
+    class
+        .syntax()
+        .ancestors()
+        .find_map(ast::CompilationUnit::cast)
+        .is_some_and(|cu| file_is_plain(&cu, what))
 }
 
 /// 有没有 `@Builder` 或 `@SuperBuilder`，不管来自哪里。
 pub(crate) fn has_builder(modifiers: Option<ast::ModifierList>) -> bool {
+    has_named(modifiers, &["Builder", "SuperBuilder"])
+}
+
+/// 外层类上有没有 `@Accessors`，不管来自哪里。
+fn outer_has_accessors(class: &ast::TypeDecl) -> bool {
+    class
+        .syntax()
+        .ancestors()
+        .skip(1)
+        .filter_map(ast::TypeDecl::cast)
+        .any(|outer| has_named(outer.modifier_list(), &["Accessors"]))
+}
+
+fn has_named(modifiers: Option<ast::ModifierList>, names: &[&str]) -> bool {
     modifiers.iter().flat_map(|m| m.annotations()).any(|a| {
         segments(&a)
             .last()
             .and_then(|name| name.rsplit('$').next())
-            .is_some_and(|name| matches!(name, "Builder" | "SuperBuilder"))
+            .is_some_and(|name| names.contains(&name))
     })
 }
 
 /// 文件里没有会让注解改变含义的声明，也没有写在类以外的 `@Builder` 和 `@SuperBuilder`（它们会往手写的
-/// 同名嵌套类里加成员）。
-pub(crate) fn file_is_plain(cu: &ast::CompilationUnit) -> bool {
+/// 同名嵌套类里加成员）。类上的 `@SuperBuilder` 只有 [`Known::Members`] 认得。
+pub(crate) fn file_is_plain(cu: &ast::CompilationUnit, what: Known) -> bool {
     let in_lombok_package = cu
         .package()
         .and_then(|p| p.name())
@@ -521,7 +747,7 @@ pub(crate) fn file_is_plain(cu: &ast::CompilationUnit) -> bool {
                 };
                 return match segments(&annotation).last().map(SmolStr::as_str) {
                     Some("Builder") => on_class(),
-                    Some("SuperBuilder") => false,
+                    Some("SuperBuilder") => what == Known::Members && on_class(),
                     _ => true,
                 };
             }
@@ -576,8 +802,24 @@ mod tests {
         for name in crate::lombok::WITH_OPTIONS {
             assert!(LOMBOK_NAMES.contains(name), "{name}");
         }
-        for name in [CONSTRUCTORS, ON_CLASS, ON_FIELD].concat() {
-            assert!(is_lombok_name(name.rsplit('.').next().unwrap()), "{name}");
+        for name in [
+            CONSTRUCTORS,
+            ON_CLASS,
+            ON_FIELD,
+            ON_CLASS_FOR_COUNT,
+            ON_FIELD_FOR_COUNT,
+            ON_METHOD_FOR_COUNT,
+            ON_DEMAND,
+            SUPER_BUILDER,
+            ON_CLASS_WITH_BUILDER,
+            ON_FIELD_WITH_BUILDER,
+        ]
+        .concat()
+        {
+            assert!(
+                is_lombok_name(name.rsplit(['.', '/']).next().unwrap()),
+                "{name}"
+            );
         }
     }
 }

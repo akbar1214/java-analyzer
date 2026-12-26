@@ -122,8 +122,32 @@ fn inline_tag_end(after: &str) -> Option<usize> {
     None
 }
 
+/// Emit a CommonMark code span with a delimiter longer than every run of
+/// backticks in the source. Spaces separate a delimiter from a literal tick
+/// at either edge; the Markdown renderer removes this padding.
+fn push_code_span(out: &mut String, content: &str) {
+    if !content.contains('`') {
+        out.push('`');
+        out.push_str(content);
+        out.push('`');
+        return;
+    }
+    let longest = content.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let delimiter = "`".repeat(longest + 1);
+    let padded = content.starts_with('`') || content.ends_with('`');
+    out.push_str(&delimiter);
+    if padded {
+        out.push(' ');
+    }
+    out.push_str(content);
+    if padded {
+        out.push(' ');
+    }
+    out.push_str(&delimiter);
+}
+
 /// 把 `{@tag ...}` 形式的行内标签换成 Markdown。
-fn render_inline_tags(text: &str, inherit_doc: &str) -> String {
+fn render_inline_tags(text: &str, inherit_doc: &str, legacy_html: bool) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find("{@") {
@@ -140,9 +164,18 @@ fn render_inline_tags(text: &str, inherit_doc: &str) -> String {
         };
         match tag {
             "code" | "literal" => {
-                out.push('`');
-                out.push_str(content);
-                out.push('`');
+                if legacy_html && content.contains(['&', '<', '>']) {
+                    // The legacy comment goes through render_html afterwards.
+                    // Protect the literal content from tag stripping and entity
+                    // decoding; render_html decodes these escapes exactly once.
+                    let escaped = content
+                        .replace('&', "&amp;")
+                        .replace('<', "&lt;")
+                        .replace('>', "&gt;");
+                    push_code_span(&mut out, &escaped);
+                } else {
+                    push_code_span(&mut out, content);
+                }
             }
             "link" | "linkplain" | "value" => {
                 out.push('`');
@@ -188,7 +221,10 @@ fn render_markdown_prose(prose: &str, text: &str, inherit_doc: &str) -> String {
             b'{' => match rest.strip_prefix("{@").and_then(inline_tag_end) {
                 Some(end) => {
                     let len = end + "{@}".len();
-                    (Some(render_inline_tags(&rest[..len], inherit_doc)), len)
+                    (
+                        Some(render_inline_tags(&rest[..len], inherit_doc, false)),
+                        len,
+                    )
                 }
                 None => (None, 1),
             },
@@ -613,6 +649,33 @@ pub fn join_parts(description: &str, sections: &str) -> String {
     format!("{description}{sections}").trim().to_owned()
 }
 
+/// A leading @ inside a balanced inline tag is literal content, not a block tag.
+/// Match the same brace nesting as render_inline_tags; unclosed tags do not consume
+/// the rest of the document while the user is typing.
+fn inline_tag_continuation_lines(text: &str) -> Vec<bool> {
+    let mut lines = Vec::new();
+    let mut rest = text;
+    let mut line = 0;
+    let newlines = |s: &str| s.bytes().filter(|&b| b == b'\n').count();
+    while let Some(start) = rest.find("{@") {
+        line += newlines(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = inline_tag_end(after) else {
+            break;
+        };
+        let count = newlines(&after[..end]);
+        if count != 0 {
+            if lines.is_empty() {
+                lines.resize(text.lines().count(), false);
+            }
+            lines[line + 1..=line + count].fill(true);
+        }
+        line += count;
+        rest = &after[end + 1..];
+    }
+    lines
+}
+
 /// 正文是否缺失（按原文判断，渲染成空串的图片之类不算缺失）、渲染后的正文、块标签部分。
 fn javadoc_parts(raw: &str, inherit_doc: &str) -> (bool, String, String) {
     let is_markdown = raw.trim_start().starts_with("///");
@@ -621,7 +684,9 @@ fn javadoc_parts(raw: &str, inherit_doc: &str) -> (bool, String, String) {
         let code_lines = markdown_code_lines(&content);
         (content, code_lines)
     } else {
-        (strip_comment_markers(raw), Vec::new())
+        let content = strip_comment_markers(raw);
+        let code_lines = inline_tag_continuation_lines(&content);
+        (content, code_lines)
     };
 
     // 正文与块标签分开：块标签从行首的 `@` 开始
@@ -655,7 +720,7 @@ fn javadoc_parts(raw: &str, inherit_doc: &str) -> (bool, String, String) {
         let rendered = if is_markdown {
             render_markdown(text, inherit_doc)
         } else {
-            render_html(&render_inline_tags(text, inherit_doc))
+            render_html(&render_inline_tags(text, inherit_doc, true))
         };
         rendered.trim().to_owned()
     };
@@ -755,6 +820,31 @@ mod tests {
     }
 
     #[test]
+    fn inline_code_keeps_generic_types_and_literal_html() {
+        assert_eq!(
+            javadoc_to_markdown("/** Use {@code List<String>} or {@code Map<K,V>}. */"),
+            "Use `List<String>` or `Map<K,V>`."
+        );
+        assert_eq!(
+            javadoc_to_markdown("/** Literal {@literal <b>text</b>} and {@code &lt;}. */"),
+            "Literal `<b>text</b>` and `&lt;`."
+        );
+        assert_eq!(
+            javadoc_to_markdown("/** <b>Bold</b>, <code>&lt;b&gt;</code> and {@code <b>}. */"),
+            "**Bold**, `<b>` and `<b>`."
+        );
+    }
+
+    #[test]
+    fn inline_code_uses_a_delimiter_longer_than_embedded_backticks() {
+        assert_eq!(
+            javadoc_to_markdown("/** {@code a`b} and {@code `edge`}. */"),
+            "``a`b`` and `` `edge` ``."
+        );
+        assert_eq!(javadoc_to_markdown("/// {@code a`b}"), "``a`b``");
+    }
+
+    #[test]
     fn html_anchor_preserves_http_destination_and_label() {
         let md = javadoc_to_markdown(
             r#"/** Read <a href="https://example.org/guide">the guide</a>.
@@ -850,6 +940,46 @@ mod tests {
     fn keeps_non_tag_angle_brackets() {
         let md = javadoc_to_markdown("/** a < b and List<String> */");
         assert!(md.contains("a < b"), "{md}");
+    }
+
+    #[test]
+    fn multiline_inline_tags_do_not_start_block_tags() {
+        let md = javadoc_to_markdown(
+            r#"/** Example:
+             * <pre>{@code
+             * @Override
+             * public String toString() { return "hi"; }
+             * @param notABlockTag
+             * }</pre>
+             * More explanation.
+             * @param real the real parameter
+             * @return a result
+             */"#,
+        );
+        assert!(md.contains("@Override"), "{md}");
+        assert!(
+            md.contains("public String toString() { return \"hi\"; }"),
+            "{md}"
+        );
+        assert!(md.contains("@param notABlockTag"), "{md}");
+        assert!(md.contains("More explanation."), "{md}");
+        assert!(md.contains("- `real` — the real parameter"), "{md}");
+        assert!(md.contains("a result"), "{md}");
+        assert!(!md.contains("- `notABlockTag`"), "{md}");
+    }
+
+    #[test]
+    fn nested_and_unclosed_inline_tags_preserve_block_tag_boundaries() {
+        let md = javadoc_to_markdown(
+            "/** Before {@literal {\n * @Deprecated\n * }} after.\n * @since 1\n */",
+        );
+        assert!(md.contains("@Deprecated"), "{md}");
+        assert!(md.contains("after."), "{md}");
+        assert!(md.contains("1"), "{md}");
+
+        // An incomplete tag while typing should not swallow real block tags.
+        let md = javadoc_to_markdown("/** Before {@code {\n * @param actual description\n */");
+        assert!(md.contains("- `actual` — description"), "{md}");
     }
 
     #[test]

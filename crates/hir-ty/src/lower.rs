@@ -205,7 +205,7 @@ fn enclosing_this_args(db: &dyn Db, class: ClassId) -> Vec<Ty> {
 }
 
 /// 非静态的成员类：外层类的类型参数在它里面可见，类型里带外层实参（见 [`Ty::Class`]）。
-fn is_inner_member(db: &dyn Db, class: ClassId) -> bool {
+pub(crate) fn is_inner_member(db: &dyn Db, class: ClassId) -> bool {
     let Some(data) = class_header(db, class) else {
         return false;
     };

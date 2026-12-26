@@ -510,14 +510,15 @@ impl Session {
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect(),
         };
+        let entries = expand_class_path_jar(&class_path);
         self.configure_sources(
             &project.graph,
             &args.source_paths,
-            &class_path,
+            &entries,
             args.module_paths.as_deref().unwrap_or(&[]),
         );
         // 类路径和模块路径里的目录：热替换时在这里找重新编译过的类
-        let mut output_dirs: Vec<PathBuf> = class_path.iter().map(PathBuf::from).collect();
+        let mut output_dirs: Vec<PathBuf> = entries.iter().map(PathBuf::from).collect();
         output_dirs.extend(args.module_paths.iter().flatten().map(PathBuf::from));
         output_dirs.retain(|dir| dir.is_dir());
         output_dirs.dedup();
@@ -1448,10 +1449,13 @@ impl Session {
     /// 没有指定线程时用的线程：`main`，没有就取第一个。
     fn default_thread(&mut self, vm: &Vm) -> anyhow::Result<u64> {
         let threads = vm.all_threads()?;
+        let names = vm.thread_names(&threads);
         let main = threads
             .iter()
             .copied()
-            .find(|&t| vm.thread_name(t).is_ok_and(|name| name == "main"));
+            .zip(names)
+            .find(|(_, name)| name.as_ref().is_ok_and(|name| name == "main"))
+            .map(|(thread, _)| thread);
         main.or_else(|| threads.first().copied())
             .context(trs!("目标 JVM 里没有线程", "The target JVM has no threads"))
     }
@@ -1460,10 +1464,12 @@ impl Session {
         let Some(vm) = self.vm.clone() else {
             return Ok(json!({ "threads": [] }));
         };
+        let all = vm.all_threads()?;
+        let names = vm.thread_names(&all);
         let mut threads = Vec::new();
-        for thread in vm.all_threads()? {
+        for (thread, name) in all.into_iter().zip(names) {
             // 线程可能刚好结束了
-            let Ok(name) = vm.thread_name(thread) else {
+            let Ok(name) = name else {
                 continue;
             };
             let id = self.threads.dap(thread);
@@ -1500,6 +1506,8 @@ impl Session {
             .filter(|&l| l > 0)
             .map_or(total, |l| l as usize);
         let column = if self.columns_start_at1 { 1 } else { 0 };
+        let locations: Vec<Location> = frames.iter().map(|(_, location)| *location).collect();
+        vm.prefetch_frames(&locations);
         let can_pop = self.can_pop_frames().unwrap_or(false);
         let native: Vec<bool> = frames
             .iter()
@@ -1703,6 +1711,20 @@ impl Session {
             },
         }))
     }
+}
+
+/// 客户端把太长的类路径写进一个 jar 的清单、只传这一个 jar 时，展开成清单里列出的条目（jar 自己
+/// 在最前面）：源码、反编译和热替换要用到里面的每一个 jar 和目录。
+fn expand_class_path_jar(class_path: &[String]) -> Vec<String> {
+    let mut entries = class_path.to_vec();
+    if let [jar] = class_path {
+        let path = Path::new(jar);
+        if path.is_file() {
+            let listed = classfile::manifest_class_path(&classfile::JarContainer::new(path.into()));
+            entries.extend(listed.iter().map(|p| p.to_string_lossy().into_owned()));
+        }
+    }
+    entries
 }
 
 /// 构造 `SINGLE_STEP` 事件请求的修饰条件：`Step`、`ClassExclude`（内置 + 客户端）、最后 `Count(1)`。

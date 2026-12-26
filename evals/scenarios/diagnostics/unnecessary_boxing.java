@@ -1,4 +1,5 @@
 import java.util.List;
+import static java.lang.Integer.valueOf;
 
 class Main {
     private Integer cached;
@@ -12,6 +13,36 @@ class Main {
     @SuppressWarnings("deprecation")
     Double boxNew(double d) {
         return /*@b4*/new Double(d);
+    }
+
+    Integer identity(int n) {
+        @SuppressWarnings("removal")
+        Integer fresh = /*@identity*/new Integer(n);
+        return fresh;
+    }
+
+    static Integer factory() {
+        throw new IllegalStateException();
+    }
+
+    Integer evaluatedReceiver(int n) {
+        return /*@receiver*/factory().valueOf(n);
+    }
+
+    Integer fullyQualified(int n) {
+        return /*@qualified*/java.lang.Integer.valueOf(n);
+    }
+
+    Integer imported(int n) {
+        return /*@imported*/valueOf(n);
+    }
+
+    int commented(Integer n) {
+        return n/*@commented*/./* preserve this */intValue();
+    }
+
+    int spaced(Integer n) {
+        return n /*@spaced*/. intValue();
     }
 
     int unbox(Integer n, Long l, Boolean flag) {
@@ -42,7 +73,7 @@ class Main {
 //? diag unnecessary-boxing b1
 //? diag unnecessary-boxing b2
 //? diag unnecessary-boxing b3
-//? diag unnecessary-boxing b4
+//? noassist remove_unnecessary_boxing b4
 //? diag unnecessary-boxing u1
 //? diag unnecessary-boxing u2
 //? diag unnecessary-boxing u3
@@ -53,3 +84,13 @@ class Main {
 //? assist remove_unnecessary_boxing b3 ; has "return a + cached;"
 //? assist remove_unnecessary_boxing u1 ; has "int a = n;"
 //? assist remove_unnecessary_boxing u3 ; has "if (flag && a > 0)"
+
+//? noassist remove_unnecessary_boxing identity
+//? noassist remove_unnecessary_boxing receiver
+//? diag unnecessary-boxing qualified
+//? diag unnecessary-boxing spaced
+//? assist remove_unnecessary_boxing qualified ; has "return n;"
+//? assist remove_unnecessary_boxing spaced ; has "return n ;"
+//? diag unnecessary-boxing imported
+//? assist remove_unnecessary_boxing imported ; has "return n;"
+//? noassist remove_unnecessary_boxing commented

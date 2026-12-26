@@ -22,14 +22,14 @@ pub use hir_def::{
     lower_param_type, lower_type, member_type, method_param_names, methods_named, module_graph,
     module_import_candidates, module_imports, nested_class, on_demand_import_candidates,
     outer_class, outermost_class, package_classes, package_exists, package_visible_from,
-    param_null_annotation, permitted_subclasses, resolve_qualified_class,
-    resolve_qualified_class_from, resolve_qualified_class_visible, resolve_simple_type,
-    resolve_type_path, source_class_index, source_direct_subtypes, source_map, source_subclasses,
-    subpackages, workspace_item_trees, AccessorKind, AnnotationTargets, BinaryAnnotation,
-    ClassData, ClassHeader, ClassId, ClassKind, ClassOrigin, FieldConstant, FieldData, FieldId,
-    FieldRef, FileScope, GenericOwner, Import, ItemTree, MethodData, MethodId, MethodRef,
-    Modifiers, ModuleDeclData, ModuleGraph, ModuleInfo, Name, NullAnnotation, ParamData, Platform,
-    PrimitiveType, TypeNs, TypeParamId, TypeRef, TypeScope, Visibility,
+    param_null_annotation, permitted_subclasses, resolve_import_class_visible,
+    resolve_qualified_class, resolve_qualified_class_from, resolve_qualified_class_visible,
+    resolve_simple_type, resolve_type_path, source_class_index, source_direct_subtypes, source_map,
+    source_subclasses, subpackages, workspace_item_trees, AccessorKind, AnnotationTargets,
+    BinaryAnnotation, ClassData, ClassHeader, ClassId, ClassKind, ClassOrigin, FieldConstant,
+    FieldData, FieldId, FieldRef, FileScope, GenericOwner, Import, ItemTree, MethodData, MethodId,
+    MethodRef, Modifiers, ModuleDeclData, ModuleGraph, ModuleInfo, Name, NullAnnotation, ParamData,
+    Platform, PrimitiveType, TypeNs, TypeParamId, TypeRef, TypeScope, Visibility,
 };
 pub use hir_ty::{
     all_fields, all_fields_matching, all_methods, all_methods_matching, all_super_tys, body_member,
@@ -37,10 +37,10 @@ pub use hir_ty::{
     find_super, find_super_keeping_raw, functional_method, infer, infer_annotation_value,
     inherited_field, is_accessible, is_accessible_via, is_assignable, is_constructor_accessible,
     is_subtype, lookup_field, lookup_methods, lower_type_ref, lub, method_data, method_flags,
-    method_sig, non_interface_components, this_ty, type_param_bounds, type_param_name, BodyId,
-    BodyTree, CallInfo, FieldCandidate, InferDiagnostic, InferDiagnosticKind, InferenceResult,
-    InheritedField, LocalData, LocalId, LocalKind, MethodCandidate, MethodSig, Resolution, Subst,
-    Ty, Wildcard,
+    method_sig, non_interface_components, resolve_call, this_ty, type_param_bounds,
+    type_param_name, Arg, BodyId, BodyTree, CallInfo, FieldCandidate, InferDiagnostic,
+    InferDiagnosticKind, InferenceResult, InheritedField, LocalData, LocalId, LocalKind,
+    MethodCandidate, MethodSig, Resolution, Subst, Ty, Wildcard,
 };
 
 pub use crate::{
