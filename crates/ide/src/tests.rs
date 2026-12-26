@@ -1604,6 +1604,17 @@ $0class Wrong {}
 }
 
 #[test]
+fn assist_add_package_declaration_after_a_byte_order_mark() {
+    let mut fx = fixture("//- /app/src/main/java/com/example/Empty.java\n\u{feff}$0\n");
+    assign_source_roots(
+        &mut fx,
+        &[("/app/src/main/java", base_db::SourceRootKind::Main)],
+    );
+    let text = assist(&fx, "add_package").expect("应当提供添加包声明的修复");
+    assert_eq!(text, "\u{feff}package com.example;\n\n\n");
+}
+
+#[test]
 fn rename_local_variable() {
     let fx = fixture("class Main {\n    int f() {\n        int co$0unt = 1;\n        count++;\n        return count;\n    }\n}\n");
     let change = crate::rename::rename(&fx.db, position(&fx), "total").unwrap();
@@ -1949,6 +1960,52 @@ class Y implements I { public String m(int a) { return "y"; } public String mm(i
     assert!(crate::rename::rename(&fx.db, position(&fx), "mm").is_err());
 }
 
+#[test]
+fn rename_rejects_new_inherited_method_relationships() {
+    for src in [
+        // An ancestor's final method cannot be overridden after renaming.
+        "class A { final void target(String s) {} } class B extends A { void old$0(String s) {} }",
+        // Generic supertype substitution must be applied in both directions.
+        "class A<T> { final void target(T t) {} } class B extends A<String> { void old$0(String s) {} }",
+        "class A<T> { public void old$0(T t) {} } class B extends A<String> { private void target(String s) {} }",
+        // A static method cannot be overridden by an instance method.
+        "class A { static void target(int n) {} } class B extends A { void old$0(int n) {} }",
+        // Even a legal override would silently change dispatch for existing calls.
+        "class A { int target(int n) { return 1; } } class B extends A { int old$0(int n) { return 2; } }",
+        // Check descendants of every member in the original override family.
+        "interface I { void old$0(String s); } class A implements I { public void old(String s) {} } class B extends A { private void target(String s) {} }",
+    ] {
+        let fx = fixture(src);
+        assert!(
+            crate::rename::rename(&fx.db, position(&fx), "target").is_err(),
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn rename_keeps_unrelated_inherited_overloads_and_private_methods() {
+    for src in [
+        "class A { void target(int n) {} } class B extends A { void old$0(String s) {} }",
+        "class A { private void target(int n) {} } class B extends A { void old$0(int n) {} }",
+        r#"
+//- /a/A.java
+package a;
+public class A { void target(int n) {} }
+//- /b/B.java
+package b;
+class B extends a.A { void old$0(int n) {} }
+"#,
+        "class A { <T extends Number> void target(T t) {} } class B extends A { <T extends CharSequence> void old$0(T t) {} }",
+    ] {
+        let fx = fixture(src);
+        assert!(
+            crate::rename::rename(&fx.db, position(&fx), "target").is_ok(),
+            "{src}"
+        );
+    }
+}
+
 /// 泛型方法的类型参数上界不同就不是覆写（JLS §8.4.4）：兄弟实现里这样的同名重载不跟着改；
 /// 上界相同的泛型覆写照常改名。
 #[test]
@@ -2259,6 +2316,38 @@ public class Poi$0nt {
         change.file_renames,
         [(fx.file().file_id, "Vec2.java".to_owned())]
     );
+}
+
+#[test]
+fn rename_rejects_overload_capture_and_ambiguity() {
+    for src in [
+        r#"class A { int old$0(String s) { return 1; } int target(Object o) { return 2; } int f() { return target("x"); } }"#,
+        r#"class A { int old$0(Object o) { return 1; } int target(String s) { return 2; } int f() { return old("x"); } }"#,
+        r#"class A { int old$0(String s) { return 1; } int target(Integer n) { return 2; } int f() { return target(null); } }"#,
+        r#"class A { int old$0(String s) { return 1; } int target(Object o) { return 2; } } class B { int f(A a, String s) { return a.target(s); } }"#,
+        r#"class A { int old$0(int n) { return 1; } int target(long n) { return 2; } int f() { return target(1); } }"#,
+    ] {
+        let fx = fixture(src);
+        assert!(
+            crate::rename::rename(&fx.db, position(&fx), "target").is_err(),
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn rename_keeps_overloads_with_unchanged_call_resolution() {
+    for src in [
+        r#"class A { int old$0(String s) { return 1; } int target(int n) { return 2; } int f() { return old("x") + target(1); } }"#,
+        r#"class A { int old$0(Object o) { return 1; } int target(String s) { return 2; } int f() { return old(new Object()) + target("x"); } }"#,
+        r#"class A { int old$0(Integer n) { return 1; } int target(long n) { return 2; } int f() { return target(1); } }"#,
+    ] {
+        let fx = fixture(src);
+        assert!(
+            crate::rename::rename(&fx.db, position(&fx), "target").is_ok(),
+            "{src}"
+        );
+    }
 }
 
 #[test]
@@ -3691,13 +3780,80 @@ fn assist_extract_constant_replace_all_occurrences() {
 }
 
 #[test]
-fn assist_extract_constant_replace_all_skips_shadowed_name() {
-    // 同名的局部变量会遮住常量，替换进去就变成另一个符号了。
+fn assist_extract_constant_avoids_shadowed_name() {
     let source = "class Main {\n    int f() {\n        int EXTRACTED = 1;\n        return EXTRACTED + 1024 + 1024;\n    }\n}\n";
-    assert_eq!(
-        assist_labels_on_selection(source, "1024", "extract_constant").len(),
-        1
+    let labels = assist_labels_on_selection(source, "1024", "extract_constant");
+    assert!(!labels.is_empty());
+    let text = assist_on_selection(source, "1024", "extract_constant").unwrap();
+    assert!(
+        text.contains("return EXTRACTED + EXTRACTED_2 + 1024;"),
+        "{text}"
     );
+    assert!(
+        text.contains("private static final int EXTRACTED_2 = 1024;"),
+        "{text}"
+    );
+    let all = assist_on_selection_nth(source, "1024", "extract_constant", 1).unwrap();
+    assert!(
+        all.contains("return EXTRACTED + EXTRACTED_2 + EXTRACTED_2;"),
+        "{all}"
+    );
+}
+
+#[test]
+fn assist_extract_constant_does_not_hide_inherited_fields() {
+    let source = "class Base { public static int EXTRACTED = 7; }\nclass Main extends Base {\n    static int f() { return 1 + 2; }\n}\nclass Other { int v = Main.EXTRACTED; }\n";
+    let text = assist_on_selection(source, "1 + 2", "extract_constant").unwrap();
+    assert!(text.contains("return EXTRACTED_2;"), "{text}");
+    assert!(
+        text.contains("private static final int EXTRACTED_2 = 1 + 2;"),
+        "{text}"
+    );
+    assert!(text.contains("Main.EXTRACTED;"), "{text}");
+}
+
+#[test]
+fn assist_extract_constant_preserves_initialization_order() {
+    for source in [
+        "class Main {\n    static int x = 1 + 2;\n}\n",
+        "class Main {\n    static int x;\n    static { x = 1 + 2; }\n}\n",
+    ] {
+        let text = assist_on_selection(source, "1 + 2", "extract_constant").unwrap();
+        let field = text
+            .find("private static final int EXTRACTED = 1 + 2;")
+            .unwrap();
+        let usage = text.find("x = EXTRACTED;").unwrap();
+        assert!(
+            field < usage || text.contains("x = Main.EXTRACTED;"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn assist_extract_constant_requires_non_abrupt_constant_expression() {
+    let source = "class Main { int f(boolean fail) { if (fail) return 1 / 0; return 0; } }";
+    assert!(assist_on_selection(source, "1 / 0", "extract_constant").is_none());
+    let source = "class Main { double f() { return 1.0 / 0.0; } }";
+    let text = assist_on_selection(source, "1.0 / 0.0", "extract_constant").unwrap();
+    assert!(
+        text.contains("private static final double EXTRACTED = 1.0 / 0.0;"),
+        "{text}"
+    );
+}
+
+#[test]
+fn assist_extract_constant_qualifies_shadowed_string_type() {
+    for source in [
+        "class String {} class Main { Object f() { return \"string\"; } }",
+        "class Main<String> { Object f() { return \"string\"; } }",
+    ] {
+        let text = assist_on_selection(source, "\"string\"", "extract_constant").unwrap();
+        assert!(
+            text.contains("private static final java.lang.String EXTRACTED = \"string\";"),
+            "{text}"
+        );
+    }
 }
 
 #[test]
@@ -4503,6 +4659,31 @@ class Main {
         text.contains("        new RuntimeException(\"x\");"),
         "{text}"
     );
+}
+
+#[test]
+fn fix_all_preserves_boxing_receiver_effects_and_valid_unboxing_syntax() {
+    let fx = fixture(
+        r#"
+class Main {
+    static Integer receiver() { throw new RuntimeException(); }
+    void f(Integer n, int x) {
+        Integer a = receiver().valueOf(x);
+        Integer b = Integer.valueOf(x);
+        int c = n . intValue();
+        System.out.println(a + b + c);
+    }
+}
+"#,
+    );
+    let fix = crate::assists::fix_all(&fx.db, fx.file().file_id).expect("safe boxing edits");
+    let text = apply_change(&fx, &fix.change).remove(0).1;
+    assert!(
+        text.contains("Integer a = receiver().valueOf(x);"),
+        "{text}"
+    );
+    assert!(text.contains("Integer b = x;"), "{text}");
+    assert!(text.contains("int c = n ;"), "{text}");
 }
 
 #[test]
@@ -7074,4 +7255,38 @@ class Main {
     assert!(text.contains("names.stream().forEach"), "{text}");
     assert!(text.contains("receiver().valueOf(1)"), "{text}");
     assert!(text.contains("String safe = \"n=\" + 1;"), "{text}");
+}
+
+#[test]
+fn fix_all_preserves_array_dimension_annotations_and_comments() {
+    let fx = fixture(
+        r#"
+//- /app/Main.java
+package app;
+class Main {
+    @interface A {}
+    @interface B {}
+    int value @A [];
+    int @B [] matrix[];
+    int method() @A [] { return null; }
+    void f(int x @B [], int y[]) {
+        int local[/* keep */] = new int[1];
+    }
+    int @A[] multi @B [] /* dimension */ [];
+}
+"#,
+    );
+    let fix = crate::assists::fix_all(&fx.db, fx.files[0].file_id)
+        .expect("C-style array dimensions should be moved");
+    let text = apply_change(&fx, &fix.change).remove(0).1;
+    for expected in [
+        "int @A [] value;",
+        "int[] @B [] matrix;",
+        "int @A [] method()",
+        "void f(int @B [] x, int[] y)",
+        "int[/* keep */] local = new int[1];",
+        "int @B [] /* dimension */ [] @A[] multi;",
+    ] {
+        assert!(text.contains(expected), "missing {expected} in {text}");
+    }
 }

@@ -483,6 +483,8 @@ pub struct LombokConfig {
     pub default_private: bool,
     /// 工作区里（或源码根往上的目录里）某个 `lombok.config` 可能改变生成的构造器
     pub unknown_constructors: bool,
+    /// 同样的范围里有 `lombok.config` 写了 `lombok.accessors.*`：构建器的设置方法叫什么受它影响，没有建模
+    pub sets_accessors: bool,
 }
 
 impl LombokConfig {
@@ -605,6 +607,8 @@ pub(crate) struct LombokInput {
     pub(crate) class: Vec<SmolStr>,
     pub(crate) fields: Vec<FieldExtra>,
     pub(crate) builder_methods: Vec<BuilderMethod>,
+    /// 手写的构造器都带 `@Tolerate`：Lombok 当作没有。类里的构造器不确定时总是 `false`
+    pub(crate) only_tolerated: bool,
 }
 
 /// 一个字段的注解和它有没有初值（`@RequiredArgsConstructor` 等不管有初值的 final 字段）。
@@ -1570,6 +1574,9 @@ fn field_name_constants(
 
 /// 把生成的成员类型合并进用户自己写了一部分的同名类（常见的定制构建器的方式）：只补没写的成员。
 pub(crate) fn merge_into(existing: &mut ClassData, generated: ClassData) {
+    if generated.flags.contains(Modifiers::LOMBOK_KNOWN_BUILDER) {
+        existing.flags.insert(Modifiers::LOMBOK_KNOWN_BUILDER);
+    }
     for m in generated.methods {
         if m.is_constructor || declared(existing, &m.name, m.params.len()) {
             continue;
@@ -1646,7 +1653,7 @@ pub(crate) fn apply(
 
     let is_data = has(&class_ann, "Data");
     let is_value = has(&class_ann, "Value") && data.kind == ClassKind::Class;
-    let explicit_ctor = data.methods.iter().any(|m| m.is_constructor);
+    let explicit_ctor = !input.only_tolerated && data.methods.iter().any(|m| m.is_constructor);
 
     // `@UtilityClass`：类变成 final，所有成员变成静态的，构造器私有
     if has(&class_ann, "UtilityClass") && data.kind == ClassKind::Class {

@@ -1,6 +1,6 @@
 //! 不必要的装箱和拆箱（编译器会自动做）：
 //!
-//! - `Integer.valueOf(i)` / `new Integer(i)`（实参正好是对应的基本类型）用在需要 `Integer` 的地方；
+//! - `Integer.valueOf(i)`（实参正好是对应的基本类型）用在需要 `Integer` 的地方；
 //! - `n.intValue()`（`n` 是 `Integer`）用在需要 `int` 的地方。
 //!
 //! 只看初值、赋值右边、`return` 和运算符的操作数这些不影响重载选择的位置；方法实参不报。
@@ -136,34 +136,32 @@ fn boxed_class(db: &dyn Db, class: hir::ClassId) -> Option<PrimitiveType> {
     PrimitiveType::from_boxed_class(&class_header(db, class)?.binary_name)
 }
 
-/// `Integer.valueOf(i)` / `new Integer(i)`：返回实参和对应的基本类型。
-fn boxing_call(db: &dyn Db, result: &InferenceResult, expr: &SyntaxNode) -> Option<ast::Expr> {
-    let (name_range, args) = match expr.kind() {
-        SyntaxKind::METHOD_CALL => {
-            let call = ast::MethodCall::cast(expr.clone())?;
-            let name = call.name_ref()?;
-            if name.text() != "valueOf" {
-                return None;
-            }
-            (name.syntax().text_range(), call.arg_list()?)
+/// `Integer.valueOf(i)`：返回实参和对应的基本类型。
+fn boxing_call(db: &dyn Db, result: &InferenceResult, call: &ast::MethodCall) -> Option<ast::Expr> {
+    // A constructor guarantees a distinct object, while autoboxing may
+    // return a cached wrapper. Only valueOf is equivalent to autoboxing.
+    let name = call.name_ref()?;
+    if name.text() != "valueOf" {
+        return None;
+    }
+    // Java evaluates an expression used to qualify a static call, even
+    // when its result is null. Dropping that receiver can drop side effects
+    // or exceptions. Accept only a type qualifier (or an unqualified call).
+    if let Some(receiver) = call.receiver() {
+        let receiver_name = match receiver {
+            ast::Expr::NameExpr(n) => n.name_ref(),
+            ast::Expr::FieldAccess(a) => a.name_ref(),
+            _ => None,
+        }?;
+        if !matches!(
+            result.resolution(receiver_name.syntax().text_range()),
+            Some(Resolution::Class(_))
+        ) {
+            return None;
         }
-        SyntaxKind::NEW_EXPR => {
-            let new = ast::NewExpr::cast(expr.clone())?;
-            if new.body().is_some() {
-                return None;
-            }
-            let ast::Type::ClassType(ty) = new.ty()? else {
-                return None;
-            };
-            let name = ty
-                .syntax()
-                .descendants()
-                .filter_map(ast::NameRef::cast)
-                .last()?;
-            (name.syntax().text_range(), new.arg_list()?)
-        }
-        _ => return None,
-    };
+    }
+    let name_range = name.syntax().text_range();
+    let args = call.arg_list()?;
     let Resolution::Method(method) = result.resolution(name_range)? else {
         return None;
     };
@@ -176,7 +174,7 @@ fn boxing_call(db: &dyn Db, result: &InferenceResult, expr: &SyntaxNode) -> Opti
         return None;
     }
     // 结果正好是这个包装类
-    let ty = result.type_of(expr.text_range())?;
+    let ty = result.type_of(call.syntax().text_range())?;
     matches!(ty, Ty::Class(c, _) if *c == method.class).then_some(arg)
 }
 
@@ -204,15 +202,22 @@ fn unboxing_call(
     if method.class != *class {
         return None;
     }
-    let start = name
+    // The preceding token may be whitespace, a comment or a type
+    // argument, not the dot. Find the actual separator of this call.
+    let dot = call
         .syntax()
-        .first_token()
-        .and_then(|t| t.prev_token())
-        .filter(|t| t.kind() == SyntaxKind::DOT)
-        .map_or(name.syntax().text_range().start(), |t| {
-            t.text_range().start()
-        });
-    Some(TextRange::new(start, call.syntax().text_range().end()))
+        .children_with_tokens()
+        .find(|element| element.kind() == SyntaxKind::DOT)?
+        .into_token()?;
+    let range = TextRange::new(dot.text_range().start(), call.syntax().text_range().end());
+    // Do not discard comments while removing the call.
+    if std::iter::successors(dot.next_token(), |t| t.next_token())
+        .take_while(|t| t.text_range().start() < range.end())
+        .any(|t| t.kind().is_trivia() && t.kind() != SyntaxKind::WHITESPACE)
+    {
+        return None;
+    }
+    Some(range)
 }
 
 /// `class` 就是 `target`，或者嵌套在 `target` 里。
@@ -229,39 +234,33 @@ fn inside_class(db: &dyn Db, class: hir::ClassId, target: hir::ClassId) -> bool 
 
 pub(crate) fn unnecessary_boxing(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     let db = view.db;
-    if !view.file_contains("valueOf")
-        && !view.file_contains("Value()")
-        && !view.file_contains("new ")
-    {
+    if !view.file_contains("valueOf") && !view.file_contains("Value()") {
         return;
     }
     for file_body in &view.bodies {
         let body = file_body.id;
         let mut result: Option<std::sync::Arc<InferenceResult>> = None;
-        for expr in file_body.node.descendants() {
-            match expr.kind() {
-                SyntaxKind::METHOD_CALL | SyntaxKind::NEW_EXPR => {}
-                _ => continue,
-            }
-            // 快速过滤：只看可能相关的名字
-            let relevant = match expr.kind() {
-                SyntaxKind::METHOD_CALL => ast::MethodCall::cast(expr.clone())
-                    .and_then(|c| c.name_ref())
-                    .is_some_and(|n| n.text() == "valueOf" || n.text().ends_with("Value")),
-                _ => true,
+        for node in file_body.node.descendants() {
+            let Some(call) = ast::MethodCall::cast(node) else {
+                continue;
             };
+            let expr = call.syntax();
+            // Fast path: only calls to a possible boxing/unboxing method.
+            let relevant = call
+                .name_ref()
+                .is_some_and(|n| n.text() == "valueOf" || n.text().ends_with("Value"));
             if !relevant {
                 continue;
             }
             let result = result.get_or_insert_with(|| file_body.result(view));
-            if boxing_call(db, result, &expr).is_some() {
+            if boxing_call(db, result, &call).is_some() {
                 // 包装类自己（包括它的嵌套类，比如缓存）里的自动装箱会调用正在初始化的 `valueOf`
                 if let Some(Ty::Class(boxed, _)) = result.type_of(expr.text_range()) {
                     if inside_class(db, body.class(), *boxed) {
                         continue;
                     }
                 }
-                let wanted = target_type(view, result, &expr, false);
+                let wanted = target_type(view, result, expr, false);
                 if wanted.as_ref() == result.type_of(expr.text_range()) {
                     out.push(Diagnostic {
                         range: expr.text_range(),
@@ -273,16 +272,13 @@ pub(crate) fn unnecessary_boxing(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                 }
                 continue;
             }
-            let Some(call) = ast::MethodCall::cast(expr.clone()) else {
-                continue;
-            };
             let Some(range) = unboxing_call(db, result, &call) else {
                 continue;
             };
             let call_ty = result.type_of(expr.text_range()).cloned();
-            let redundant = match target_type(view, result, &expr, true) {
+            let redundant = match target_type(view, result, expr, true) {
                 Some(wanted) => call_ty.as_ref() == Some(&wanted),
-                None => unboxed_operand(result, &expr),
+                None => unboxed_operand(result, expr),
             };
             if redundant {
                 out.push(Diagnostic {
@@ -316,8 +312,64 @@ pub fn unnecessary_boxing_fixes(db: &dyn Db, file: SourceFile) -> Vec<(TextRange
                 .find(|n| n.text_range() == d.range)?;
             let body = view.body_of(&node)?;
             let result = view.infer(body);
-            let arg = boxing_call(db, &result, &node)?;
+            let arg = boxing_call(db, &result, &ast::MethodCall::cast(node)?)?;
             Some((d.range, arg.syntax().text().to_string()))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use test_fixture::fixture;
+
+    #[test]
+    fn boxing_fixes_preserve_evaluated_static_receivers() {
+        let src = r#"
+class Main {
+    static Integer factory() { throw new RuntimeException(); }
+    Integer direct(int n) { return Integer.valueOf(n); }
+    Integer qualified(int n) { return java.lang.Integer.valueOf(n); }
+    Integer evaluated(int n) { return factory().valueOf(n); }
+    Integer variable(Integer receiver, int n) { return receiver.valueOf(n); }
+}
+"#;
+        let fx = fixture(src);
+        let fixes = unnecessary_boxing_fixes(&fx.db, fx.file().source);
+        let src: &str = fx.file().source.text(&fx.db);
+        let edits: Vec<_> = fixes
+            .iter()
+            .map(|(range, replacement)| {
+                (
+                    &src[usize::from(range.start())..usize::from(range.end())],
+                    replacement.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            edits,
+            vec![
+                ("Integer.valueOf(n)", "n"),
+                ("java.lang.Integer.valueOf(n)", "n"),
+            ]
+        );
+    }
+
+    #[test]
+    fn unboxing_fixes_remove_the_dot_even_with_trivia() {
+        let src = "class Main { int convert(Integer n) { return n . intValue(); } }";
+        let fx = fixture(src);
+        let fixes = unnecessary_boxing_fixes(&fx.db, fx.file().source);
+        assert_eq!(fixes.len(), 1);
+        let (range, replacement) = &fixes[0];
+        let mut edited = src.to_owned();
+        edited.replace_range(
+            usize::from(range.start())..usize::from(range.end()),
+            replacement,
+        );
+        assert_eq!(
+            edited,
+            "class Main { int convert(Integer n) { return n ; } }"
+        );
+    }
 }

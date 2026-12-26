@@ -438,6 +438,354 @@ fn strip_generics(shown: &str) -> String {
     format!("{simple}{}", "[]".repeat(dims))
 }
 
+/// A resolved source link in the already rendered hover documentation.
+/// Offsets refer to the Markdown string, not the Java source text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HoverDocLink {
+    pub label: std::ops::Range<usize>,
+    pub file_id: base_db::FileId,
+    pub offset: TextSize,
+}
+
+fn strict_doc_type(db: &dyn Db, scope: &hir::TypeScope, path: &str) -> Option<hir::TypeNs> {
+    let parts: Vec<_> = path.split('.').map(str::to_owned).collect();
+    if parts
+        .iter()
+        .any(|p| p.is_empty() || !p.chars().all(is_ident_char))
+    {
+        return None;
+    }
+    hir::resolve_type_path(db, scope, &parts)
+}
+
+fn strict_doc_param(db: &dyn Db, scope: &hir::TypeScope, parameter: &str) -> Option<hir::Ty> {
+    use hir::{PrimitiveType as P, Ty, TypeNs};
+    let mut words = parameter.split_whitespace();
+    let mut word = words.next()?;
+    // Javadoc also permits a parameter name. Do not guess if the written
+    // type itself is incomplete (e.g. a separated array suffix).
+    if let Some(name) = words.next() {
+        if !name.chars().all(is_ident_char) || words.next().is_some() {
+            return None;
+        }
+    }
+    let mut dims = 0;
+    if let Some(base) = word.strip_suffix("...") {
+        word = base;
+        dims += 1;
+    }
+    while let Some(base) = word.strip_suffix("[]") {
+        word = base;
+        dims += 1;
+    }
+    let mut ty = match word {
+        "boolean" => Ty::Primitive(P::Boolean),
+        "byte" => Ty::Primitive(P::Byte),
+        "short" => Ty::Primitive(P::Short),
+        "char" => Ty::Primitive(P::Char),
+        "int" => Ty::Primitive(P::Int),
+        "long" => Ty::Primitive(P::Long),
+        "float" => Ty::Primitive(P::Float),
+        "double" => Ty::Primitive(P::Double),
+        _ => match strict_doc_type(db, scope, word)? {
+            TypeNs::Class(class) => Ty::class(class),
+            TypeNs::TypeParam(param) => Ty::TypeParam(param),
+        },
+    };
+    for _ in 0..dims {
+        ty = Ty::array(ty);
+    }
+    Some(ty)
+}
+
+// Unlike interactive definition lookup, never manufacture a hyperlink using
+// the same-arity or first-overload fallback when the written reference does
+// not resolve. Compare erased, resolved type identities, not simple names.
+fn find_exact_doc_member(
+    db: &dyn Db,
+    platform: hir::Platform,
+    class: ClassId,
+    name: &str,
+    params: Option<&[hir::Ty]>,
+) -> Option<Definition> {
+    let constructor = class_data(db, class).is_some_and(|data| data.name == name);
+    let mut classes = vec![class];
+    // Constructors belong to their owner and are never inherited.
+    if !constructor {
+        classes.extend(all_supers(db, class).iter().copied());
+    }
+    for c in classes {
+        let Some(data) = class_data(db, c) else {
+            continue;
+        };
+        if params.is_none() {
+            if let Some((idx, _)) = data.field_named(name) {
+                return Some(Definition::Field(FieldId { class: c, idx }));
+            }
+        }
+        let candidates: Vec<_> = if constructor {
+            data.constructors()
+                .map(|(idx, _)| MethodId { class: c, idx })
+                .collect()
+        } else {
+            data.methods_named(name)
+                .map(|(idx, _)| MethodId { class: c, idx })
+                .collect()
+        };
+        let mut matches = candidates.into_iter().filter(|method| {
+            params.is_none_or(|params| {
+                let sig = method_sig(db, *method);
+                sig.params.len() == params.len()
+                    && sig.params.iter().zip(params).all(|(actual, expected)| {
+                        let actual = actual.erasure(db, platform);
+                        let expected = expected.erasure(db, platform);
+                        !actual.is_unknown() && !expected.is_unknown() && actual == expected
+                    })
+            })
+        });
+        if let Some(method) = matches.next() {
+            return matches
+                .next()
+                .is_none()
+                .then_some(Definition::Method(method));
+        }
+    }
+    None
+}
+
+fn exact_doc_reference(
+    db: &dyn Db,
+    file: SourceFile,
+    token: &SyntaxToken,
+    reference: &str,
+) -> Option<Definition> {
+    // A module-qualified reference needs module-aware resolution; the current
+    // type scope alone is insufficient to prove its destination.
+    if reference.contains('/') {
+        return None;
+    }
+    let sema = Semantics::new(db);
+    let scope = sema.type_scope(file, &doc_scope_node(token)?);
+    let Some((owner, member)) = reference.split_once('#') else {
+        return Some(match strict_doc_type(db, &scope, reference)? {
+            hir::TypeNs::Class(class) => Definition::Class(class),
+            hir::TypeNs::TypeParam(param) => Definition::TypeParam(param),
+        });
+    };
+    let (name, params) = if let Some((name, rest)) = member.split_once('(') {
+        let rest = rest.strip_suffix(')')?;
+        let params = if rest.trim().is_empty() {
+            Vec::new()
+        } else {
+            rest.split(',')
+                .map(|param| strict_doc_param(db, &scope, param))
+                .collect::<Option<Vec<_>>>()?
+        };
+        (name, Some(params))
+    } else {
+        (member, None)
+    };
+    if name.is_empty() || !name.chars().all(is_ident_char) {
+        return None;
+    }
+    let class = if owner.is_empty() {
+        scope.class?
+    } else {
+        match strict_doc_type(db, &scope, owner)? {
+            hir::TypeNs::Class(class) => class,
+            _ => return None,
+        }
+    };
+    // An explicit owner (or the documented class) is required; avoid guessing
+    // an outer class when a closer declaration is ambiguous.
+    find_exact_doc_member(
+        db,
+        hir::Platform::of_file(db, file),
+        class,
+        name,
+        params.as_deref(),
+    )
+}
+
+// Check the position before the inline-code label. Adding a Markdown link in
+// a code block/span or in an existing link would change the rendered text.
+fn prose_position(markdown: &str, offset: usize) -> bool {
+    let mut position = 0;
+    let mut ticks = None;
+    let mut brackets = 0usize;
+    for (line, code) in markdown
+        .split_inclusive('\n')
+        .zip(crate::javadoc::markdown_code_lines(markdown))
+    {
+        let end = position + line.len();
+        if code || line.trim().is_empty() {
+            ticks = None;
+            brackets = 0;
+        }
+        if !code {
+            let prefix = &line.as_bytes()[..offset.saturating_sub(position).min(line.len())];
+            let mut i = 0;
+            while i < prefix.len() {
+                match prefix[i] {
+                    b'`' => {
+                        let count = prefix[i..].iter().take_while(|&&c| c == b'`').count();
+                        if ticks == Some(count) {
+                            ticks = None;
+                        } else if ticks.is_none() {
+                            ticks = Some(count);
+                        }
+                        i += count;
+                        continue;
+                    }
+                    b'\\' if ticks.is_none() => {
+                        i += 2;
+                        continue;
+                    }
+                    b'[' if ticks.is_none() => brackets += 1,
+                    b']' if ticks.is_none() => brackets = brackets.saturating_sub(1),
+                    _ => {}
+                }
+                i += 1;
+            }
+        }
+        if offset < end {
+            return !code
+                && ticks.is_none()
+                && brackets == 0
+                && !markdown[..offset].ends_with(['!', '\\']);
+        }
+        position = end;
+    }
+    false
+}
+
+/// Resolved links in a direct block Javadoc comment. Use private markers
+/// during an additional render pass to obtain exact label ranges, rather
+/// than searching for label text that may occur in code or elsewhere.
+/// The marker-free rendering must match the normal docs byte for byte.
+pub fn hover_doc_links(
+    db: &dyn Db,
+    file: SourceFile,
+    token: &SyntaxToken,
+    plain: &str,
+) -> Vec<HoverDocLink> {
+    const START: char = '\u{E001}';
+    const END: char = '\u{E002}';
+    let raw = token.text();
+    if raw.contains([START, END]) || !raw.starts_with("/**") {
+        return Vec::new();
+    }
+    let mut refs = Vec::new();
+    let mut cursor = 0;
+    while let Some(at) = raw[cursor..].find("{@") {
+        let start = cursor + at;
+        let inner_start = start + 2;
+        let Some(end) = crate::javadoc::inline_tag_end(&raw[inner_start..]) else {
+            break;
+        };
+        cursor = inner_start + end + 1;
+        let inner = &raw[inner_start..cursor - 1];
+        let Some(tag_end) = inner.find(char::is_whitespace) else {
+            continue;
+        };
+        if !matches!(&inner[..tag_end], "link" | "linkplain") {
+            continue;
+        }
+        let content = &inner[tag_end..];
+        let reference_start = inner_start + tag_end + content.len() - content.trim_start().len();
+        let reference_end = reference_end(raw, reference_start).min(cursor - 1);
+        if reference_end <= reference_start
+            || !raw[reference_end..cursor - 1]
+                .chars()
+                .next()
+                .is_none_or(char::is_whitespace)
+        {
+            continue;
+        }
+        let Some(def) = exact_doc_reference(db, file, token, &raw[reference_start..reference_end])
+        else {
+            continue;
+        };
+        let Some(source) = def.source(db) else {
+            continue;
+        };
+        let file_id = source.file.file_id(db);
+        if !base_db::file_entry(db, file_id)
+            .is_some_and(|e| matches!(e.kind, base_db::FileKind::Workspace { .. }))
+        {
+            continue;
+        }
+        refs.push((start..cursor, file_id, source.focus_range.start()));
+    }
+    if refs.is_empty() {
+        return Vec::new();
+    }
+
+    let mut marked = String::with_capacity(raw.len());
+    let mut cursor = 0;
+    for (id, (range, _, _)) in refs.iter().enumerate() {
+        marked.push_str(&raw[cursor..range.start]);
+        marked.push_str(&format!("{START}s{id}{END}"));
+        marked.push_str(&raw[range.clone()]);
+        marked.push_str(&format!("{START}e{id}{END}"));
+        cursor = range.end;
+    }
+    marked.push_str(&raw[cursor..]);
+    let rendered = crate::javadoc::javadoc_to_markdown(&marked);
+    let mut clean = String::with_capacity(plain.len());
+    let mut links = Vec::new();
+    let mut rest = rendered.as_str();
+    let mut pending = None;
+    while let Some(at) = rest.find(START) {
+        clean.push_str(&rest[..at]);
+        rest = &rest[at + START.len_utf8()..];
+        let Some(end) = rest.find(END) else {
+            return Vec::new();
+        };
+        let marker = &rest[..end];
+        rest = &rest[end + END.len_utf8()..];
+        if let Some(id) = marker
+            .strip_prefix('s')
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            if pending.replace((id, clean.len())).is_some() {
+                return Vec::new();
+            }
+        } else if let Some(id) = marker
+            .strip_prefix('e')
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            let Some((open, start)) = pending.take() else {
+                return Vec::new();
+            };
+            if open != id || id >= refs.len() {
+                return Vec::new();
+            }
+            let (_, file_id, offset) = &refs[id];
+            links.push(HoverDocLink {
+                label: start..clean.len(),
+                file_id: *file_id,
+                offset: *offset,
+            });
+        } else {
+            return Vec::new();
+        }
+    }
+    clean.push_str(rest);
+    if pending.is_some() || links.len() != refs.len() || clean != plain {
+        return Vec::new();
+    }
+    links.retain(|link| {
+        let label = &plain[link.label.clone()];
+        let inline_code = label
+            .strip_prefix('`')
+            .and_then(|label| label.strip_suffix('`'));
+        inline_code.is_some_and(|label| !label.is_empty() && !label.contains(['`', '\n']))
+            && prose_position(plain, link.label.start)
+    });
+    links
+}
+
 /// 光标在文档注释里的一个引用名字上时，它的范围和解析结果。
 pub fn definition_at(
     db: &dyn Db,

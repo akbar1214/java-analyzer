@@ -376,7 +376,14 @@ impl Inference {
                         continue;
                     }
                     let known: Vec<TypeParamId> = self.bindings.iter().map(|(id, _)| id).collect();
-                    self.unify(db, platform, &declared, &binding);
+                    // `B extends FooBuilder<C, B>` 绑定成 `FooBuilder<?, ?>` 时先捕获，不然 `C` 会从 `Foo`
+                    // 变成 `Object`
+                    if declared.type_args().contains(&Ty::TypeParam(param)) {
+                        let captured = Subst::capture_receiver(db, platform, &binding);
+                        self.unify(db, platform, &declared, &captured);
+                    } else {
+                        self.unify(db, platform, &declared, &binding);
+                    }
                     // 由近似的绑定推出来的也是近似的
                     if self.approximate.contains(&param) {
                         for (id, _) in self.bindings.iter() {
@@ -473,6 +480,8 @@ pub struct Call {
     pub sig: Arc<MethodSig>,
     /// 接收者带来的代换（声明类的类型参数）
     pub receiver_subst: Subst,
+    /// [`MethodCandidate::throws`] of the chosen candidate
+    pub inherited_throws: Option<Arc<[Ty]>>,
     /// 方法（以及菱形构造时的类）的类型参数推断状态
     pub inference: Inference,
     /// 是否按可变参数展开的形式调用
@@ -562,6 +571,9 @@ impl Call {
     /// （显式写出的和由实参、目标类型推出的）。推断不出来的类型参数原样保留，
     /// 调用方必须保守处理。
     pub fn throws(&self) -> Vec<Ty> {
+        if let Some(throws) = &self.inherited_throws {
+            return throws.to_vec();
+        }
         self.sig
             .throws
             .iter()
@@ -849,7 +861,7 @@ struct Scored {
 /// 候选方法的有效签名。接收者是原始类型时成员签名整体擦除（JLS §4.8）：类型实参去掉，
 /// 方法自己的类型参数也去掉，`<R> R map(Function<? super T, ? extends R>)` 变成
 /// `Object map(Function)`。
-fn effective_sig(
+pub(crate) fn effective_sig(
     db: &dyn Db,
     platform: hir_def::Platform,
     candidate: &MethodCandidate,
@@ -883,24 +895,23 @@ pub fn resolve_call(
     let mut scored: Vec<Scored> = Vec::new();
     let mut fallback: Option<Call> = None;
     let mut fallback_arity_matches = false;
+    let mut wrong_type_arity_fallback = None;
+    let mut wrong_type_arity_matches = false;
 
     for candidate in candidates {
         let sig = effective_sig(db, platform, candidate);
-        // 显式写出的类型实参个数必须和方法的类型参数个数相同，否则这个方法不适用
-        // （JLS §15.12.2.1、§15.9.3）：`new <String> G(null)` 不会选 `<T, U> G(String)`。
-        // 原始类型的接收者上显式类型实参会被忽略（JLS §4.8），按声明处的类型参数个数检查。
-        let declared_type_params = method_sig(db, candidate.id).n_type_params;
-        if !explicit_type_args.is_empty()
-            && explicit_type_args.len() != declared_type_params as usize
-        {
-            continue;
-        }
+        // Explicit type arguments constrain generic candidates only. A
+        // non-generic method/constructor (including an erased raw member)
+        // can still be invoked with explicit type arguments (JLS 15.12.2.1).
+        let wrong_type_arity = !explicit_type_args.is_empty()
+            && sig.n_type_params != 0
+            && explicit_type_args.len() != sig.n_type_params as usize;
         let method_owner = GenericOwner::Method(candidate.id);
         let mut owners = vec![method_owner];
         owners.extend_from_slice(extra_owners);
 
         // 擦除后的候选没有自己的类型参数，显式类型实参不参与检查
-        let explicit = !explicit_type_args.is_empty() && !candidate.raw;
+        let explicit = !explicit_type_args.is_empty() && sig.n_type_params != 0;
         let n = sig.params.len();
         let fixed_arity = args.len() == n;
         let variable_arity = sig.varargs && n > 0 && args.len() >= n - 1;
@@ -921,6 +932,7 @@ pub fn resolve_call(
                 method: candidate.id,
                 sig: sig.clone(),
                 receiver_subst: candidate.subst.clone(),
+                inherited_throws: candidate.throws.clone(),
                 inference,
                 varargs_expanded,
                 applicable: true,
@@ -940,6 +952,15 @@ pub fn resolve_call(
 
         // 兜底候选：优先选参数个数对得上的第一个
         let arity_matches = fixed_arity || variable_arity;
+        if wrong_type_arity {
+            // Preserve a rejected candidate only as a last-resort tentative
+            // choice so the caller can diagnose the invalid type-argument count.
+            if wrong_type_arity_fallback.is_none() || (arity_matches && !wrong_type_arity_matches) {
+                wrong_type_arity_fallback = Some(make_call(variable_arity && !fixed_arity));
+                wrong_type_arity_matches = arity_matches;
+            }
+            continue;
+        }
         if fallback.is_none() || (arity_matches && !fallback_arity_matches) {
             fallback = Some(make_call(variable_arity && !fixed_arity));
             fallback_arity_matches = arity_matches;
@@ -1025,7 +1046,7 @@ pub fn resolve_call(
     }
 
     // 没有适用的候选：返回参数个数最接近的一个，让跳转、悬停等功能仍然可用
-    fallback.map(|call| Call {
+    fallback.or(wrong_type_arity_fallback).map(|call| Call {
         applicable: false,
         tentative: true,
         ..call
@@ -1104,13 +1125,14 @@ pub fn certainly_violates_bounds(
     args: &[Arg],
 ) -> bool {
     let sig = method_sig(db, candidate.id);
-    if sig.n_type_params == 0 || sig.params.len() != args.len() {
+    if candidate.raw || sig.n_type_params == 0 || sig.params.len() != args.len() {
         return false;
     }
     let mut call = Call {
         method: candidate.id,
         sig: sig.clone(),
         receiver_subst: candidate.subst.clone(),
+        inherited_throws: None,
         inference: Inference::new(vec![GenericOwner::Method(candidate.id)]),
         varargs_expanded: false,
         applicable: true,

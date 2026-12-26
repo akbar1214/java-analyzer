@@ -18,8 +18,9 @@ use crate::data::{
     MethodData, Modifiers, ModuleDeclData, Name, NullAnnotation, ParamData, PathSegment,
     PrimitiveType, TypeParamData, TypeRef, WildcardBound,
 };
+use crate::lombok_constructors::Known;
 
-/// 声明下标 → 语法节点。
+/// 声明下标 → 语法节点。块的结尾也占一个下标（[`crate::data::LocalClass::scope_end`]），它不对应节点。
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct SourceMap {
     decls: Vec<SyntaxNodePtr>,
@@ -144,7 +145,7 @@ pub fn lower_file_with(
 
     let mut ctx = Ctx {
         lombok_config: lombok,
-        imports: crate::lombok_constructors::Imports::new(&imports),
+        imports: crate::lombok_constructors::Imports::new(&imports, &package),
         package: package.clone(),
         classes: Vec::new(),
         decls: Vec::new(),
@@ -171,10 +172,19 @@ pub fn lower_file_with(
         ..
     } = ctx;
     let mut classes: Vec<ClassData> = classes.into_iter().flatten().collect();
-    let known = |class: &ClassData| class.flags.contains(Modifiers::LOMBOK_KNOWN_CONSTRUCTORS);
-    if classes.iter().any(known) && !crate::lombok_constructors::file_is_plain(cu) {
-        for class in &mut classes {
-            class.flags.remove(Modifiers::LOMBOK_KNOWN_CONSTRUCTORS);
+    for (what, flags) in [
+        (Known::Constructors, Modifiers::LOMBOK_KNOWN_CONSTRUCTORS),
+        (
+            Known::Members,
+            Modifiers::LOMBOK_KNOWN_MEMBERS | Modifiers::LOMBOK_KNOWN_BUILDER,
+        ),
+    ] {
+        if classes.iter().any(|class| class.flags.0 & flags != 0)
+            && !crate::lombok_constructors::file_is_plain(cu, what)
+        {
+            for class in &mut classes {
+                class.flags.remove(flags);
+            }
         }
     }
     let classes = classes.into_iter().map(Arc::new).collect();
@@ -255,6 +265,7 @@ impl Ctx<'_> {
                 outer: SmolStr::new(*outer_binary),
                 owner: *owner,
                 decl: decl_idx,
+                scope_end: DeclIdx::MAX,
             });
         }
         if let Some(outer) = outer {
@@ -405,9 +416,35 @@ impl Ctx<'_> {
             crate::lombok_constructors::may_be_lombok(annotation, decl, &self.imports)
                 && !crate::lombok_constructors::has_no_effect(annotation, decl, &self.imports)
         });
+        let known = |what| {
+            kind == ClassKind::Class
+                && !self.lombok_config.unknown_constructors
+                && crate::lombok_constructors::is_known(decl, &self.imports, what)
+        };
+        if known(Known::Constructors) {
+            data.flags.insert(Modifiers::LOMBOK_KNOWN_CONSTRUCTORS);
+            lombok.only_tolerated = crate::lombok_constructors::only_tolerated_constructors(decl);
+        }
+        let known_members = known(Known::Members);
+        if known_members {
+            data.flags.insert(Modifiers::LOMBOK_KNOWN_MEMBERS);
+        }
+        // 首字母转大写时，ASCII 以外的字母有的和 Lombok 转得不一样（`ß`）
+        let plain_names = !data.fields.iter().any(|f| {
+            f.name
+                .starts_with(|c: char| !c.is_ascii() && c.is_lowercase())
+        });
         // Lombok 生成的成员要先于"隐式无参构造器"的判断
         let members = &mut self.classes[slot + 1..];
-        for generated in crate::lombok::apply(&mut data, &lombok, self.lombok_config, members) {
+        for mut generated in crate::lombok::apply(&mut data, &lombok, self.lombok_config, members) {
+            // 成员都确定的类只会生成构建器这一个成员类型
+            if known_members
+                && plain_names
+                && !self.lombok_config.sets_accessors
+                && crate::lombok_constructors::declares_plain_builder(decl, &generated.name)
+            {
+                generated.flags.insert(Modifiers::LOMBOK_KNOWN_BUILDER);
+            }
             // 用户自己写了一部分的同名成员类型（定制的构建器）：只补缺的成员
             let existing = self.classes[slot + 1..]
                 .iter_mut()
@@ -420,12 +457,6 @@ impl Ctx<'_> {
                     self.classes.push(Some(generated));
                 }
             }
-        }
-        if kind == ClassKind::Class
-            && !self.lombok_config.unknown_constructors
-            && crate::lombok_constructors::is_known(decl, &self.imports)
-        {
-            data.flags.insert(Modifiers::LOMBOK_KNOWN_CONSTRUCTORS);
         }
         if crate::lombok_constructors::has_builder(decl.modifier_list()) {
             data.flags.insert(Modifiers::LOMBOK_BUILDER);
@@ -556,8 +587,12 @@ impl Ctx<'_> {
     fn lower_local_types(&mut self, member: &SyntaxNode, outer: &str, owner: Option<u32>) {
         let mut walk = member.preorder();
         while let Some(event) = walk.next() {
-            let syntax::WalkEvent::Enter(node) = event else {
-                continue;
+            let node = match event {
+                syntax::WalkEvent::Enter(node) => node,
+                syntax::WalkEvent::Leave(node) => {
+                    self.close_local_scope(&node);
+                    continue;
+                }
             };
             if node == *member {
                 continue;
@@ -598,6 +633,35 @@ impl Ctx<'_> {
         }
     }
 
+    /// 走出一个块或 `case` 分支：里面直接声明的局部类到这里为止（JLS §6.3）。在块的结尾登记一个
+    /// 声明下标，块后面的位置的界限就大于它。
+    fn close_local_scope(&mut self, block: &SyntaxNode) {
+        if !matches!(block.kind(), SyntaxKind::BLOCK | SyntaxKind::SWITCH_CASE) {
+            return;
+        }
+        let declared: Vec<SyntaxNodePtr> = block
+            .children()
+            .filter(|child| ast::TypeDecl::can_cast(child.kind()))
+            .map(|child| SyntaxNodePtr::new(&child))
+            .collect();
+        if declared.is_empty() {
+            return;
+        }
+        let end = self.decls.len() as DeclIdx;
+        self.decls.push(SyntaxNodePtr::end_of(block));
+        // 块里的局部类都在末尾
+        let start = block.text_range().start();
+        for local in self.local_classes.iter_mut().rev() {
+            let decl = self.decls[local.decl as usize];
+            if decl.text_range().start() < start {
+                break;
+            }
+            if declared.contains(&decl) {
+                local.scope_end = end;
+            }
+        }
+    }
+
     /// 匿名类：二进制名是 `Outer$1`，父类型是 `new` 后面的类型（是接口时也放在 `superclass` 里，
     /// 签名层不知道它是不是接口）。没有构造器，也没有合成成员。
     fn lower_anonymous(
@@ -625,6 +689,7 @@ impl Ctx<'_> {
             outer: SmolStr::new(outer),
             owner,
             decl: decl_idx,
+            scope_end: DeclIdx::MAX,
         });
         let mut data = ClassData {
             name: Name::default(),

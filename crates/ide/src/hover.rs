@@ -25,6 +25,7 @@ pub struct HoverResult {
     pub container: Option<String>,
     /// 已转成 Markdown 的文档
     pub docs: Option<String>,
+    pub doc_links: Vec<ide_db::doc_links::HoverDocLink>,
 }
 
 impl HoverResult {
@@ -233,6 +234,7 @@ pub(crate) fn hover_for_definition(db: &dyn Db, def: &Definition) -> HoverResult
         signature,
         container,
         docs: docs_of(db, def),
+        doc_links: Vec::new(),
     }
 }
 
@@ -444,6 +446,7 @@ pub(crate) fn hover(db: &dyn Db, position: FilePosition) -> Option<RangeInfo<Hov
                 signature,
                 container: Some(files.join(", ")),
                 docs: None,
+                doc_links: Vec::new(),
             },
         });
     }
@@ -452,6 +455,11 @@ pub(crate) fn hover(db: &dyn Db, position: FilePosition) -> Option<RangeInfo<Hov
     }
     if let Some((range, def)) = definition_at(db, file, position.offset) {
         let mut info = hover_for_definition(db, &def);
+        if let Some(docs) = &info.docs {
+            if let Some((doc_file, token)) = def.block_doc_comment(db) {
+                info.doc_links = ide_db::doc_links::hover_doc_links(db, doc_file, &token, docs);
+            }
+        }
         // 调用处：签名换成代入了接收者和推断出的类型实参之后的样子，声明的签名放在下面
         if let Definition::Method(method) = def {
             if let Some(instantiated) = instantiated_signature(db, file, position.offset, method)
@@ -459,6 +467,10 @@ pub(crate) fn hover(db: &dyn Db, position: FilePosition) -> Option<RangeInfo<Hov
             {
                 let declared = std::mem::replace(&mut info.signature, instantiated);
                 let line = base_db::tr!("声明：`{declared}`", "Declared as `{declared}`");
+                for link in &mut info.doc_links {
+                    link.label.start += line.len() + 2;
+                    link.label.end += line.len() + 2;
+                }
                 info.docs = Some(match info.docs.take() {
                     Some(docs) => format!("{line}\n\n{docs}"),
                     None => line,
@@ -472,6 +484,10 @@ pub(crate) fn hover(db: &dyn Db, position: FilePosition) -> Option<RangeInfo<Hov
             .chain(crate::beans::hover_lines(db, &def))
             .reduce(|a, b| format!("{a}\n\n{b}"));
         if let Some(lines) = extra {
+            for link in &mut info.doc_links {
+                link.label.start += lines.len() + 7;
+                link.label.end += lines.len() + 7;
+            }
             info.docs = Some(match info.docs.take() {
                 Some(docs) => format!("{lines}\n\n---\n\n{docs}"),
                 None => lines,
@@ -508,6 +524,7 @@ pub(crate) fn hover(db: &dyn Db, position: FilePosition) -> Option<RangeInfo<Hov
             signature: ty.display(db),
             container: None,
             docs: None,
+            doc_links: Vec::new(),
         },
     })
 }

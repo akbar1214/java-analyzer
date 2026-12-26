@@ -127,6 +127,9 @@ struct RawParent {
     artifact: String,
     version: String,
     relative_path: Option<String>,
+    /// Maven 4 may fill an omitted parent version from the local model,
+    /// including an interpolated CI-friendly version.
+    version_inferred: bool,
 }
 
 /// `<distributionManagement><relocation>`：构件已经搬到别的坐标，Maven 解析时改按新坐标找。
@@ -641,7 +644,7 @@ fn aggregated_module_roots(root: &Path, pom: &RawPom) -> Option<Vec<PathBuf>> {
         parent_pom = parent_pom.join("pom.xml");
     }
     let found = read_raw_pom(&parent_pom)
-        .filter(|aggregator| aggregator.artifact == parent.artifact)
+        .filter(|aggregator| local_parent_matches(parent, aggregator))
         .and_then(|aggregator| modules_besides(root, &parent_pom, &aggregator));
     if found.is_some() || parent.relative_path.is_some() {
         return found;
@@ -649,22 +652,59 @@ fn aggregated_module_roots(root: &Path, pom: &RawPom) -> Option<Vec<PathBuf>> {
     sibling_dirs(root).into_iter().find_map(|dir| {
         let path = dir.join("pom.xml");
         let aggregator = read_raw_pom(&path)?;
-        let group = aggregator
-            .group
-            .as_deref()
-            .or(aggregator.parent.as_ref().map(|p| p.group.as_str()));
-        let version = aggregator
-            .version
-            .as_deref()
-            .or(aggregator.parent.as_ref().map(|p| p.version.as_str()));
-        let matches = aggregator.artifact == parent.artifact
-            && group == Some(parent.group.as_str())
-            && (parent.version.is_empty() || version == Some(parent.version.as_str()));
-        if !matches {
+        if !local_parent_matches(parent, &aggregator) {
             return None;
         }
         modules_besides(root, &path, &aggregator)
     })
+}
+
+/// A relative path is only a hint. Maven checks the candidate's raw GAV
+/// (including group and version inherited from its own parent), and otherwise
+/// resolves the declared parent from the repository. Version ranges may match
+/// a local version, but a different literal version must not be used.
+fn local_parent_matches(parent: &RawParent, candidate: &RawPom) -> bool {
+    let Some((group, artifact, version)) = raw_pom_coordinates(candidate) else {
+        return false;
+    };
+    if group != parent.group || artifact != parent.artifact {
+        return false;
+    }
+    if parent.version.is_empty() || version == parent.version {
+        return true;
+    }
+    // Only a version filled in by Maven 4's local-parent inference is
+    // compared after interpolation. Maven 3 compares explicit raw versions,
+    // including literal CI-friendly expressions such as `${revision}`.
+    if parent.version_inferred && interpolated_local_version(candidate, version) == parent.version {
+        return true;
+    }
+    parse_range(&parent.version)
+        .is_some_and(|ranges| ranges.iter().any(|range| in_range(version, range)))
+}
+
+fn raw_pom_coordinates(pom: &RawPom) -> Option<(&str, &str, &str)> {
+    let group = pom
+        .group
+        .as_deref()
+        .or_else(|| pom.parent.as_ref().map(|parent| parent.group.as_str()))?;
+    let version = pom
+        .version
+        .as_deref()
+        .or_else(|| pom.parent.as_ref().map(|parent| parent.version.as_str()))?;
+    Some((group, &pom.artifact, version))
+}
+
+fn interpolated_local_version(pom: &RawPom, version: &str) -> String {
+    let mut properties: FxHashMap<String, String> = pom.properties.iter().cloned().collect();
+    USER_PROPERTIES.with(|user| {
+        properties.extend(
+            user.borrow()
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        )
+    });
+    interpolate(version, &properties)
 }
 
 /// `aggregator`（位于 `aggregator_pom`）的 `<modules>` 列出了 `root` 时，它聚合的其他模块目录。
@@ -738,17 +778,13 @@ fn infer_parent(pom_path: &Path, parent: &mut RawParent, depth: u32) {
         };
         let coordinates =
             read_raw_pom_at(&local, PomRole::Project, Some(depth + 1)).and_then(|found| {
-                let group = found
-                    .group
-                    .or_else(|| found.parent.as_ref().map(|p| p.group.clone()))?;
-                let version = found.version.or_else(|| found.parent.map(|p| p.version))?;
-                // CI 友好的版本号（`${revision}`）：Maven 4 补的是插值后的版本
-                let mut properties: FxHashMap<String, String> =
-                    found.properties.into_iter().collect();
-                USER_PROPERTIES.with(|user| {
-                    properties.extend(user.borrow().iter().map(|(k, v)| (k.clone(), v.clone())))
-                });
-                Some((group, found.artifact, interpolate(&version, &properties)))
+                let (group, artifact, version) = raw_pom_coordinates(&found)?;
+                // Maven 4 fills the interpolated CI-friendly version.
+                Some((
+                    group.to_owned(),
+                    artifact.to_owned(),
+                    interpolated_local_version(&found, version),
+                ))
             });
         LOCAL_PARENTS.with(|m| {
             if let Some(m) = m.borrow_mut().as_mut() {
@@ -765,6 +801,7 @@ fn infer_parent(pom_path: &Path, parent: &mut RawParent, depth: u32) {
         && fits(&parent.artifact, &artifact)
         && fits(&parent.version, &version)
     {
+        parent.version_inferred = parent.version.is_empty();
         parent.group = group;
         parent.artifact = artifact;
         parent.version = version;
@@ -842,6 +879,7 @@ fn parse_raw_pom(path: &Path, content: &str, role: PomRole, depth: Option<u32>) 
             artifact: text(parent, "artifactId").unwrap_or_default(),
             version: text(parent, "version").unwrap_or_default(),
             relative_path: parent.child("relativePath").map(|n| n.text.clone()),
+            version_inferred: false,
         };
         if let Some(depth) = depth {
             if parent.group.is_empty() || parent.artifact.is_empty() || parent.version.is_empty() {
@@ -1492,6 +1530,37 @@ struct Managed {
 // `kotlin-bom` 管理的 `kotlin-stdlib-common:pom` 不能改 jar 依赖的版本
 type ManagedKey = (String, String, String, Option<String>);
 
+/// 受管条目表：受管键 → 受管版本信息。
+type ManagedMap = FxHashMap<ManagedKey, Managed>;
+/// 导入的 BOM 组合（路径与读取身份，依次）。
+type ImportedManagedKey = Vec<(PathBuf, PomRole)>;
+
+/// 一个 POM 的有效 `<dependencyManagement>`：自己（含继承来的）声明的条目优先，其次是导入的 BOM，
+/// 先导入的优先。
+///
+/// BOM 带来的条目常有上千条，许多模块导入同一组 BOM。它们放在按 BOM 组合共享的表里
+/// （见 [`Resolver::imported_managed`]），不在每个 POM 里各复制一份。
+#[derive(Clone, Debug, Default)]
+struct ManagedTable {
+    own: ManagedMap,
+    imported: Arc<ManagedMap>,
+}
+
+impl ManagedTable {
+    fn get(&self, key: &ManagedKey) -> Option<&Managed> {
+        self.own.get(key).or_else(|| self.imported.get(key))
+    }
+
+    /// 所有生效的条目，每个键一次
+    fn iter(&self) -> impl Iterator<Item = (&ManagedKey, &Managed)> {
+        self.own.iter().chain(
+            self.imported
+                .iter()
+                .filter(|(key, _)| !self.own.contains_key(*key)),
+        )
+    }
+}
+
 /// 继承、插值之后的有效 POM。
 #[derive(Clone, Debug, Default)]
 struct Effective {
@@ -1501,7 +1570,7 @@ struct Effective {
     dir: PathBuf,
     properties: FxHashMap<String, String>,
     deps: Vec<RawDep>,
-    managed: FxHashMap<ManagedKey, Managed>,
+    managed: ManagedTable,
     /// 继承链上没插值的 `<dependencies>` 和 `<dependencyManagement>`，都是自己在前、祖先在后。
     /// Maven 先合并继承链、再用最终的属性插值：子模块覆盖的属性（`<logback.version>`）
     /// 对父 POM 里写的依赖和受管版本、以及父 POM 导入哪个版本的 BOM 都生效
@@ -1870,10 +1939,16 @@ struct MissingArtifact {
     classifier: Option<String>,
 }
 
+#[derive(Clone)]
+struct ReactorArtifact {
+    pom: PathBuf,
+    version: String,
+}
+
 struct Resolver {
     repo: PathBuf,
-    /// reactor 里的模块：坐标 → pom.xml 路径
-    reactor: FxHashMap<Coord, PathBuf>,
+    /// A reactor can contain multiple versions of the same group/artifact.
+    reactor: FxHashMap<Coord, Vec<ReactorArtifact>>,
     /// (pom.xml 路径, 按什么身份读) → 有效 POM：几种读法的用户属性优先级和 `-P` 不同
     cache: FxHashMap<(PathBuf, PomRole), Option<Arc<Effective>>>,
     messages: Vec<String>,
@@ -1888,6 +1963,8 @@ struct Resolver {
     missing_bom: bool,
     /// [`Resolver::relocate`] 的结果：(坐标, 版本) → relocation 之后的 (坐标, 版本)
     relocations: FxHashMap<(Coord, String), (Coord, String)>,
+    /// [`Resolver::imported_managed`] 的结果：按导入的 BOM（路径与读取身份，依次）共享
+    imported_managed: FxHashMap<ImportedManagedKey, Arc<ManagedMap>>,
 }
 
 /// 时间戳快照版本（`1.0-20240101.120000-3`）的基础版本 `1.0-SNAPSHOT`；别的版本返回 `None`。
@@ -1915,19 +1992,33 @@ impl Resolver {
                 let coord = Coord {
                     group: raw
                         .group
-                        .or_else(|| raw.parent.map(|p| p.group))
+                        .or_else(|| raw.parent.as_ref().map(|p| p.group.clone()))
                         .unwrap_or_default(),
                     artifact: raw.artifact,
                 };
-                self.reactor.insert(coord.clone(), pom.clone());
-                coordinates.push((coord, pom.clone()));
+                let entry = ReactorArtifact {
+                    pom: pom.clone(),
+                    version: raw
+                        .version
+                        .or_else(|| raw.parent.map(|p| p.version))
+                        .unwrap_or_default(),
+                };
+                self.reactor
+                    .entry(coord.clone())
+                    .or_default()
+                    .push(entry.clone());
+                coordinates.push((coord, entry));
             }
         }
-        let needs_interpolation =
-            |coord: &Coord| coord.group.contains("${") || coord.artifact.contains("${");
+        let needs_interpolation = |coord: &Coord, entry: &ReactorArtifact| {
+            coord.group.contains("${")
+                || coord.artifact.contains("${")
+                || entry.version.contains("${")
+                || entry.version.is_empty()
+        };
         if !coordinates
             .iter()
-            .any(|(coord, _)| needs_interpolation(coord))
+            .any(|(coord, entry)| needs_interpolation(coord, entry))
         {
             return;
         }
@@ -1935,26 +2026,64 @@ impl Resolver {
         // Effective POMs reuse the normal parent/property/profile machinery.
         // This preliminary read is only for identities, as BOM imports and
         // dependencies may still be resolved against the provisional index.
-        for (coord, pom) in &mut coordinates {
-            if !needs_interpolation(coord) {
+        for (coord, entry) in &mut coordinates {
+            if !needs_interpolation(coord, entry) {
                 continue;
             }
-            if let Some(effective) = self.effective(pom, 0) {
+            if let Some(effective) = self.effective(&entry.pom, 0) {
                 *coord = Coord {
                     group: effective.group.clone(),
                     artifact: effective.artifact.clone(),
                 };
+                entry.version = effective.version.clone();
             }
         }
-        // Preserve the original reactor ordering and duplicate-coordinate
-        // policy; discard all model/relocation/missing-artifact state from
-        // the provisional read before performing real dependency resolution.
-        self.reactor = coordinates.into_iter().collect();
+        // Preserve ordering, including the existing last-wins policy for
+        // duplicate *identical* GAVs. Discard provisional model state.
+        self.reactor.clear();
+        for (coord, entry) in coordinates {
+            self.reactor.entry(coord).or_default().push(entry);
+        }
         self.cache.clear();
         self.relocations.clear();
         self.messages.clear();
         self.missing.clear();
         self.missing_hits = 0;
+        self.repository_modules.clear();
+        self.imported_managed.clear();
+        self.missing_direct.clear();
+        self.missing_bom = false;
+    }
+
+    fn reactor_pom(&self, coord: &Coord, version: &str) -> Option<&PathBuf> {
+        let entries = self.reactor.get(coord)?;
+        if !version.is_empty() {
+            if let Some(entry) = entries.iter().rev().find(|entry| entry.version == version) {
+                return Some(&entry.pom);
+            }
+        }
+        // Keep the incomplete-model fallback only when the version is not
+        // known and a single module can be identified. A known mismatch is
+        // an ordinary repository dependency, not a workspace module.
+        if let [entry] = entries.as_slice() {
+            if version.is_empty()
+                || version.contains("${")
+                || entry.version.is_empty()
+                || entry.version.contains("${")
+            {
+                return Some(&entry.pom);
+            }
+        }
+        None
+    }
+
+    fn reactor_versions(&self, coord: &Coord) -> impl Iterator<Item = &str> {
+        self.reactor
+            .get(coord)
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.version.as_str())
+            .filter(|version| !version.is_empty() && !version.contains("${"))
     }
 
     /// 依赖声明里的版本。区间（`[1.0,2.0)`）和 Maven 一样取落在区间里的最高版本，候选只看本地仓库里的
@@ -1980,20 +2109,44 @@ impl Resolver {
             group: group.to_owned(),
             artifact: artifact.to_owned(),
         };
-        if self.reactor.contains_key(&coord) {
-            // reactor 里的模块不看本地仓库，版本号也用不上：照旧取第一个界
-            return ranges
-                .first()
-                .and_then(|(lower, upper)| lower.as_ref().or(upper.as_ref()))
-                .map_or_else(|| spec.to_owned(), |(v, _)| v.clone());
+        if let Some(module_version) = self
+            .reactor_versions(&coord)
+            .filter(|version| ranges.iter().any(|range| in_range(version, range)))
+            .max_by(|a, b| compare_versions(a, b).then_with(|| a.cmp(b)))
+        {
+            // A range can select either the reactor version or a higher
+            // installed artifact. Compare actual versions, not the bounds.
+            let versions: Vec<String> = self
+                .local_versions(group, artifact)
+                .into_iter()
+                .filter(|v| ranges.iter().any(|range| in_range(v, range)))
+                .collect();
+            let repository = self.highest_installed(group, artifact, &versions, suffix);
+            return repository
+                .filter(|v| {
+                    compare_versions(v, module_version)
+                        .then_with(|| v.as_str().cmp(module_version))
+                        .is_gt()
+                })
+                .unwrap_or_else(|| module_version.to_owned());
         }
+        self.local_range_version(group, artifact, &ranges, suffix)
+            .unwrap_or_else(|| spec.to_owned())
+    }
+
+    fn local_range_version(
+        &self,
+        group: &str,
+        artifact: &str,
+        ranges: &[(RangeBound, RangeBound)],
+        suffix: &str,
+    ) -> Option<String> {
         let in_range_versions: Vec<String> = self
             .local_versions(group, artifact)
             .into_iter()
             .filter(|v| ranges.iter().any(|range| in_range(v, range)))
             .collect();
         self.highest_installed(group, artifact, &in_range_versions, suffix)
-            .unwrap_or_else(|| spec.to_owned())
     }
 
     /// 元版本：`RELEASE` 是最新的正式版，`LATEST` 是最新的版本（含 SNAPSHOT）。先看本地仓库里
@@ -2010,9 +2163,6 @@ impl Resolver {
             group: group.to_owned(),
             artifact: artifact.to_owned(),
         };
-        if self.reactor.contains_key(&coord) {
-            return spec.to_owned();
-        }
         let release = spec == "RELEASE";
         let dir = self.repo.join(group.replace('.', "/")).join(artifact);
         let recorded: Vec<String> = std::fs::read_dir(&dir)
@@ -2042,6 +2192,7 @@ impl Resolver {
             self.artifact_dir(group, artifact, v)
                 .join(format!("{artifact}-{v}{suffix}"))
                 .is_file()
+                || self.reactor_pom(&coord, v).is_some()
         };
         if let Some(version) = recorded
             .iter()
@@ -2056,6 +2207,12 @@ impl Resolver {
             .filter(|v| !release || !v.ends_with("-SNAPSHOT"))
             .collect();
         self.highest_installed(group, artifact, &candidates, suffix)
+            .or_else(|| {
+                self.reactor_versions(&coord)
+                    .filter(|v| !release || !v.ends_with("-SNAPSHOT"))
+                    .max_by(|a, b| compare_versions(a, b).then_with(|| a.cmp(b)))
+                    .map(str::to_owned)
+            })
             .unwrap_or_else(|| spec.to_owned())
     }
 
@@ -2109,7 +2266,7 @@ impl Resolver {
     }
 
     fn pom_for(&self, coord: &Coord, version: &str) -> PathBuf {
-        match self.reactor.get(coord) {
+        match self.reactor_pom(coord, version) {
             Some(path) => path.clone(),
             None => self.repo_pom(&coord.group, &coord.artifact, version),
         }
@@ -2180,6 +2337,33 @@ impl Resolver {
         (coord, version)
     }
 
+    /// 依次导入 `boms`（POM 路径、读取身份和解析结果）得到的受管条目：先导入的优先。
+    /// 导入同一组 BOM 的 POM 共用一张表；有效 POM 按 `(路径, PomRole)` 缓存，同一键的内容不会变。
+    fn imported_managed(
+        &mut self,
+        boms: Vec<(PathBuf, PomRole, Arc<Effective>)>,
+    ) -> Arc<ManagedMap> {
+        if boms.is_empty() {
+            return Arc::default();
+        }
+        let key: ImportedManagedKey = boms
+            .iter()
+            .map(|(path, role, _)| (path.clone(), *role))
+            .collect();
+        if let Some(cached) = self.imported_managed.get(&key) {
+            return cached.clone();
+        }
+        let mut table = FxHashMap::default();
+        for (_, _, bom) in &boms {
+            for (key, managed) in bom.managed.iter() {
+                table.entry(key.clone()).or_insert_with(|| managed.clone());
+            }
+        }
+        let table = Arc::new(table);
+        self.imported_managed.insert(key, table.clone());
+        table
+    }
+
     /// 工程自己的有效 POM（reactor 模块和它们的父 POM）。
     fn effective(&mut self, pom_path: &Path, depth: u32) -> Option<Arc<Effective>> {
         self.effective_as(pom_path, depth, PomRole::Project)
@@ -2236,7 +2420,7 @@ impl Resolver {
                 && local.is_file()
                 && self
                     .read_raw_pom_as(&local, PomRole::Project)
-                    .is_some_and(|candidate| candidate.artifact == p.artifact);
+                    .is_some_and(|candidate| local_parent_matches(p, &candidate));
             let path = if local_matches {
                 local
             } else {
@@ -2244,12 +2428,19 @@ impl Resolver {
                     group: p.group.clone(),
                     artifact: p.artifact.clone(),
                 });
+                // A version range that did not match the local parent
+                // still resolves against the repository, not the reactor.
+                let version = parse_range(&p.version)
+                    .and_then(|ranges| {
+                        self.local_range_version(&p.group, &p.artifact, &ranges, ".pom")
+                    })
+                    .unwrap_or_else(|| p.version.clone());
                 let (coord, version) = self.relocate(
                     &Coord {
                         group: p.group.clone(),
                         artifact: p.artifact.clone(),
                     },
-                    &p.version,
+                    &version,
                 );
                 self.repo_pom(&coord.group, &coord.artifact, &version)
             };
@@ -2381,7 +2572,7 @@ impl Resolver {
                 boms.push(dep);
                 continue;
             }
-            eff.managed.entry(dep.managed_key()).or_insert(Managed {
+            eff.managed.own.entry(dep.managed_key()).or_insert(Managed {
                 version: dep.version,
                 scope: dep.scope,
                 exclusions: dep.exclusions,
@@ -2389,6 +2580,7 @@ impl Resolver {
             });
         }
         let mut invalid_bom = None;
+        let mut imported_boms: Vec<(PathBuf, PomRole, Arc<Effective>)> = Vec::new();
         for bom in boms {
             let Some(version) = bom
                 .version
@@ -2410,11 +2602,7 @@ impl Resolver {
                     if imported.invalid {
                         invalid_bom = Some(format!("{}:{}", bom.group, bom.artifact));
                     }
-                    for (key, managed) in &imported.managed {
-                        eff.managed
-                            .entry(key.clone())
-                            .or_insert_with(|| managed.clone());
-                    }
+                    imported_boms.push((path, bom_role, imported));
                 }
                 // 依赖库自己（或它的父 POM）导入的 BOM 只影响它没写版本号的那些传递依赖，
                 // Maven 遇到这种缺件也只是跳过：不算缺件，免得为此去跑 `mvn`
@@ -2431,6 +2619,7 @@ impl Resolver {
                 }
             }
         }
+        eff.managed.imported = self.imported_managed(imported_boms);
 
         eff.groovy_sources |= raw.groovy_sources;
         // #673: a child's own dependency declaration overrides an inherited one.
@@ -2595,8 +2784,12 @@ impl Resolver {
         pending: &Pending,
         queue: &mut VecDeque<Pending>,
     ) {
+        // Maven's WAR/EAR/RAR artifact handlers include their dependencies.
+        if bundled_artifact(pending.dep.kind.as_deref().unwrap_or("jar")) {
+            return;
+        }
         let pom_path = self.pom_for(coord, version);
-        let role = if self.reactor.contains_key(coord) {
+        let role = if self.reactor_pom(coord, version).is_some() {
             PomRole::Module
         } else {
             PomRole::Descriptor
@@ -2644,7 +2837,7 @@ impl Resolver {
                     let suffix = artifact_suffix(transitive);
                     self.resolve_version(&transitive.group, &transitive.artifact, &v, &suffix)
                 })
-                .or_else(|| self.reactor.contains_key(&t_coord).then(String::new));
+                .or_else(|| self.reactor_pom(&t_coord, "").map(|_| String::new()));
             let Some(version) = version else { continue };
 
             let mut exclusions = (*pending.exclusions).clone();
@@ -2697,7 +2890,7 @@ impl Resolver {
                     self.resolve_version(&dep.group, &dep.artifact, &v, &suffix)
                 })
                 // reactor 里的模块用不上版本号：管理它版本的 BOM 没算全时也照样依赖这个模块
-                .or_else(|| self.reactor.contains_key(&dep.coord()).then(String::new))
+                .or_else(|| self.reactor_pom(&dep.coord(), "").map(|_| String::new()))
             else {
                 self.messages.push(base_db::tr!(
                     "{}:{} 没有版本号（{}）",
@@ -2737,7 +2930,9 @@ impl Resolver {
         while let Some(pending) = queue.pop_front() {
             // 老构件在本地仓库里可能只有指向新坐标的 relocation POM：和 Maven 一样改按新坐标找
             let (coord, version) = if pending.system_path.is_some()
-                || self.reactor.contains_key(&pending.dep.coord())
+                || self
+                    .reactor_pom(&pending.dep.coord(), &pending.version)
+                    .is_some()
             {
                 (pending.dep.coord(), pending.version.clone())
             } else {
@@ -2749,7 +2944,7 @@ impl Resolver {
             let key = (
                 coord.group.clone(),
                 coord.artifact.clone(),
-                if kind == "pom" { "pom" } else { "jar" },
+                artifact_extension(kind),
                 pending
                     .dep
                     .classifier
@@ -2769,10 +2964,7 @@ impl Resolver {
                 if let Some(index) = seen.index {
                     result[index].set_scope(pending.scope);
                 }
-                let version = match seen.index.and_then(|i| result.get(i)) {
-                    Some(ResolvedDep::Library { version, .. }) => version.clone(),
-                    _ => version.clone(),
-                };
+                let version = seen.version.clone();
                 let winner = Pending {
                     exclusions: seen.exclusions.clone(),
                     tree_path: seen.tree_path.clone(),
@@ -2791,7 +2983,6 @@ impl Resolver {
                         jar: jar.clone(),
                         sources: None,
                         scope: pending.scope,
-                        version: pending.version.clone(),
                     });
                 }
                 seen.insert(
@@ -2799,21 +2990,30 @@ impl Resolver {
                     Seen {
                         index: (result.len() > index_before).then_some(index_before),
                         scope: pending.scope,
+                        version: version.clone(),
                         exclusions: pending.exclusions.clone(),
                         direct: pending.direct,
                         tree_path: pending.tree_path,
                     },
                 );
                 continue;
-            } else if let Some(pom) = self.reactor.get(&coord).cloned() {
+            } else if let Some(pom) = self.reactor_pom(&coord, &version).cloned() {
                 // `<type>test-jar</type>` 和 `<classifier>tests</classifier>` 都是测试代码的 jar
+                if bundled_artifact(kind) {
+                    // Packaged applications have neither a classpath entry nor
+                    // transitive dependencies to enqueue, so they need no Seen entry.
+                    continue;
+                }
                 let test_jar =
                     kind == "test-jar" || pending.dep.classifier.as_deref() == Some("tests");
-                result.push(ResolvedDep::Module {
-                    pom,
-                    scope: pending.scope,
-                    test_jar,
-                });
+                // A POM dependency contributes its transitive dependencies, not Java sources.
+                if kind != "pom" {
+                    result.push(ResolvedDep::Module {
+                        pom,
+                        scope: pending.scope,
+                        test_jar,
+                    });
+                }
             } else if kind != "pom" {
                 let dir = self.artifact_dir(&coord.group, &coord.artifact, &version);
                 let stem = format!("{}-{}", coord.artifact, version);
@@ -2829,7 +3029,6 @@ impl Resolver {
                             jar: file,
                             sources: sources.is_file().then_some(sources),
                             scope: pending.scope,
-                            version: version.clone(),
                         });
                     }
                 } else {
@@ -2872,6 +3071,7 @@ impl Resolver {
                 Seen {
                     index: (result.len() > index_before).then_some(index_before),
                     scope: pending.scope,
+                    version: version.clone(),
                     exclusions: pending.exclusions.clone(),
                     direct: pending.direct,
                     tree_path: pending.tree_path.clone(),
@@ -2894,11 +3094,23 @@ impl Resolver {
 
 /// 依赖类型对应的文件扩展名。只有 POM 和已知的非 jar 归档类型按类型名取扩展名，
 /// 未知类型（如 `hk2-jar`、`bundle`）照旧按 `jar`。只有 `jar` 进类路径。
-fn artifact_extension(kind: &str) -> &str {
+fn artifact_extension(kind: &str) -> &'static str {
     match kind {
-        "pom" | "war" | "ear" | "rar" | "zip" | "tar.gz" | "tgz" | "aar" => kind,
+        "pom" => "pom",
+        "war" => "war",
+        "ear" => "ear",
+        "rar" => "rar",
+        "zip" => "zip",
+        "tar.gz" => "tar.gz",
+        "tgz" => "tgz",
+        "aar" => "aar",
         _ => "jar",
     }
+}
+
+// Built-in Maven artifact handlers with includesDependencies=true and addedToClasspath=false.
+fn bundled_artifact(kind: &str) -> bool {
+    matches!(kind, "war" | "ear" | "rar")
 }
 
 /// 依赖在本地仓库里的文件名去掉 `{artifact}-{version}` 之后的部分：`.pom`、`.jar`、`-tests.jar`、`.war`、`.zip`……
@@ -2946,6 +3158,8 @@ struct Seen {
     index: Option<usize>,
     /// 目前的 scope
     scope: Scope,
+    /// Version of the nearest (winning) dependency path.
+    version: String,
     /// 最先到达（也就是胜出）的那条路径上的排除项
     exclusions: Arc<Vec<Coord>>,
     /// 模块直接声明的依赖
@@ -2966,7 +3180,6 @@ enum ResolvedDep {
         jar: PathBuf,
         sources: Option<PathBuf>,
         scope: Scope,
-        version: String,
     },
     /// 本地仓库里没有的 jar
     Missing {
@@ -3224,6 +3437,7 @@ fn output_dirs(eff: &Effective) -> Vec<SourceRoot> {
 
 /// reactor 级的 `mvn` 让每个模块把依赖列表写到这里（相对模块目录）。
 const DEPENDENCY_LIST_FILE: &str = "target/java-analyzer-dependencies.txt";
+const DEPENDENCY_CLASSPATH_FILE: &str = "target/java-analyzer-classpath.txt";
 
 /// `mvn dependency:list` 列出的一个依赖。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3306,8 +3520,14 @@ fn reactor_dependency_lists(
     let root_dir = root_pom.parent().unwrap_or(Path::new("."));
     remove_dependency_lists(module_dirs);
     // `-fae`：一个模块失败了也接着算其他模块
+    let mut command = dependency_list_command(root_dir, root_pom, "-fae", setup);
+    // Only this caller consumes the lists. The combined resolution probe
+    // deliberately keeps its original dependency:list-only invocation.
+    command
+        .arg("dependency:build-classpath")
+        .arg(format!("-Dmdep.outputFile={DEPENDENCY_CLASSPATH_FILE}"));
     run_maven(
-        &mut dependency_list_command(root_dir, root_pom, "-fae", setup),
+        &mut command,
         "本地仓库里还缺构件，让 Maven 解析各模块的依赖",
     );
     read_dependency_lists(module_dirs)
@@ -3316,6 +3536,7 @@ fn reactor_dependency_lists(
 fn remove_dependency_lists(module_dirs: &[PathBuf]) {
     for dir in module_dirs {
         let _ = std::fs::remove_file(dir.join(DEPENDENCY_LIST_FILE));
+        let _ = std::fs::remove_file(dir.join(DEPENDENCY_CLASSPATH_FILE));
     }
 }
 
@@ -3341,15 +3562,56 @@ fn dependency_list_command(
     command
 }
 
+/// Older dependency-plugin versions collect `dependency:list` artifacts in a
+/// HashSet, so the printed order can differ from Maven's compile classpath.
+/// Keep the mediated coordinates/scopes from the list, but use the actual
+/// build-classpath order when the two outputs identify the same unique files.
+fn order_dependency_list(listed: &mut [ListedDependency], classpath: &str) {
+    let paths: Vec<_> = std::env::split_paths(classpath.trim_end_matches(['\r', '\n'])).collect();
+    if paths.len() != listed.len() {
+        return;
+    }
+    let normalize = |path: &Path| crate::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut ranks = FxHashMap::default();
+    for (index, path) in paths.iter().enumerate() {
+        if ranks.insert(normalize(path), index).is_some() {
+            return;
+        }
+    }
+    let mut ordered = Vec::with_capacity(listed.len());
+    for dep in listed.iter() {
+        let Some(rank) = dep
+            .file
+            .as_deref()
+            .and_then(|path| ranks.remove(&normalize(path)))
+        else {
+            // Missing, filtered or ambiguous artifacts: don't invent an order.
+            return;
+        };
+        ordered.push((rank, dep.clone()));
+    }
+    ordered.sort_unstable_by_key(|(rank, _)| *rank);
+    for (dep, (_, sorted)) in listed.iter_mut().zip(ordered) {
+        *dep = sorted;
+    }
+}
+
 fn read_dependency_lists(module_dirs: &[PathBuf]) -> DependencyLists {
     let mut result = FxHashMap::default();
     for dir in module_dirs {
         let file = dir.join(DEPENDENCY_LIST_FILE);
+        let classpath_file = dir.join(DEPENDENCY_CLASSPATH_FILE);
+        let classpath = std::fs::read_to_string(&classpath_file).ok();
+        let _ = std::fs::remove_file(&classpath_file);
         let Ok(content) = std::fs::read_to_string(&file) else {
             continue;
         };
         let _ = std::fs::remove_file(&file);
-        result.insert(dir.clone(), parse_dependency_list(&content));
+        let mut listed = parse_dependency_list(&content);
+        if let Some(classpath) = classpath {
+            order_dependency_list(&mut listed, &classpath);
+        }
+        result.insert(dir.clone(), listed);
     }
     result
 }
@@ -4112,6 +4374,7 @@ fn import_once(
         missing_direct: Vec::new(),
         missing_bom: false,
         relocations: FxHashMap::default(),
+        imported_managed: FxHashMap::default(),
     };
     resolver.index_reactor(poms);
 
@@ -4185,15 +4448,19 @@ fn import_once(
             // Maven 解析出的依赖是完整的、仲裁过的，代替静态解析的结果
             let this = module_index.get(pom.as_path()).copied();
             for dep in listed {
+                // A reactor POM is not a Java classpath entry either.
+                if dep.kind == "pom" {
+                    continue;
+                }
                 let coord = Coord {
                     group: dep.group.clone(),
                     artifact: dep.artifact.clone(),
                 };
-                let target = if let Some(module_pom) = resolver.reactor.get(&coord) {
+                let target = if let Some(module_pom) = resolver.reactor_pom(&coord, &dep.version) {
                     let Some(&id) = module_index.get(module_pom.as_path()) else {
                         continue;
                     };
-                    if Some(id) == this {
+                    if Some(id) == this || bundled_artifact(&dep.kind) {
                         continue;
                     }
                     if dep.kind == "test-jar" || dep.classifier.as_deref() == Some("tests") {
@@ -4576,6 +4843,7 @@ mod tests {
             missing_direct: Vec::new(),
             missing_bom: false,
             relocations: FxHashMap::default(),
+            imported_managed: FxHashMap::default(),
         }
     }
 
@@ -5309,6 +5577,100 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 受管版本的优先级：自己声明的 > 先导入的 BOM > 后导入的 BOM，BOM 再导入的 BOM 排在它自己的
+    /// 条目之后。导入同一组 BOM 的模块共用一张受管表，各自声明的条目互不影响。
+    #[test]
+    fn managed_versions_prefer_own_then_earlier_boms() {
+        let dir = temp_dir("managed-precedence");
+        let repo = dir.join("repo");
+        for artifact in ["a", "b", "c", "d"] {
+            for version in ["1", "2", "3"] {
+                install_version(&repo, artifact, version, "");
+            }
+        }
+        let managed = |entries: &[(&str, &str)], boms: &[&str]| {
+            let mut body = String::from("<dependencyManagement><dependencies>");
+            for (artifact, version) in entries {
+                body += &format!(
+                    "<dependency><groupId>g</groupId><artifactId>{artifact}</artifactId>\
+                     <version>{version}</version></dependency>"
+                );
+            }
+            for bom in boms {
+                body += &format!(
+                    "<dependency><groupId>g</groupId><artifactId>{bom}</artifactId>\
+                     <version>1</version><type>pom</type><scope>import</scope></dependency>"
+                );
+            }
+            body + "</dependencies></dependencyManagement>"
+        };
+        let unversioned = |artifacts: &[&str]| {
+            let deps: String = artifacts
+                .iter()
+                .map(|a| {
+                    format!(
+                        "<dependency><groupId>g</groupId><artifactId>{a}</artifactId></dependency>"
+                    )
+                })
+                .collect();
+            format!("<dependencies>{deps}</dependencies>")
+        };
+        install_version(
+            &repo,
+            "bom-nested",
+            "1",
+            &managed(&[("c", "3"), ("d", "3")], &[]),
+        );
+        install_version(
+            &repo,
+            "bom-first",
+            "1",
+            &managed(&[("a", "1"), ("b", "1"), ("c", "1")], &["bom-nested"]),
+        );
+        install_version(
+            &repo,
+            "bom-second",
+            "1",
+            &managed(&[("a", "2"), ("b", "2"), ("c", "2"), ("d", "2")], &[]),
+        );
+
+        let module = |name: &str, own: &[(&str, &str)]| {
+            let own = managed(own, &["bom-first", "bom-second"]);
+            write(
+                &dir.join(name).join("pom.xml"),
+                &format!(
+                    "<project><groupId>g</groupId><artifactId>{name}</artifactId>\
+                     <version>1</version>{}{own}</project>",
+                    unversioned(&["a", "b", "c", "d"])
+                ),
+            );
+            dir.join(name).join("pom.xml")
+        };
+        let poms = [module("app", &[("b", "3")]), module("other", &[])];
+        let (import, missing) = import_once(&poms, &repo, None);
+        assert!(missing.is_empty(), "{missing:?}");
+        assert!(import.messages.is_empty(), "{:?}", import.messages);
+        let graph = base_db::ProjectGraph {
+            modules: import.modules,
+            libraries: import.libraries,
+            jdk: None,
+        };
+        let names = |module: u32| -> Vec<String> {
+            graph
+                .module(ModuleId(module))
+                .dependencies
+                .iter()
+                .filter_map(|dep| match dep.target {
+                    DependencyTarget::Library(id) => Some(graph.library(id).name.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(names(0), ["g:a:1", "g:b:3", "g:c:1", "g:d:3"]);
+        assert_eq!(names(1), ["g:a:1", "g:b:1", "g:c:1", "g:d:3"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #184：直接依赖自己声明的 scope 优先于 dependencyManagement；没写 scope 时才用受管的。
     #[test]
     fn direct_dependency_scope_wins_over_managed_scope() {
@@ -5483,6 +5845,220 @@ mod tests {
                 app.join("lib/loc.jar"),
                 Scope::Compile
             )]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parent_relative_path_requires_matching_coordinates() {
+        // Maven 3.9.9 validates these same shapes offline. A mismatched
+        // group/version or unsatisfied range uses the repository POM; a
+        // matching local parent does not need to be installed.
+        let cases = [
+            ("wrong-group", "bad", "1", "1", false),
+            ("wrong-version", "g", "2", "1", false),
+            ("wrong-both", "bad", "2", "1", false),
+            ("exact", "g", "1", "1", true),
+            ("range-in", "g", "2", "[1,3)", true),
+            ("range-out", "g", "3", "[1,2)", false),
+            ("revision-same", "g", "${revision}", "${revision}", true),
+            ("revision-skew", "g", "${revision}", "1", false),
+        ];
+        let mut failures = Vec::new();
+        for (name, group, version, expected, local) in cases {
+            let dir = temp_dir(&format!("parent-coordinates-{name}"));
+            let repo = dir.join("repo");
+            let parent = dir.join("pom.xml");
+            let repository_parent = repo.join("g/parent/1/parent-1.pom");
+            let child = dir.join("app/pom.xml");
+            let local_dependency_version = if local { "7" } else { "99" };
+            let parent_pom = |group: &str, version: &str, dependency_version: &str| {
+                format!(
+                    "<project><groupId>{group}</groupId><artifactId>parent</artifactId>\
+                     <version>{version}</version><packaging>pom</packaging>\
+                     <properties><revision>1</revision></properties>\
+                     <dependencyManagement><dependencies><dependency><groupId>g</groupId>\
+                     <artifactId>lib</artifactId><version>{dependency_version}</version>\
+                     </dependency></dependencies></dependencyManagement></project>"
+                )
+            };
+            write(
+                &parent,
+                &parent_pom(group, version, local_dependency_version),
+            );
+            if !local {
+                write(&repository_parent, &parent_pom("g", "1", "7"));
+            }
+            write(
+                &child,
+                &format!(
+                    "<project><parent><groupId>g</groupId><artifactId>parent</artifactId>\
+                     <version>{expected}</version></parent><artifactId>app</artifactId>\
+                     <version>1</version><dependencies><dependency><groupId>g</groupId>\
+                     <artifactId>lib</artifactId></dependency></dependencies></project>"
+                ),
+            );
+            install_version(&repo, "lib", "7", "");
+            install_version(&repo, "lib", "99", "");
+            let mut resolver = resolver(repo);
+            let eff = resolver.effective(&child, 0).unwrap();
+            let chosen = if local { &parent } else { &repository_parent };
+            let libs: Vec<_> = resolver
+                .resolve_dependencies(&eff)
+                .into_iter()
+                .filter_map(|dep| match dep {
+                    ResolvedDep::Library { name, .. } => Some(name),
+                    _ => None,
+                })
+                .collect();
+            if eff.incomplete
+                || !eff.files.iter().any(|path| normalize(path) == *chosen)
+                || libs != ["g:lib:7"]
+            {
+                failures.push(format!(
+                    "{name}: {:?}, {libs:?}, {:?}",
+                    eff.files, resolver.messages
+                ));
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn inherited_parent_coordinates_and_repository_only_paths() {
+        let cases = [
+            ("inherited-exact", Some("1"), false, true),
+            ("inherited-wrong-version", Some("2"), false, false),
+            ("repository-only", None, true, false),
+            ("missing-correct-parent", None, false, false),
+        ];
+        let mut failures = Vec::new();
+        for (name, inherited, repository_only, local_matches) in cases {
+            let dir = temp_dir(&format!("parent-inherited-{name}"));
+            let repo = dir.join("repo");
+            let local = dir.join("pom.xml");
+            let repository = repo.join("g/parent/1/parent-1.pom");
+            let child = dir.join("app/pom.xml");
+            let local_coordinates = if let Some(version) = inherited {
+                write(
+                    &repo.join(format!("g/grand/{version}/grand-{version}.pom")),
+                    &format!(
+                        "<project><groupId>g</groupId><artifactId>grand</artifactId>\
+                         <version>{version}</version><packaging>pom</packaging></project>"
+                    ),
+                );
+                format!(
+                    "<parent><groupId>g</groupId><artifactId>grand</artifactId>\
+                     <version>{version}</version><relativePath/></parent><artifactId>parent</artifactId>"
+                )
+            } else {
+                format!(
+                    "<groupId>g</groupId><artifactId>parent</artifactId><version>{}</version>",
+                    if repository_only { "1" } else { "2" }
+                )
+            };
+            write(
+                &local,
+                &format!(
+                    "<project>{local_coordinates}<packaging>pom</packaging>\
+                     <properties><selected>local</selected></properties></project>"
+                ),
+            );
+            if !local_matches && name != "missing-correct-parent" {
+                write(
+                    &repository,
+                    "<project><groupId>g</groupId><artifactId>parent</artifactId>\
+                     <version>1</version><packaging>pom</packaging>\
+                     <properties><selected>repository</selected></properties></project>",
+                );
+            }
+            let relative = if repository_only {
+                "<relativePath/>"
+            } else {
+                ""
+            };
+            write(
+                &child,
+                &format!(
+                    "<project><parent><groupId>g</groupId><artifactId>parent</artifactId>\
+                 <version>1</version>{relative}</parent><artifactId>app</artifactId></project>"
+                ),
+            );
+            let mut resolver = resolver(repo);
+            let eff = resolver.effective(&child, 0).unwrap();
+            let expected = if name == "missing-correct-parent" {
+                None
+            } else if local_matches {
+                Some("local")
+            } else {
+                Some("repository")
+            };
+            let selected = eff.properties.get("selected").map(String::as_str);
+            if selected != expected
+                || eff.incomplete != expected.is_none()
+                || (expected.is_none()
+                    && !resolver.missing.iter().any(|artifact| {
+                        artifact.group == "g"
+                            && artifact.artifact == "parent"
+                            && artifact.version == "1"
+                            && artifact.kind == "pom"
+                    }))
+            {
+                failures.push(format!("{name}: {selected:?}, {:?}", resolver.messages));
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn parent_aggregation_uses_the_same_coordinate_check() {
+        let dir = temp_dir("parent-aggregation-coordinates");
+        let app = dir.join("app");
+        let raw_parent = |relative: &str| {
+            format!(
+                "<parent><groupId>g</groupId><artifactId>parent</artifactId>\
+                     <version>1</version>{relative}</parent>"
+            )
+        };
+        let child = |relative: &str| {
+            format!(
+                "<project>{}<artifactId>app</artifactId></project>",
+                raw_parent(relative)
+            )
+        };
+        let aggregator = |g: &str, v: &str, extra: &str| {
+            format!(
+                "<project><groupId>{g}</groupId><artifactId>parent</artifactId>\
+             <version>{v}</version><packaging>pom</packaging>\
+             <modules><module>app</module><module>stale</module></modules>{extra}</project>"
+            )
+        };
+        write(&dir.join("stale/pom.xml"), &pom("g", "stale", ""));
+        write(
+            &app.join("pom.xml"),
+            &child("<relativePath>../pom.xml</relativePath>"),
+        );
+        for (group, version) in [("bad", "1"), ("g", "2")] {
+            write(&dir.join("pom.xml"), &aggregator(group, version, ""));
+            let raw = read_raw_pom(&app.join("pom.xml")).unwrap();
+            assert!(
+                aggregated_module_roots(&app, &raw).is_none(),
+                "{group}:{version}"
+            );
+        }
+        // With no explicit path, a wrong default POM must not hide a matching
+        // sibling aggregator that really lists the opened module.
+        write(&app.join("pom.xml"), &child(""));
+        write(&dir.join("common/pom.xml"), &pom("g", "common", ""));
+        write(&dir.join("parent/pom.xml"),
+            "<project><groupId>g</groupId><artifactId>parent</artifactId><version>1</version>\
+             <packaging>pom</packaging><modules><module>../app</module><module>../common</module></modules></project>");
+        let raw = read_raw_pom(&app.join("pom.xml")).unwrap();
+        assert_eq!(
+            aggregated_module_roots(&app, &raw),
+            Some(vec![dir.join("common")])
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -6573,6 +7149,79 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // A POM dependency contributes its transitives, not the reactor module's Java sources.
+    #[test]
+    fn reactor_pom_dependencies_only_contribute_transitives() {
+        let dir = temp_dir("reactor-pom-type");
+        let repo = dir.join("repo");
+        install(&repo, "helper", "");
+        let core_pom = dir.join("core/pom.xml");
+        write(&core_pom, &pom("g", "core", &dep("helper", "")));
+        let app_pom = dir.join("app/pom.xml");
+        let pom_dep = dep("core", "<type>pom</type>");
+        for (extra, expected) in [
+            ("".to_owned(), vec![]),
+            (dep("core", ""), vec![false]),
+            (dep("core", "<type>test-jar</type>"), vec![true]),
+        ] {
+            write(&app_pom, &pom("g", "app", &(pom_dep.clone() + &extra)));
+            let mut resolver = resolver(repo.clone());
+            resolver.index_reactor(&[core_pom.clone(), app_pom.clone()]);
+            let eff = resolver.effective(&app_pom, 0).unwrap();
+            let deps = resolver.resolve_dependencies(&eff);
+            let modules: Vec<_> = deps
+                .iter()
+                .filter_map(|dep| match dep {
+                    ResolvedDep::Module { pom, test_jar, .. } if pom == &core_pom => {
+                        Some(*test_jar)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(modules, expected, "extra={extra}");
+            assert_eq!(deps.iter().filter(|dep| matches!(dep,
+                ResolvedDep::Library { name, scope: Scope::Compile, .. } if name == "g:helper:1"
+            )).count(), 1, "extra={extra}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn maven_cli_pom_reactor_dependencies_do_not_add_module_sources() {
+        let dir = temp_dir("listed-reactor-pom-type");
+        let repo = dir.join("repo");
+        install(&repo, "helper", "");
+        let root = reactor(&dir, &dep("absent", ""));
+        let app_pom = dir.join("app/pom.xml");
+        let core_pom = dir.join("core/pom.xml");
+        let helper = repo.join("g/helper/1/helper-1.jar");
+        let mut poms = Vec::new();
+        collect_reactor(&root, &mut poms);
+        write(
+            &app_pom,
+            &pom(
+                "g",
+                "app",
+                &(dep("core", "<type>pom</type>") + &dep("absent", "")),
+            ),
+        );
+        let listing = format!(
+            "   g:core:pom:1:compile:{}\n   g:helper:jar:1:compile:{}\n",
+            core_pom.display(),
+            helper.display()
+        );
+        let mut lists = DependencyLists::default();
+        lists.insert(dir.join("app"), parse_dependency_list(&listing));
+        let (import, _) = import_once(&poms, &repo, Some(&lists));
+        let app = import.modules.iter().find(|m| m.name == "app").unwrap();
+        assert_eq!(app.dependencies.len(), 1, "{:?}", app.dependencies);
+        assert!(
+            matches!(app.dependencies[0].target, DependencyTarget::Library(id)
+            if import.libraries[id.0 as usize].jar == helper)
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn reactor_test_jar_dependency() {
         let dir = temp_dir("testjar");
@@ -6593,7 +7242,10 @@ mod tests {
                 group: "g".into(),
                 artifact: "core".into(),
             },
-            core_pom.clone(),
+            vec![ReactorArtifact {
+                pom: core_pom.clone(),
+                version: "1".into(),
+            }],
         );
         let eff = resolver.effective(&app_pom, 0).unwrap();
         let modules: Vec<bool> = resolver
@@ -6628,7 +7280,10 @@ mod tests {
                 group: "g".into(),
                 artifact: "kit".into(),
             },
-            kit_pom.clone(),
+            vec![ReactorArtifact {
+                pom: kit_pom.clone(),
+                version: "1".into(),
+            }],
         );
         let eff = resolver.effective(&app_pom, 0).unwrap();
         let deps = resolver.resolve_dependencies(&eff);
@@ -6705,6 +7360,7 @@ mod tests {
                 let name = name.to_string_lossy().into_owned();
                 let (name, (lists, output)) = if text.contains("<artifactId>list</artifactId>") {
                     assert!(args.contains(&"-fn".to_owned()));
+                    assert!(!args.contains(&"dependency:build-classpath".to_owned()));
                     let modules = text.matches("<module>").count();
                     for module in text.split("<module>").skip(1) {
                         let module = module.split("</module>").next().unwrap();
@@ -6714,6 +7370,10 @@ mod tests {
                     let at = if in_mvn { " in .mvn" } else { "" };
                     (format!("combined {modules}{at}"), combined.clone())
                 } else {
+                    assert!(args.contains(&"dependency:build-classpath".to_owned()));
+                    assert!(
+                        args.contains(&format!("-Dmdep.outputFile={DEPENDENCY_CLASSPATH_FILE}"))
+                    );
                     let answer = alone.iter().find(|(root, _)| *root == name);
                     let answer = answer.map(|(_, answer)| answer.clone());
                     (name, answer.unwrap_or_default())
@@ -8090,6 +8750,235 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn reactor_dependencies_match_the_requested_version() {
+        // Maven 3.9.9 compiles against the requested repository version even
+        // when a different version of the same artifact is in the reactor.
+        let dir = temp_dir("reactor-version-matching");
+        let repo = dir.join("repo");
+        for version in ["7", "99", "101"] {
+            install_version(&repo, "lib", version, "");
+        }
+        write(
+            &repo.join("g/lib/maven-metadata-local.xml"),
+            "<metadata><versioning><latest>101</latest><release>101</release>\
+             <versions><version>7</version><version>99</version><version>101</version></versions>\
+             </versioning></metadata>",
+        );
+        let lib99 = dir.join("lib99/pom.xml");
+        let lib7 = dir.join("lib7/pom.xml");
+        let module = |version: &str| {
+            format!(
+            "<project><groupId>g</groupId><artifactId>lib</artifactId><version>{version}</version></project>"
+        )
+        };
+        write(
+            &lib99,
+            "<project><groupId>g</groupId><artifactId>lib</artifactId><version>${revision}</version>\
+             <properties><revision>99</revision></properties></project>",
+        );
+        write(&lib7, &module("7"));
+        let app = dir.join("app/pom.xml");
+        let mut failures = Vec::new();
+        for (label, version, duplicate, wanted) in [
+            ("repository-exact", "7", false, "g:lib:7"),
+            ("reactor-exact", "99", false, "lib99"),
+            ("range-below", "[1,8)", false, "g:lib:7"),
+            ("range-reactor", "[1,100)", false, "lib99"),
+            ("range-higher-repo", "[1,200)", false, "g:lib:101"),
+            ("latest", "LATEST", false, "g:lib:101"),
+            ("release", "RELEASE", false, "g:lib:101"),
+            ("unique-no-version", "", false, "lib99"),
+            ("missing-exact", "500", false, "missing"),
+            ("duplicate-7", "7", true, "lib7"),
+            ("duplicate-99", "99", true, "lib99"),
+        ] {
+            let version_tag = if version.is_empty() {
+                String::new()
+            } else {
+                format!("<version>{version}</version>")
+            };
+            write(
+                &app,
+                &pom(
+                    "g",
+                    "app",
+                    &format!(
+                        "<dependency><groupId>g</groupId><artifactId>lib</artifactId>\
+                     {version_tag}</dependency>"
+                    ),
+                ),
+            );
+            let mut poms = vec![lib99.clone(), app.clone()];
+            if duplicate {
+                // Last module used to win regardless of requested version.
+                poms.insert(0, lib7.clone());
+            }
+            let (import, missing) = import_once(&poms, &repo, None);
+            if wanted == "missing"
+                && !missing.iter().any(|artifact| {
+                    artifact.group == "g" && artifact.artifact == "lib" && artifact.version == "500"
+                })
+            {
+                failures.push(format!("{label}: requested missing artifact not recorded"));
+            }
+            let app_module = import.modules.iter().find(|m| m.name == "app").unwrap();
+            let actual: Vec<String> = app_module
+                .dependencies
+                .iter()
+                .map(|d| match d.target {
+                    DependencyTarget::Module(id) => import.modules[id.0 as usize]
+                        .root
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned(),
+                    DependencyTarget::Library(id) => import.libraries[id.0 as usize].name.clone(),
+                    _ => "other".to_owned(),
+                })
+                .collect();
+            let expected = if wanted == "missing" {
+                Vec::new()
+            } else {
+                vec![wanted.to_owned()]
+            };
+            if actual != expected {
+                failures.push(format!("{label}: {actual:?} != {expected:?}"));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn reactor_version_is_resolved_for_interpolated_coordinates_and_boms() {
+        let dir = temp_dir("reactor-interpolated-version");
+        let repo = dir.join("repo");
+        install_version(&repo, "lib", "7", "");
+        let local_bom = dir.join("bom/pom.xml");
+        let repository_bom = repo.join("g/bom/7/bom-7.pom");
+        let bom = |version: &str, managed: &str| {
+            format!(
+            "<project><groupId>g</groupId><artifactId>bom</artifactId><version>{version}</version>\
+             <packaging>pom</packaging><properties><revision>99</revision></properties>\
+             <dependencyManagement><dependencies><dependency><groupId>g</groupId>\
+             <artifactId>lib</artifactId><version>{managed}</version></dependency>\
+             </dependencies></dependencyManagement></project>"
+        )
+        };
+        write(&local_bom, &bom("${revision}", "99"));
+        write(&repository_bom, &bom("7", "7"));
+        let app = dir.join("app/pom.xml");
+        write(
+            &app,
+            "<project><groupId>g</groupId><artifactId>app</artifactId><version>1</version>\
+                <dependencyManagement><dependencies><dependency><groupId>g</groupId>\
+                <artifactId>bom</artifactId><version>7</version><type>pom</type><scope>import</scope>\
+                </dependency></dependencies></dependencyManagement><dependencies><dependency>\
+                <groupId>g</groupId><artifactId>lib</artifactId></dependency></dependencies></project>",
+        );
+        let (import, missing) = import_once(&[local_bom, app], &repo, None);
+        assert!(missing.is_empty(), "{missing:?}");
+        assert_eq!(
+            import
+                .libraries
+                .iter()
+                .map(|l| l.name.as_str())
+                .collect::<Vec<_>>(),
+            ["g:lib:7"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn maven_cli_listing_does_not_substitute_a_different_reactor_version() {
+        let dir = temp_dir("reactor-version-cli-list");
+        let repo = dir.join("repo");
+        install_version(&repo, "lib", "7", "");
+        let lib = dir.join("lib/pom.xml");
+        let app = dir.join("app/pom.xml");
+        write(&lib, "<project><groupId>g</groupId><artifactId>lib</artifactId><version>99</version></project>");
+        write(&app, &pom("g", "app", &dep("missing", "")));
+        let jar = repo.join("g/lib/7/lib-7.jar");
+        let mut lists = DependencyLists::default();
+        lists.insert(
+            dir.join("app"),
+            parse_dependency_list(&format!("   g:lib:jar:7:compile:{}\n", jar.display())),
+        );
+        let (import, _) = import_once(&[lib, app], &repo, Some(&lists));
+        let module = import.modules.iter().find(|m| m.name == "app").unwrap();
+        assert!(
+            matches!(
+                module.dependencies.as_slice(),
+                [Dependency { target: DependencyTarget::Library(id), .. }]
+                    if import.libraries[id.0 as usize].name == "g:lib:7"
+            ),
+            "{:?}",
+            module.dependencies
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn widened_reactor_scope_keeps_the_winning_version() {
+        let dir = temp_dir("reactor-version-scope-widen");
+        let repo = dir.join("repo");
+        install(&repo, "old-child", "");
+        install(&repo, "new-child", "");
+        let deps = |artifact: &str, version: &str| {
+            format!(
+                "<dependencies><dependency><groupId>g</groupId><artifactId>{artifact}</artifactId>\
+             <version>{version}</version></dependency></dependencies>"
+            )
+        };
+        install_version(&repo, "lib", "7", &deps("old-child", "1"));
+        install_version(&repo, "a", "1", &deps("lib", "99"));
+        install_version(&repo, "b", "1", &deps("lib", "7"));
+        let lib = dir.join("lib/pom.xml");
+        write(&lib, &format!(
+            "<project><groupId>g</groupId><artifactId>lib</artifactId><version>99</version>{}</project>",
+            deps("new-child", "1")
+        ));
+        let app = dir.join("app/pom.xml");
+        write(
+            &app,
+            &pom(
+                "g",
+                "app",
+                &(dep("a", "<scope>test</scope>") + &dep("b", "")),
+            ),
+        );
+        let (import, missing) = import_once(&[lib, app], &repo, None);
+        assert!(missing.is_empty(), "{missing:?}");
+        let module = import.modules.iter().find(|m| m.name == "app").unwrap();
+        let names: Vec<_> = module
+            .dependencies
+            .iter()
+            .map(|d| match d.target {
+                DependencyTarget::Module(id) => {
+                    (import.modules[id.0 as usize].name.clone(), d.scope)
+                }
+                DependencyTarget::Library(id) => {
+                    (import.libraries[id.0 as usize].name.clone(), d.scope)
+                }
+                _ => ("other".to_owned(), d.scope),
+            })
+            .collect();
+        assert!(
+            names.contains(&("lib".to_owned(), Scope::Compile)),
+            "{names:?}"
+        );
+        assert!(
+            names.contains(&("g:new-child:1".to_owned(), Scope::Compile)),
+            "{names:?}"
+        );
+        assert!(
+            !names.iter().any(|(name, _)| name == "g:old-child:1"),
+            "{names:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 依赖 reactor 里的模块时版本号取不到（管理它的 BOM 没算全）：照样是模块依赖，
     /// 直接依赖和传递依赖都是，不报"没有版本号"
     #[test]
@@ -8238,6 +9127,130 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // Maven's WAR/EAR/RAR handlers include dependencies in the artifact itself.
+    #[test]
+    fn bundled_artifacts_do_not_expose_reactor_classes_or_transitives() {
+        let dir = temp_dir("bundled-reactor");
+        let repo = dir.join("repo");
+        install(&repo, "helper", "");
+        let core = dir.join("core/pom.xml");
+        let app = dir.join("app/pom.xml");
+        write(&core, &pom("g", "core", &dep("helper", "")));
+        for kind in ["war", "ear", "rar"] {
+            let archive = dep("core", &format!("<type>{kind}</type>"));
+            for (dependencies, expected_modules, expected_helpers) in [
+                (archive.clone(), 0, 0),
+                (archive.clone() + &dep("helper", ""), 0, 1),
+                (archive.clone() + &dep("core", ""), 1, 1),
+                (dep("core", "") + &archive, 1, 1),
+            ] {
+                write(&app, &pom("g", "app", &dependencies));
+                let mut resolver = resolver(repo.clone());
+                resolver.index_reactor(&[core.clone(), app.clone()]);
+                let eff = resolver.effective(&app, 0).unwrap();
+                let deps = resolver.resolve_dependencies(&eff);
+                let modules = deps
+                    .iter()
+                    .filter(|dep| {
+                        matches!(dep,
+                            ResolvedDep::Module { pom, .. } if pom == &core
+                        )
+                    })
+                    .count();
+                let helpers = deps
+                    .iter()
+                    .filter(|dep| {
+                        matches!(dep,
+                            ResolvedDep::Library { name, .. } if name == "g:helper:1"
+                        )
+                    })
+                    .count();
+                assert_eq!(
+                    (modules, helpers),
+                    (expected_modules, expected_helpers),
+                    "type={kind}, dependencies={dependencies}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn bundled_repository_artifacts_do_not_propagate_dependencies() {
+        let dir = temp_dir("bundled-repository");
+        let repo = dir.join("repo");
+        install(&repo, "helper", "");
+        install(&repo, "core", &dep("helper", ""));
+        let app = dir.join("app/pom.xml");
+        for kind in ["war", "ear", "rar"] {
+            write(&repo.join(format!("g/core/1/core-1.{kind}")), "");
+            let archive = dep("core", &format!("<type>{kind}</type>"));
+            install(&repo, "wrapper", &archive);
+            install(&repo, "bridge", &archive);
+            for (dependencies, expected) in [
+                (archive.clone(), vec![]),
+                (dep("wrapper", ""), vec!["g:wrapper:1"]),
+                (
+                    dep("wrapper", "<scope>test</scope>") + &dep("bridge", ""),
+                    vec!["g:wrapper:1", "g:bridge:1"],
+                ),
+                (
+                    archive.clone() + &dep("core", ""),
+                    vec!["g:core:1", "g:helper:1"],
+                ),
+                (dep("core", "") + &archive, vec!["g:core:1", "g:helper:1"]),
+                (archive.clone() + &dep("helper", ""), vec!["g:helper:1"]),
+            ] {
+                write(&app, &pom("g", "app", &dependencies));
+                let mut resolver = resolver(repo.clone());
+                let eff = resolver.effective(&app, 0).unwrap();
+                let deps = resolver.resolve_dependencies(&eff);
+                let names: Vec<_> = deps
+                    .iter()
+                    .filter_map(|dep| match dep {
+                        ResolvedDep::Library { name, .. } => Some(name.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(names, expected, "type={kind}, dependencies={dependencies}");
+                assert!(resolver.missing.is_empty());
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn bundled_artifacts_do_not_add_reactor_sources_from_maven_cli() {
+        let dir = temp_dir("listed-bundled-reactor");
+        let repo = dir.join("repo");
+        let root = reactor(&dir, &dep("absent", ""));
+        let app = dir.join("app/pom.xml");
+        let core = dir.join("core/pom.xml");
+        let mut poms = Vec::new();
+        collect_reactor(&root, &mut poms);
+        for kind in ["war", "ear", "rar"] {
+            write(
+                &app,
+                &pom(
+                    "g",
+                    "app",
+                    &(dep("core", &format!("<type>{kind}</type>")) + &dep("absent", "")),
+                ),
+            );
+            let listing = format!("   g:core:{kind}:1:compile:{}\n", core.display());
+            let mut lists = DependencyLists::default();
+            lists.insert(dir.join("app"), parse_dependency_list(&listing));
+            let (import, _) = import_once(&poms, &repo, Some(&lists));
+            let app = import.modules.iter().find(|m| m.name == "app").unwrap();
+            assert!(
+                app.dependencies.is_empty(),
+                "type={kind}: {:?}",
+                app.dependencies
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn parses_dependency_list_output() {
         let output = "\n\
@@ -8297,6 +9310,108 @@ The following files have been resolved:\n\
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn dependency_list_uses_maven_classpath_order_for_shadowed_classes() {
+        let dir = temp_dir("listed-classpath");
+        let repo = dir.join("repo");
+        install(&repo, "external", "");
+        let root = reactor(&dir, &dep("absent", ""));
+        write(
+            &dir.join("core/pom.xml"),
+            &pom("g", "core", &dep("external", "")),
+        );
+        let mut poms = Vec::new();
+        collect_reactor(&root, &mut poms);
+        let core = dir.join("core/target/classes");
+        let external = repo.join("g/external/1/external-1.jar");
+        let resolved = dir.join("elsewhere/absent-2.jar");
+        write(&resolved, "");
+        std::fs::create_dir_all(&core).unwrap();
+        let app_dir = dir.join("app");
+        let listing = format!(
+            "g:external:jar:1:compile:{}\ng:absent:jar:2:runtime:{}\ng:core:jar:1:compile:{}\n",
+            external.display(),
+            resolved.display(),
+            core.display(),
+        );
+        write(&app_dir.join(DEPENDENCY_LIST_FILE), &listing);
+        let classpath = std::env::join_paths([&core, &external, &resolved]).unwrap();
+        let classpath_file = app_dir.join("target/java-analyzer-classpath.txt");
+        write(&classpath_file, classpath.to_str().unwrap());
+        let lists = read_dependency_lists(std::slice::from_ref(&app_dir));
+        let (import, _) = import_once(&poms, &repo, Some(&lists));
+        let app = import.modules.iter().find(|m| m.name == "app").unwrap();
+        let deps: Vec<_> = app
+            .dependencies
+            .iter()
+            .map(|d| {
+                let name = match d.target {
+                    DependencyTarget::Module(id) => import.modules[id.0 as usize].name.clone(),
+                    DependencyTarget::Library(id) => import.libraries[id.0 as usize].name.clone(),
+                    other => panic!("unexpected {other:?}"),
+                };
+                (name, d.scope)
+            })
+            .collect();
+        assert_eq!(
+            deps,
+            [
+                ("core".to_owned(), Scope::Compile),
+                ("g:external:1".to_owned(), Scope::Compile),
+                ("g:absent:2".to_owned(), Scope::Runtime),
+            ]
+        );
+        assert!(!classpath_file.exists());
+        assert!(!app_dir.join(DEPENDENCY_LIST_FILE).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dependency_list_keeps_unmatched_artifacts_and_falls_back_without_classpath() {
+        let dir = temp_dir("listed-partial-classpath");
+        let a = dir.join("first.jar");
+        let b = dir.join("second.jar");
+        let c = dir.join("unknown.jar");
+        let listing = format!(
+            "g:b:jar:1:compile:{}\ng:c:jar:2:runtime:{}\ng:a:jar:3:test:{}\n",
+            b.display(),
+            c.display(),
+            a.display(),
+        );
+        let expected = parse_dependency_list(&listing);
+        let list_file = dir.join(DEPENDENCY_LIST_FILE);
+        let cp_file = dir.join("target/java-analyzer-classpath.txt");
+        write(&list_file, &listing);
+        let classpath = std::env::join_paths([&a, &b]).unwrap();
+        write(&cp_file, classpath.to_str().unwrap());
+        let lists = read_dependency_lists(std::slice::from_ref(&dir));
+        // An incomplete classpath is not enough to infer the relative order
+        // reliably. The existing dependency:list fallback must stay intact.
+        assert_eq!(lists[&dir], expected);
+        assert!(!cp_file.exists());
+        write(&list_file, &listing);
+        assert_eq!(
+            read_dependency_lists(std::slice::from_ref(&dir))[&dir],
+            expected
+        );
+        // Duplicated paths are ambiguous even if both outputs have equal lengths.
+        write(&list_file, &listing);
+        let duplicate = std::env::join_paths([&a, &a, &b]).unwrap();
+        write(&cp_file, duplicate.to_str().unwrap());
+        assert_eq!(
+            read_dependency_lists(std::slice::from_ref(&dir))[&dir],
+            expected
+        );
+        // A stale classpath must not survive a failed Maven run or an absent listing.
+        write(&cp_file, duplicate.to_str().unwrap());
+        remove_dependency_lists(std::slice::from_ref(&dir));
+        assert!(!cp_file.exists());
+        write(&cp_file, duplicate.to_str().unwrap());
+        assert!(read_dependency_lists(std::slice::from_ref(&dir)).is_empty());
+        assert!(!cp_file.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

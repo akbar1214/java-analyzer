@@ -1060,7 +1060,7 @@ fn known_type_names(db: &dyn Db, file: SourceFile) -> Arc<FxHashSet<String>> {
             let Some((last, qualifier)) = i.segments.split_last() else {
                 return true;
             };
-            let Some(class) = hir::resolve_qualified_class_visible(db, file, qualifier) else {
+            let Some(class) = hir::resolve_import_class_visible(db, file, qualifier) else {
                 return true;
             };
             hir::member_type(db, class, last).is_none_or(|member| {
@@ -1186,13 +1186,16 @@ fn unresolved_types(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         let resolved = *resolved_names
             .entry((scope, name.clone()))
             .or_insert_with(|| hir::resolve_simple_type(db, &scope, &name).is_some());
+        if resolved || hir::borrowed_simple_type(db, file, &name).is_some() {
+            continue;
+        }
         // 文件里声明的名字：解析不到时一般当作"拿不准"放过。但同名局部类声明在引用之后时，
         // 这个名字此刻确实不可见（javac: cannot find symbol），要照常报。
         let known_here = known
             .get_or_insert_with(|| known_type_names(db, file))
             .contains(name.as_str())
             && !hir::local_class_declared_later(db, &scope, &name);
-        if resolved || known_here || hir::borrowed_simple_type(db, file, &name).is_some() {
+        if known_here {
             continue;
         }
         // 记录头部的组件类型可以用记录自己继承来的成员类型
@@ -1592,15 +1595,15 @@ fn import_diagnostics(
         // 能否解析
         // 只认这个文件看得到的类和包（模块依赖之外的、主代码里的测试类都不算）
         let resolved = if on_demand {
-            hir::resolve_qualified_class_visible(db, file, &segments).is_some()
+            hir::resolve_import_class_visible(db, file, &segments).is_some()
                 || (!is_static && hir::package_visible_from(db, file, &segments.join("/")))
         } else if is_static {
             // 只确认类存在；成员可能是继承来的或由注解处理器生成
             segments.len() >= 2
-                && hir::resolve_qualified_class_visible(db, file, &segments[..segments.len() - 1])
+                && hir::resolve_import_class_visible(db, file, &segments[..segments.len() - 1])
                     .is_some()
         } else {
-            hir::resolve_qualified_class_visible(db, file, &segments).is_some()
+            hir::resolve_import_class_visible(db, file, &segments).is_some()
                 || hir::class_in_replaced_jar(db, file, &segments)
         };
         if !resolved && !borrowed_import(db, file, &segments, is_static, on_demand) {
@@ -1622,9 +1625,9 @@ fn import_diagnostics(
         let imported_class = if on_demand {
             None
         } else if is_static {
-            hir::resolve_qualified_class_visible(db, file, &segments[..segments.len() - 1])
+            hir::resolve_import_class_visible(db, file, &segments[..segments.len() - 1])
         } else {
-            hir::resolve_qualified_class_visible(db, file, &segments)
+            hir::resolve_import_class_visible(db, file, &segments)
         };
         if imported_class
             .and_then(|class| hir::class_header(db, class))
@@ -1651,7 +1654,7 @@ fn import_diagnostics(
             } else {
                 &segments[..]
             };
-            let message = match hir::resolve_qualified_class_visible(db, file, class_segments) {
+            let message = match hir::resolve_import_class_visible(db, file, class_segments) {
                 Some(class) => access.check_class(db, graph, class),
                 None if on_demand && !is_static => access.check_package(graph, &segments.join("/")),
                 None => None,
@@ -1672,7 +1675,7 @@ fn import_diagnostics(
         // 按需导入（`Type.*`）没法逐个确认，不在这里检查。
         if is_static && !on_demand {
             if let Some(class) =
-                hir::resolve_qualified_class_visible(db, file, &segments[..segments.len() - 1])
+                hir::resolve_import_class_visible(db, file, &segments[..segments.len() - 1])
             {
                 static_import_member(
                     db,
@@ -7304,6 +7307,76 @@ class C {
                 .iter()
                 .any(|(code, _)| *code == DiagnosticCode::SyntaxError),
             "{diags:?}"
+        );
+    }
+
+    /// 无名包里的类和被 import 的包首段同名时，javac 仍按包路径解析 import（JLS 7.5.1）；
+    /// 不能把这个类当成前缀、把后面的段落当成它的成员。
+    #[test]
+    fn imports_resolve_when_an_unnamed_class_shadows_the_first_package_segment() {
+        let diags = check(
+            r####"
+//- /P11.java
+import P11.lib.Lib;
+import static P11.lib.Lib.build;
+import static P11.lib.Lib.LIMIT;
+
+class P11 {
+    Lib lib;
+    int limit = LIMIT;
+    java.util.List<String> xs = build(String.class);
+}
+//- /P11/lib/Lib.java
+package P11.lib;
+
+public class Lib {
+    public static final int LIMIT = 3;
+    public static java.util.List<String> build(String type) { return java.util.List.of(type); }
+}
+"####,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    /// javac 也拒绝的写法照常报：static on-demand 只能作用于类型，不能作用于包。
+    #[test]
+    fn static_on_demand_import_of_a_package_is_still_reported() {
+        let diags = check(
+            r####"
+//- /P11.java
+import static P11.lib.*;
+
+class P11 { int n = 1; }
+//- /P11/lib/Lib.java
+package P11.lib;
+
+public class Lib { public static final int LIMIT = 3; }
+"####,
+        );
+        assert_eq!(
+            diags,
+            vec![(DiagnosticCode::UnresolvedImport, "P11.lib".to_owned())]
+        );
+    }
+
+    /// 表达式里首段类型名仍遮住同名包（JLS 6.5.3），javac 也报错：不能把这条一起放行。
+    #[test]
+    fn expression_leading_type_still_shadows_the_same_named_package() {
+        let diags = check(
+            r####"
+//- /P11.java
+class P11 {
+    void m() { P11.lib.Lib.build("a"); }
+}
+//- /P11/lib/Lib.java
+package P11.lib;
+
+public class Lib { public static void build(String s) {} }
+"####,
+        );
+        assert_eq!(
+            diags,
+            vec![(DiagnosticCode::UnresolvedField, "lib".to_owned())]
         );
     }
 
@@ -14240,6 +14313,55 @@ class Use {
             .collect()
     }
 
+    #[test]
+    fn wildcard_class_bounds_check_intersections_and_lower_bounds() {
+        let diags = type_diags(check(
+            r#"
+class Root {}
+class Other {}
+final class Closed extends Root {}
+interface Marker {}
+interface G<T> {}
+interface A extends G<Root> {}
+interface B extends G<Other> {}
+
+class Box<T extends Root> {}
+class ClosedBox<T extends Closed> {}
+class IBox<T extends A> {}
+class GBox<T extends G<? extends Root>> {}
+class Pair<T, U extends T> {}
+class Use {
+    Box<? extends Other> wrongUpper;
+    Box<? super Other> wrongLower;
+    Box<? extends Marker> legalIntersection;
+    ClosedBox<? extends Marker> wrongFinal;
+    IBox<? extends B> wrongSharedGeneric;
+    GBox<? extends G<? extends Other>> wrongNested;
+    GBox<? extends G<? super Closed>> legalOverlap;
+    GBox<? super G<?>> wrongAnyLower;
+    Pair<Root, ? super Other> wrongDependent;
+    Pair<? super Root, ? super Closed> legalCapture;
+}
+"#,
+        ));
+        let mut actual = diags;
+        actual.sort_by(|a, b| a.1.cmp(&b.1));
+        let mut expected = [
+            "? extends Other",
+            "? super Other",
+            "? extends Marker",
+            "? extends B",
+            "? extends G<? extends Other>",
+            "? super G<?>",
+            "? super Other",
+        ]
+        .into_iter()
+        .map(|text| (DiagnosticCode::TypeArgOutOfBounds, text.to_owned()))
+        .collect::<Vec<_>>();
+        expected.sort_by(|a, b| a.1.cmp(&b.1));
+        assert_eq!(actual, expected);
+    }
+
     /// `fx` 里文本恰好是 `needle` 的第一个表达式的类型（显示成 `List<Proc>` 这样）。
     fn expr_types_at(fx: &test_fixture::Fixture, needles: &[&str]) -> Vec<String> {
         let file = fx.file().source;
@@ -15225,6 +15347,88 @@ public class Custom {
         );
     }
 
+    #[test]
+    fn logging_only_lombok_reports_missing_unqualified_methods() {
+        let errors = errors_in_all_files(
+            r#"
+//- /lombok/extern/slf4j/Slf4j.java
+package lombok.extern.slf4j;
+public @interface Slf4j {}
+//- /lombok/Data.java
+package lombok;
+public @interface Data {}
+//- /lombok/experimental/Delegate.java
+package lombok.experimental;
+public @interface Delegate {}
+//- /org/slf4j/Logger.java
+package org.slf4j;
+public interface Logger { void info(String msg); }
+//- /app/Logged.java
+package app;
+import lombok.extern.slf4j.Slf4j;
+@Slf4j
+class Logged {
+    void existing() {}
+    void test() {
+        log.info("ok");
+        existing();
+        missingImplicit();
+        this.missingExplicit();
+    }
+    class Inner {
+        void test() { existing(); missingOuter(); }
+    }
+}
+//- /app/Child.java
+package app;
+class Child extends Logged {
+    void testChild() { missingInherited(); }
+}
+//- /app/DataLogged.java
+package app;
+import lombok.Data;
+import lombok.extern.slf4j.Slf4j;
+@Data @Slf4j
+class DataLogged {
+    int value;
+    void test() { getValue(); unmodelledLombokMember(); }
+}
+//- /app/Delegating.java
+package app;
+import lombok.extern.slf4j.Slf4j;
+import lombok.experimental.Delegate;
+@Slf4j
+class Delegating {
+    @Delegate Runnable target;
+    void test() { run(); }
+}
+//- /app/Uncertain.java
+package app;
+import lombok.extern.slf4j.Slf4j;
+import static missing.Utilities.*;
+@Slf4j
+class Uncertain {
+    void test() { missingStaticImport(); }
+}
+"#,
+        );
+        let methods: Vec<_> = errors
+            .iter()
+            .filter(|(_, code, _)| *code == DiagnosticCode::UnresolvedMethod)
+            .map(|(_, _, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            methods,
+            [
+                "missingImplicit",
+                "missingExplicit",
+                "missingOuter",
+                "missingInherited"
+            ],
+            "{errors:?}"
+        );
+    }
+
     /// 只 import 了 Lombok、没有 Lombok 注解的文件照常报无法解析的成员和实参不匹配（#106）。
     #[test]
     fn lombok_import_only_does_not_suppress_unrelated_checks() {
@@ -15572,7 +15776,6 @@ import lombok.Data;
             r#"import lombok.*; @Builder @RequiredArgsConstructor class A { @Builder.Default final String s = ""; }"#,
             r#"import lombok.*; import lombok.experimental.*; @Data @SuperBuilder class A { String s; }"#,
             r#"import lombok.*; @Data class A { String s; @Builder static A of(String s) { return null; } }"#,
-            r#"import lombok.*; @Data class A { String s; @Builder A(String s, int a) {} }"#,
             r#"import lombok.*; import lombok.experimental.*; @Builder(builderClassName = "B", builderMethodName = "b") @SuperBuilder class A { String s; }"#,
             r#"import lombok.*; @Builder(builderMethodName = "a" + "b") class A { String s; }"#,
             r#"import lombok.*; @Builder(builderClassName = "*B") class A { String s; }"#,
@@ -15584,12 +15787,15 @@ import lombok.Data;
             r#"import lombok.*; import lombok.experimental.*; @FieldDefaults(makeFinal = true) @RequiredArgsConstructor class A { String s; }"#,
             r#"import lombok.*; import lombok.experimental.*; @Value class A { @NonFinal String s = ""; }"#,
             r#"import lombok.*; import lombok.experimental.*; @UtilityClass @AllArgsConstructor class A { String s; }"#,
-            r#"import lombok.*; import lombok.experimental.*; @Data class A { String s; @Tolerate A(int a) {} }"#,
             r#"import lombok.*; @Data(staticConstructor = "of") @Value class A { String s; }"#,
             // 别的库里同名的注解
             r#"import lombok.*; import other.AllArgsConstructor; @Getter @AllArgsConstructor class A { String s; }"#,
             r#"import lombok.Getter; @Getter @AllArgsConstructor class A { String s; }"#,
-            r#"import lombok.Data; import org.springframework.beans.factory.annotation.Value; @Data class A { @Value("x") String s; }"#,
+            r#"import lombok.*; import org.jetbrains.annotations.*; @Data class A { @NotNull String s; }"#,
+            r#"import lombok.*; import jakarta.validation.constraints.*; import org.jetbrains.annotations.*; @Data class A { @NotNull String s; }"#,
+            r#"import lombok.*; import static jakarta.validation.constraints.*; @Data class A { @NotNull String s; }"#,
+            r#"import lombok.*; import jakarta.validation.constraints.*; @Data class A { @NotNull String s; @interface NotNull {} }"#,
+            r#"import lombok.Getter; import org.springframework.beans.factory.annotation.*; @Getter @Value class A { String s; }"#,
             // 正在输入的字段
             "import lombok.*; @AllArgsConstructor class A { String s; String t; int }",
             "import lombok.*; @AllArgsConstructor class A { String s; String t; int; }",
@@ -15604,11 +15810,11 @@ import lombok.Data;
         ] {
             let text = format!(
                 r#"
-//- /app/A.java
-package app; {class}
 //- /app/Main.java
 package app;
 class Main {{ void run() {{ new A(); new A("a"); new A("a", 1); }} }}
+//- /app/A.java
+package app; {class}
 "#
             );
             let mismatches = check(&text)
@@ -15616,6 +15822,104 @@ class Main {{ void run() {{ new A(); new A("a"); new A("a", 1); }} }}
                 .filter(|(code, _)| *code == DiagnosticCode::ArgumentMismatch)
                 .count();
             assert_eq!(mismatches, 0, "{class}");
+        }
+    }
+
+    /// Lombok 当作没有带 `@Tolerate` 的构造器，照样生成自己的。
+    #[test]
+    fn lombok_constructors_next_to_a_tolerated_one() {
+        for class in [
+            "import lombok.*; import lombok.experimental.*; @Data class A { String s; @Tolerate A(int i) {} }",
+            "import lombok.*; import lombok.experimental.*; @Data @Accessors(chain = true) class A { String s; @Tolerate A(int i) {} }",
+            "import lombok.Data; import lombok.experimental.Tolerate; import jakarta.validation.constraints.*; @Data class A { @NotNull String s; @Tolerate A(int i) {} }",
+            r#"import org.springframework.beans.factory.annotation.Value; @lombok.Data class A { @Value("x") String s; @lombok.experimental.Tolerate A(int i) {} }"#,
+        ] {
+            let text = format!(
+                r#"
+//- /app/Main.java
+package app;
+class Main {{
+    Object none = new A();
+    Object one = new A(1);
+    Object two = new A(1, 2);
+}}
+//- /app/A.java
+package app; {class}
+"#
+            );
+            let mismatches = check(&text)
+                .into_iter()
+                .filter(|(code, _)| *code == DiagnosticCode::ArgumentMismatch)
+                .count();
+            assert_eq!(mismatches, 1, "{class}");
+        }
+    }
+
+    /// 不影响构造器的注解；没有生成构造器的注解时是默认的无参构造器。
+    #[test]
+    fn lombok_constructor_count_with_other_annotations() {
+        for (class, accepted) in [
+            ("import lombok.*; @Getter @Setter class A { String s; }", 0),
+            ("import lombok.*; class A { @Getter @Setter String s; }", 0),
+            ("import lombok.*; @lombok.extern.slf4j.Slf4j class A { String s; }", 0),
+            ("import lombok.*; @Getter class A { final String s; A(String s) { this.s = s; } }", 1),
+            ("import lombok.*; import lombok.experimental.*; @Data @Accessors(chain = true) class A { String s; }", 0),
+            ("import lombok.Data; import lombok.experimental.Accessors; @Data class A { @Accessors(fluent = true, chain = false) final String s; }", 1),
+            (r#"import lombok.*; import lombok.experimental.*; @Data @Accessors(prefix = "f") class A { String s; }"#, 0),
+            ("import lombok.*; import java.util.*; import jakarta.validation.constraints.*; @Data class A { @NotNull String s; }", 0),
+            ("import lombok.*; import javax.validation.constraints.*; @AllArgsConstructor class A { @NotNull String s; }", 1),
+            (r#"import lombok.Data; import org.springframework.beans.factory.annotation.Value; @Data class A { @Value("x") String s; }"#, 0),
+            (r#"import lombok.Value; @Value class A { @org.springframework.beans.factory.annotation.Value("x") String s; }"#, 1),
+            ("import lombok.*; @Data class A { String s; @SneakyThrows void run() {} @Synchronized void stop() {} }", 0),
+            ("import lombok.*; import org.jetbrains.annotations.NotNull; @Data class A { String s; @NotNull String name() { return s; } }", 0),
+        ] {
+            let text = format!(
+                r#"
+//- /app/Main.java
+package app;
+class Main {{ void run() {{ new A(); new A("a"); new A("a", 1); }} }}
+//- /app/A.java
+package app; {class}
+"#
+            );
+            let mismatches = |text: &str| {
+                check(text)
+                    .into_iter()
+                    .filter(|(code, _)| *code == DiagnosticCode::ArgumentMismatch)
+                    .count()
+            };
+            assert_eq!(mismatches(&text), 2, "{class}");
+            // 参数个数对的那一个不报
+            let accepted = ["new A();", r#"new A("a");"#][accepted];
+            let only = text.replace(r#"new A(); new A("a"); new A("a", 1);"#, accepted);
+            assert_eq!(mismatches(&only), 0, "{class}");
+        }
+    }
+
+    /// 构造器的个数确定时，方法叫什么不一定确定：不能因此报方法不存在。
+    #[test]
+    fn lombok_constructor_count_does_not_imply_method_names() {
+        for (class, call) in [
+            (
+                r#"@lombok.experimental.Accessors(prefix = "long") class Outer { @lombok.Getter @lombok.extern.java.Log static class A { int longName; } }"#,
+                "getName",
+            ),
+            (
+                r#"class Outer { @lombok.Data(staticConstructor = "of") @lombok.experimental.Accessors(chain = true) static class A { int n; A(int n) {} } }"#,
+                "of",
+            ),
+        ] {
+            let text = format!(
+                r#"
+//- /app/Main.java
+package app;
+class Main {{ void run(Outer.A a) {{ a.{call}(); new Outer.A("", ""); }} }}
+//- /app/Outer.java
+package app; {class}
+"#
+            );
+            let codes: Vec<_> = check(&text).into_iter().map(|(code, _)| code).collect();
+            assert_eq!(codes, [DiagnosticCode::ArgumentMismatch], "{class}");
         }
     }
 
@@ -18388,6 +18692,52 @@ class Use {
         );
     }
 
+    #[test]
+    fn explicit_call_type_arguments_validate_bounds_and_arity() {
+        let diags = without_unused(check(
+            r#"
+class B { <T extends Number> B(T x) {} }
+class Zero { <T extends Number> Zero() {} }
+class C<T> { <U extends T> C(U x) {} }
+class Raw<T> {
+    <U extends Number> Raw(U x) {}
+    <U extends Number> void m(U x) {}
+    static <U extends Number> void s() {}
+}
+class Use {
+    static <T extends Number> void zero() {}
+    static <T> void one(T x) {}
+    static <T extends Number> void many(T... xs) {}
+    static void plain() {}
+    void f(Raw raw) {
+        new <String>B(1);
+        new <Integer, Long>B(1);
+        new <String>Zero();
+        new <String>C<Number>(null);
+        Use.<String>zero();
+        Use.<Integer, Long>one(1);
+        Use.<String>many();
+        Raw.<String>s();
+        new <Integer>B(1);
+        new <Number>Zero();
+        new <String>Raw(1);
+        new <Integer, Long>Raw(1);
+        raw.<String>m(1);
+        raw.<Integer, Long>m(1);
+        Raw.<Integer>s();
+        Use.<String>plain();
+    }
+}
+"#,
+        ));
+        let errors: Vec<_> = diags
+            .into_iter()
+            .filter(|(code, _)| *code == DiagnosticCode::ArgumentMismatch)
+            .map(|(_, text)| text)
+            .collect();
+        assert_eq!(errors, ["B", "B", "Zero", "C", "zero", "one", "many", "s"]);
+    }
+
     /// #505 / #506：交叉类型的界必须两两不同；转换时每个界都必须有可能。
     #[test]
     fn intersection_cast_rules() {
@@ -18773,6 +19123,51 @@ class Main {
         assert_eq!(errors, [(DiagnosticCode::TypeMismatch, "1".to_owned())]);
     }
 
+    #[test]
+    fn explicit_method_ref_witnesses_constrain_selection_and_return() {
+        let diags = check(
+            r#"
+import java.util.function.Function;
+import java.util.function.Supplier;
+class Ref {
+    static class B { <T extends Number> B(T t) {} }
+    static class Z { <T extends Number> Z() {} }
+    static <T extends Number> T num(T t) { return t; }
+    static <T> T any() { return null; }
+    static <T extends Number> T varargs(T... xs) { return null; }
+    Function<String,B> badCtor = B::<String>new;
+    Function<String,B> badCtorParam = B::<Integer>new;
+    Function<Integer,B> badCount = B::<Integer,Long>new;
+    Supplier<Z> badBound = Z::<String>new;
+    Function<String,String> badMethod = Ref::<String>num;
+    Supplier<String> badReturn = Ref::<Integer>any;
+    Function<String,Integer> badVararg = Ref::<Integer>varargs;
+    Function<Integer,B> goodCtor = B::<Integer>new;
+    Supplier<Number> goodReturn = Ref::<Integer>any;
+    Function<Integer[],Integer> fixed = Ref::<Integer>varargs;
+    Function<Integer,Integer> expanded = Ref::<Integer>varargs;
+}
+"#,
+        );
+        let errors: Vec<_> = diags
+            .into_iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text)
+            .collect();
+        assert_eq!(
+            errors,
+            [
+                "B::<String>new",
+                "B::<Integer>new",
+                "B::<Integer,Long>new",
+                "Z::<String>new",
+                "Ref::<String>num",
+                "Ref::<Integer>any",
+                "Ref::<Integer>varargs"
+            ]
+        );
+    }
+
     /// #529：方法引用也要检查成员访问权限；同一个类里的 `this::pm` 合法。
     #[test]
     fn method_reference_checks_member_access() {
@@ -18883,6 +19278,51 @@ class Main {
             .map(|(_, text)| text.as_str())
             .collect();
         assert_eq!(mismatches, ["takeStrings"], "{diags:?}");
+    }
+
+    #[test]
+    fn fixed_generic_return_classes_do_not_adapt_to_unrelated_formals() {
+        let diags = check(
+            r#"
+import java.util.*;
+class Main {
+    static <T> List<T> values() { return null; }
+    static <T> Set<T> set() { return null; }
+    static <T> T any() { return null; }
+    static <T> List<T> overloaded(T value) { return null; }
+    static <T> T overloaded(String value) { return null; }
+    static void number(Number n) {}
+    static void text(String n) {}
+    static void list(List<String> n) {}
+    static void collection(Collection<Integer> n) {}
+    static class Raw<T extends Number> { void receive(T item) {} }
+    void f(Raw raw) {
+        number(List.of());
+        text(values());
+        list(set());
+        text((values()));
+        raw.receive(List.of());
+
+        list(values());
+        collection(set());
+        list(List.of());
+        number(any());
+        text(overloaded(""));
+        raw.receive(any());
+    }
+}
+"#,
+        );
+        let mismatches: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::ArgumentMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            mismatches,
+            ["number", "text", "list", "text", "receive"],
+            "{diags:?}"
+        );
     }
 
     /// 跨包引用包私有的顶层类 / 成员类型，以及不满足访问规则的 protected 成员类型（#308）。
@@ -21199,6 +21639,50 @@ public enum OrderStatus {
     }
 
     #[test]
+    fn method_refs_use_erased_raw_sam_descriptor() {
+        let diags = check(
+            r#"
+import java.util.List;
+import java.util.function.Function;
+
+interface Bounded<T extends Number> { int take(T value); }
+interface Nested<T> { int take(List<T> value); }
+interface Inherited<T> extends Function<String, Integer> {}
+class Example {
+    static int number(Number n) { return 0; }
+    static int integer(Integer n) { return 0; }
+    static int list(List<String> xs) { return 0; }
+    static int arrayList(java.util.ArrayList xs) { return 0; }
+    Function bad = String::length;
+    Function good = Object::toString;
+    Function<String, Integer> parameterized = String::length;
+    Bounded goodBound = Example::number;
+    Bounded badBound = Example::integer;
+    Nested goodNested = Example::list;
+    Nested badNested = Example::arrayList;
+    Inherited badInherited = String::length;
+    Function badArray = String[]::new;
+}
+"#,
+        );
+        let errors: Vec<_> = diags
+            .into_iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text)
+            .collect();
+        assert_eq!(
+            errors,
+            [
+                "String::length",
+                "Example::integer",
+                "Example::arrayList",
+                "String::length",
+                "String[]::new"
+            ]
+        );
+    }
+
+    #[test]
     fn method_ref_overload_selects_compatible_varargs_over_incompatible_fixed() {
         let diags = check(
             r#"
@@ -21605,6 +22089,50 @@ class Main {
         assert_eq!(
             mismatches,
             ["(1)", "(1)", "(\"x\")", "(\"x\")"],
+            "{diags:?}"
+        );
+    }
+
+    #[test]
+    fn diamond_never_changes_the_constructed_outer_class() {
+        let diags = without_unused(check(
+            r#"
+class Box<T> { Box(T value) {} }
+class Main {
+    static void number(Number n) {}
+    static void array(String[] a) {}
+    static void varargs(String... a) {}
+    String make() { return new Box<>(1); }
+    void f() {
+        String bad = new Box<>(1);
+        number(new Box<>(1));
+        array(new Box<>(1));
+        varargs((new Box<>(1)));
+        Box<Number> good = new Box<>(1);
+        Object object = new Box<>(1);
+    }
+}
+"#,
+        ));
+        let errors: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::TypeMismatch | DiagnosticCode::ArgumentMismatch
+                )
+            })
+            .map(|(code, _)| *code)
+            .collect();
+        assert_eq!(
+            errors,
+            [
+                DiagnosticCode::TypeMismatch,
+                DiagnosticCode::TypeMismatch,
+                DiagnosticCode::ArgumentMismatch,
+                DiagnosticCode::ArgumentMismatch,
+                DiagnosticCode::ArgumentMismatch,
+            ],
             "{diags:?}"
         );
     }

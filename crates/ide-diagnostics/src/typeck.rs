@@ -6928,6 +6928,186 @@ fn primitive_constructor_ref(method_ref: &ast::MethodRef, out: &mut Vec<Diagnost
     }
 }
 
+// Wildcard bounds need a proof based on fully resolved types, not the
+// permissive subtype checks used while inference is incomplete.
+fn wildcard_bound_certain(db: &dyn Db, ty: &Ty) -> bool {
+    match ty {
+        Ty::Class(class, args) => {
+            hierarchy_is_resolved(db, *class)
+                && args.iter().all(|arg| wildcard_bound_certain(db, arg))
+        }
+        Ty::Array(element) => wildcard_bound_certain(db, element),
+        Ty::Primitive(_) | Ty::Wildcard(Wildcard::Unbounded) => true,
+        Ty::Wildcard(Wildcard::Extends(ty) | Wildcard::Super(ty)) => wildcard_bound_certain(db, ty),
+        Ty::Intersection(parts) => parts.iter().all(|part| wildcard_bound_certain(db, part)),
+        _ => false,
+    }
+}
+
+// A dependent declaration bound (U extends T, or List<T>) referring to
+// a wildcard type argument must be checked against its capture variable,
+// not against the wildcard's containment rules. Keep those cases
+// conservative until the captured parameter is represented here.
+fn bound_uses_wildcard_capture(bound: &Ty, subst: &Subst) -> bool {
+    match bound {
+        Ty::TypeParam(id) => matches!(subst.get(*id), Some(Ty::Wildcard(_))),
+        Ty::Class(_, args) | Ty::Intersection(args) => args
+            .iter()
+            .any(|arg| bound_uses_wildcard_capture(arg, subst)),
+        Ty::Array(element)
+        | Ty::Wildcard(Wildcard::Extends(element) | Wildcard::Super(element)) => {
+            bound_uses_wildcard_capture(element, subst)
+        }
+        Ty::Wildcard(Wildcard::Capture { .. }) => true,
+        _ => false,
+    }
+}
+
+// A lower wildcard bound must actually be a subtype of the declared bound.
+// The general subtype helper accepts unchecked raw conversions for ordinary
+// assignments; those conversions are not valid for a wildcard's lower bound.
+fn invalid_wildcard_lower(db: &dyn Db, platform: hir::Platform, lower: &Ty, bound: &Ty) -> bool {
+    if !is_subtype(db, platform, lower, bound) {
+        return true;
+    }
+    match (lower, bound) {
+        (Ty::Array(a), Ty::Array(b)) => invalid_wildcard_lower(db, platform, a, b),
+        (_, Ty::Intersection(parts)) => parts
+            .iter()
+            .any(|part| invalid_wildcard_lower(db, platform, lower, part)),
+        (_, Ty::Class(class, args)) if !args.is_empty() => {
+            let own_params = class_header(db, *class).map_or(0, |h| h.type_params.len());
+            own_params != 0
+                && args.len() >= own_params
+                && find_super_keeping_raw(db, platform, lower, *class)
+                    .is_some_and(|projected| projected.type_args().len() < own_params)
+        }
+        _ => false,
+    }
+}
+
+// A wildcard's upper bound need not itself be a subtype of the declaration:
+// capture forms the intersection of both upper bounds (JLS 5.1.10). Only
+// reject provably incompatible intersections. Unrelated interfaces and a
+// non-final class plus an interface can have a common subtype.
+fn invalid_wildcard_upper(db: &dyn Db, platform: hir::Platform, upper: &Ty, bound: &Ty) -> bool {
+    invalid_wildcard_upper_at(db, platform, upper, bound, 0)
+}
+
+fn invalid_wildcard_upper_at(
+    db: &dyn Db,
+    platform: hir::Platform,
+    upper: &Ty,
+    bound: &Ty,
+    depth: usize,
+) -> bool {
+    if depth > 8 || is_subtype(db, platform, upper, bound) || is_subtype(db, platform, bound, upper)
+    {
+        return false;
+    }
+    match (upper, bound) {
+        (Ty::Intersection(parts), _) => parts
+            .iter()
+            .any(|part| invalid_wildcard_upper_at(db, platform, part, bound, depth + 1)),
+        (_, Ty::Intersection(parts)) => parts
+            .iter()
+            .any(|part| invalid_wildcard_upper_at(db, platform, upper, part, depth + 1)),
+        (Ty::Array(a), Ty::Array(b)) => {
+            if a.is_primitive() || b.is_primitive() {
+                a != b
+            } else {
+                invalid_wildcard_upper_at(db, platform, a, b, depth + 1)
+            }
+        }
+        // Every array has exactly the same class/interface supertypes:
+        // Object, Cloneable and Serializable. The subtype test above
+        // already handled those.
+        (Ty::Array(_), Ty::Class(..)) | (Ty::Class(..), Ty::Array(_)) => true,
+        (Ty::Class(a, _), Ty::Class(b, _)) => {
+            let (Some(a_header), Some(b_header)) = (class_header(db, *a), class_header(db, *b))
+            else {
+                return false;
+            };
+            let (a_raw, b_raw) = (Ty::class(*a), Ty::class(*b));
+            let related = is_subtype(db, platform, &a_raw, &b_raw)
+                || is_subtype(db, platform, &b_raw, &a_raw);
+            if !related
+                && ((!a_header.is_interface() && !b_header.is_interface())
+                    || (!a_header.is_interface() && a_header.flags.contains(Modifiers::FINAL))
+                    || (!b_header.is_interface() && b_header.flags.contains(Modifiers::FINAL)))
+            {
+                return true;
+            }
+
+            // The intersection may not inherit two provably distinct
+            // parameterizations of the same generic type, even via separate
+            // interfaces. Keep raw projections raw: an unchecked/raw path
+            // does not prove that two concrete arguments conflict.
+            for parent in all_super_tys(db, platform, upper) {
+                let Some(class) = parent.as_class() else {
+                    continue;
+                };
+                if parent.type_args().is_empty() {
+                    continue;
+                }
+                let Some(a_parent) = find_super_keeping_raw(db, platform, upper, class) else {
+                    continue;
+                };
+                let Some(b_parent) = find_super_keeping_raw(db, platform, bound, class) else {
+                    continue;
+                };
+                let (xs, ys) = (a_parent.type_args(), b_parent.type_args());
+                if xs.len() == ys.len()
+                    && xs
+                        .iter()
+                        .zip(ys)
+                        .any(|(x, y)| wildcard_args_disjoint(db, platform, x, y, depth + 1))
+                {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+// Distinct type arguments cannot occur together in two parameterizations
+// of the same generic supertype. Wildcards can overlap: for example,
+// List<? extends Number> and List<? super Integer> share List<Integer>.
+fn wildcard_args_disjoint(
+    db: &dyn Db,
+    platform: hir::Platform,
+    a: &Ty,
+    b: &Ty,
+    depth: usize,
+) -> bool {
+    if depth > 8 || !wildcard_bound_certain(db, a) || !wildcard_bound_certain(db, b) {
+        return false;
+    }
+    match (a, b) {
+        (Ty::Wildcard(Wildcard::Unbounded), _) | (_, Ty::Wildcard(Wildcard::Unbounded)) => false,
+        (Ty::Wildcard(Wildcard::Extends(x)), Ty::Wildcard(Wildcard::Extends(y))) => {
+            invalid_wildcard_upper_at(db, platform, x, y, depth + 1)
+        }
+        (Ty::Wildcard(Wildcard::Extends(upper)), Ty::Wildcard(Wildcard::Super(lower)))
+        | (Ty::Wildcard(Wildcard::Super(lower)), Ty::Wildcard(Wildcard::Extends(upper))) => {
+            !is_subtype(db, platform, lower, upper)
+        }
+        (Ty::Wildcard(Wildcard::Super(_)), Ty::Wildcard(Wildcard::Super(_))) => false,
+        (Ty::Wildcard(Wildcard::Extends(bound)), value)
+        | (value, Ty::Wildcard(Wildcard::Extends(bound))) => {
+            !is_subtype(db, platform, value, bound)
+        }
+        (Ty::Wildcard(Wildcard::Super(bound)), value)
+        | (value, Ty::Wildcard(Wildcard::Super(bound))) => !is_subtype(db, platform, bound, value),
+        (Ty::Class(..) | Ty::Array(_), Ty::Class(..) | Ty::Array(_)) => {
+            !(is_subtype(db, platform, a, b) && is_subtype(db, platform, b, a))
+        }
+        _ => false,
+    }
+}
+
 fn type_arg_bounds(
     db: &dyn Db,
     platform: hir::Platform,
@@ -6953,27 +7133,67 @@ fn type_arg_bounds(
     }
     let subst = hir::Subst::for_class(db, platform, class, args);
     for (idx, (arg, node)) in args.iter().zip(&arg_nodes).enumerate() {
-        let clear = matches!(arg, Ty::Class(..) | Ty::Array(_))
-            && !arg.contains_unknown()
-            && !mentions_type_param(arg);
-        if !clear {
+        let candidate = match arg {
+            Ty::Wildcard(Wildcard::Extends(ty) | Wildcard::Super(ty)) => ty.as_ref(),
+            _ => arg,
+        };
+        if !matches!(candidate, Ty::Class(..) | Ty::Array(_)) {
             continue;
         }
-        if let Ty::Class(arg_class, _) = arg {
-            if !hierarchy_is_resolved(db, *arg_class) {
-                continue;
-            }
-        }
+        let wildcard = matches!(arg, Ty::Wildcard(Wildcard::Extends(_) | Wildcard::Super(_)));
         let param = hir::TypeParamId {
             owner: hir::GenericOwner::Class(class),
             idx: idx as u32,
         };
-        for bound in hir::type_param_bounds(db, param).iter() {
-            let bound = bound.subst(&subst);
-            if bound.contains_unknown() || mentions_type_param(&bound) {
+        let bounds = hir::type_param_bounds(db, param);
+        if bounds.is_empty()
+            || (wildcard
+                && bounds.iter().all(|bound| {
+                    bound
+                        .as_class()
+                        .is_some_and(|class| class.binary_name(db) == "java/lang/Object")
+                }))
+        {
+            continue;
+        }
+        let clear = if wildcard {
+            wildcard_bound_certain(db, candidate)
+        } else {
+            !candidate.contains_unknown() && !mentions_type_param(candidate)
+        };
+        if !clear {
+            continue;
+        }
+        if !wildcard {
+            if let Ty::Class(arg_class, _) = candidate {
+                if !hierarchy_is_resolved(db, *arg_class) {
+                    continue;
+                }
+            }
+        }
+        for bound in bounds.iter() {
+            if wildcard && bound_uses_wildcard_capture(bound, &subst) {
                 continue;
             }
-            if !is_subtype(db, platform, arg, &bound) {
+            let bound = bound.subst(&subst);
+            let checkable = if wildcard {
+                wildcard_bound_certain(db, &bound)
+            } else {
+                !bound.contains_unknown() && !mentions_type_param(&bound)
+            };
+            if !checkable {
+                continue;
+            }
+            let invalid = match arg {
+                Ty::Wildcard(Wildcard::Extends(upper)) => {
+                    invalid_wildcard_upper(db, platform, upper, &bound)
+                }
+                Ty::Wildcard(Wildcard::Super(lower)) => {
+                    invalid_wildcard_lower(db, platform, lower, &bound)
+                }
+                _ => !is_subtype(db, platform, arg, &bound),
+            };
+            if invalid {
                 out.push(error(
                     node.syntax().text_range(),
                     DiagnosticCode::TypeArgOutOfBounds,
@@ -10109,10 +10329,12 @@ fn container_exceeds_repeated(
 fn inapplicable_container(
     db: &dyn Db,
     sema: &Semantics<'_>,
+    use_file: SourceFile,
     class: ClassId,
     annotation: &ast::Annotation,
 ) -> Option<String> {
-    let site = ide_db::annotations::annotation_site(annotation.syntax())?;
+    let scope = sema.type_scope(use_file, annotation.syntax());
+    let site = ide_db::annotations::annotation_site(db, &scope, annotation.syntax())?;
     // javac 不检查记录组件上隐含的容器
     if site.accepts & AnnotationTargets::RECORD_COMPONENT != 0 {
         return None;
@@ -10178,7 +10400,7 @@ fn repeated_annotation_checks(
                 ));
             }
             Repeatability::Repeatable => {
-                if let Some(container) = inapplicable_container(db, sema, class, &uses[0]) {
+                if let Some(container) = inapplicable_container(db, sema, file, class, &uses[0]) {
                     out.push(error(
                         uses[0].syntax().text_range(),
                         DiagnosticCode::InvalidAnnotation,

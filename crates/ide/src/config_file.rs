@@ -93,6 +93,7 @@ pub(crate) fn property_hover(db: &dyn Db, property: &PropertyMeta) -> HoverResul
         signature,
         container: property.source_type.as_deref().map(class_display),
         docs: (!docs.is_empty()).then(|| docs.join("\n\n")),
+        doc_links: Vec::new(),
     }
 }
 
@@ -108,6 +109,7 @@ fn group_hover(group: &GroupMeta) -> HoverResult {
         },
         container: group.source_type.as_deref().map(class_display),
         docs: None,
+        doc_links: Vec::new(),
     }
 }
 
@@ -228,7 +230,7 @@ pub(crate) fn find_all_refs(
             _ => continue,
         };
         let visible = *sees_resource.entry(module).or_insert_with(|| {
-            spring::visible_resources(db, module)
+            spring::navigation_resources(db, module)
                 .iter()
                 .any(|r| r.file_id == resource.file_id)
         });

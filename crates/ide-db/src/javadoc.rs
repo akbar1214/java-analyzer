@@ -47,7 +47,7 @@ fn strip_markdown_markers(raw: &str) -> String {
 }
 
 /// Markdown 的每一行是否在代码块里（围栏，或空行之后缩进 4 格）。
-fn markdown_code_lines(text: &str) -> Vec<bool> {
+pub(crate) fn markdown_code_lines(text: &str) -> Vec<bool> {
     let mut fence: Option<&str> = None;
     let mut indented = false;
     let mut after_blank = true;
@@ -105,7 +105,7 @@ fn render_link_target(content: &str) -> String {
 }
 
 /// 行内标签配对的右花括号在哪里，`after` 从 `{@` 后面开始（`{@code}` 里可以嵌套花括号）。
-fn inline_tag_end(after: &str) -> Option<usize> {
+pub(crate) fn inline_tag_end(after: &str) -> Option<usize> {
     let mut depth = 1i32;
     for (i, c) in after.char_indices() {
         match c {
@@ -122,8 +122,32 @@ fn inline_tag_end(after: &str) -> Option<usize> {
     None
 }
 
+/// Emit a CommonMark code span with a delimiter longer than every run of
+/// backticks in the source. Spaces separate a delimiter from a literal tick
+/// at either edge; the Markdown renderer removes this padding.
+fn push_code_span(out: &mut String, content: &str) {
+    if !content.contains('`') {
+        out.push('`');
+        out.push_str(content);
+        out.push('`');
+        return;
+    }
+    let longest = content.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let delimiter = "`".repeat(longest + 1);
+    let padded = content.starts_with('`') || content.ends_with('`');
+    out.push_str(&delimiter);
+    if padded {
+        out.push(' ');
+    }
+    out.push_str(content);
+    if padded {
+        out.push(' ');
+    }
+    out.push_str(&delimiter);
+}
+
 /// 把 `{@tag ...}` 形式的行内标签换成 Markdown。
-fn render_inline_tags(text: &str, inherit_doc: &str) -> String {
+fn render_inline_tags(text: &str, inherit_doc: &str, legacy_html: bool) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find("{@") {
@@ -140,9 +164,18 @@ fn render_inline_tags(text: &str, inherit_doc: &str) -> String {
         };
         match tag {
             "code" | "literal" => {
-                out.push('`');
-                out.push_str(content);
-                out.push('`');
+                if legacy_html && content.contains(['&', '<', '>']) {
+                    // The legacy comment goes through render_html afterwards.
+                    // Protect the literal content from tag stripping and entity
+                    // decoding; render_html decodes these escapes exactly once.
+                    let escaped = content
+                        .replace('&', "&amp;")
+                        .replace('<', "&lt;")
+                        .replace('>', "&gt;");
+                    push_code_span(&mut out, &escaped);
+                } else {
+                    push_code_span(&mut out, content);
+                }
             }
             "link" | "linkplain" | "value" => {
                 out.push('`');
@@ -188,7 +221,10 @@ fn render_markdown_prose(prose: &str, text: &str, inherit_doc: &str) -> String {
             b'{' => match rest.strip_prefix("{@").and_then(inline_tag_end) {
                 Some(end) => {
                     let len = end + "{@}".len();
-                    (Some(render_inline_tags(&rest[..len], inherit_doc)), len)
+                    (
+                        Some(render_inline_tags(&rest[..len], inherit_doc, false)),
+                        len,
+                    )
                 }
                 None => (None, 1),
             },
@@ -287,15 +323,228 @@ fn decode_html_entities(text: &str) -> String {
         .replace("&amp;", "&")
 }
 
+// Find the end of an HTML tag without treating a quoted '>' as the end.
+fn quoted_tag_end(text: &str) -> Option<usize> {
+    let mut quote = None;
+    for (offset, ch) in text.char_indices() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            }
+        } else if matches!(ch, '\'' | '"') {
+            quote = Some(ch);
+        } else if ch == '>' {
+            return Some(offset);
+        }
+    }
+    None
+}
+
+fn anchor_open(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.get(1).is_some_and(|c| c.eq_ignore_ascii_case(&b'a'))
+        && bytes
+            .get(2)
+            .is_some_and(|c| c.is_ascii_whitespace() || matches!(c, b'>' | b'/'))
+}
+
+// Parse attribute names (not substrings such as data-href), with the usual
+// quoted and unquoted HTML values.
+fn anchor_href(tag: &str) -> Option<&str> {
+    let mut rest = tag.get(1..)?.trim_start();
+    while !rest.is_empty() {
+        let end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '=' | '/'))
+            .unwrap_or(rest.len());
+        if end == 0 {
+            return None;
+        }
+        let name = &rest[..end];
+        rest = rest[end..].trim_start();
+        let Some(after_eq) = rest.strip_prefix('=') else {
+            if name.eq_ignore_ascii_case("href") {
+                return None;
+            }
+            continue;
+        };
+        rest = after_eq.trim_start();
+        let value;
+        if let Some(q) = rest.chars().next().filter(|c| matches!(c, '\'' | '"')) {
+            let after = &rest[1..];
+            let end = after.find(q)?;
+            value = &after[..end];
+            rest = after[end + 1..].trim_start();
+        } else {
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            value = &rest[..end];
+            rest = rest[end..].trim_start();
+        }
+        if name.eq_ignore_ascii_case("href") {
+            return Some(value);
+        }
+    }
+    None
+}
+
+// A hover is rendered from untrusted project/library documentation. Keep
+// only explicit web URLs and reject characters that could break a Markdown
+// destination. Do not turn relative, command, file or script URLs into links.
+fn web_destination(raw: &str) -> Option<String> {
+    let decoded = decode_html_entities(raw);
+    let href = decoded.trim();
+    let (scheme, rest) = href.split_once("://")?;
+    if href.contains(INHERIT_DOC)
+        || !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        || rest.split(['/', '?', '#']).next()?.is_empty()
+        || href.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '\\' | '\'' | '"')
+        })
+    {
+        return None;
+    }
+    Some(href.to_owned())
+}
+
+// Only convert an inline anchor with a matching end tag. Keep the existing
+// fallback for malformed/nested anchors and block content (which cannot be
+// wrapped in a Markdown link without disturbing paragraph/list structure).
+fn anchor_contents(mut rest: &str) -> Option<(&str, usize)> {
+    let all = rest;
+    while let Some(start) = rest.find('<') {
+        let tail = &rest[start..];
+        let name_end = tail[1..]
+            .find(|c: char| c.is_whitespace() || c == '>')
+            .map_or(tail.len(), |end| end + 1);
+        let name = tail[1..name_end].trim_end_matches('/');
+        if name.is_empty()
+            || !name
+                .trim_start_matches('/')
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric())
+        {
+            rest = &tail[1..];
+            continue;
+        }
+        let end = quoted_tag_end(tail)?;
+        if name.eq_ignore_ascii_case("/a") && tail[2..end].trim().eq_ignore_ascii_case("a") {
+            let label_end = all.len() - tail.len();
+            return Some((&all[..label_end], label_end + end + 1));
+        }
+        let inline = [
+            "b", "strong", "i", "em", "code", "tt", "span", "sub", "sup", "kbd", "var", "samp",
+            "s", "u",
+        ];
+        if !inline
+            .iter()
+            .any(|allowed| name.trim_start_matches('/').eq_ignore_ascii_case(allowed))
+        {
+            return None;
+        }
+        rest = &tail[end + 1..];
+    }
+    None
+}
+
+// Backtick runs introduced by inline Javadoc code tags (or already in the
+// text) delimit Markdown code spans, where we must not introduce links.
+fn escaped_at(bytes: &[u8], offset: usize) -> bool {
+    !bytes[..offset]
+        .iter()
+        .rev()
+        .take_while(|&&b| b == b'\\')
+        .count()
+        .is_multiple_of(2)
+}
+
+fn advance_code_span(text: &str, active: &mut Option<usize>) {
+    let bytes = text.as_bytes();
+    let mut cursor = 0;
+    while let Some(next) = text[cursor..].find('`') {
+        let start = cursor + next;
+        let len = bytes[start..].iter().take_while(|&&b| b == b'`').count();
+        if *active == Some(len) {
+            *active = None;
+        } else if active.is_none() && !escaped_at(bytes, start) {
+            *active = Some(len);
+        }
+        cursor = start + len;
+    }
+}
+
+fn escape_link_label(label: &str) -> Option<String> {
+    let mut out = String::with_capacity(label.len());
+    let mut active = None;
+    let mut cursor = 0;
+    while cursor < label.len() {
+        let rest = &label[cursor..];
+        let ch = rest.chars().next().unwrap();
+        if ch == '`' {
+            let len = rest.bytes().take_while(|&b| b == b'`').count();
+            if active == Some(len) {
+                active = None;
+            } else if active.is_none() && !escaped_at(label.as_bytes(), cursor) {
+                active = Some(len);
+            }
+            out.push_str(&rest[..len]);
+            cursor += len;
+        } else {
+            if active.is_none() && ch == '&' {
+                out.push_str("&amp;");
+            } else {
+                if active.is_none() && matches!(ch, '\\' | '[' | ']' | '<' | '>') {
+                    out.push('\\');
+                }
+                out.push(ch);
+            }
+            cursor += ch.len_utf8();
+        }
+    }
+    active.is_none().then_some(out)
+}
+
+fn render_anchor(tag: &str, after_tag: &str) -> Option<(String, usize)> {
+    let href = web_destination(anchor_href(tag)?)?;
+    let (raw_label, consumed) = anchor_contents(after_tag)?;
+    if raw_label.contains(INHERIT_DOC) {
+        return None;
+    }
+    // Use the same renderer for existing inline formatting. Nested anchors
+    // have already been ruled out by anchor_contents.
+    let label = render_html_impl(raw_label, false);
+    if label.trim().is_empty() || label.contains("\n\n") {
+        return None;
+    }
+    let label = escape_link_label(&label.replace('\n', " "))?;
+    let href = href.replace('&', "&amp;");
+    let link = format!("[{label}](<{href}>)");
+    // render_html decodes entities on the whole result at the end; the label
+    // and href have already been decoded once. Keep their ampersands intact.
+    Some((link.replace('&', "&amp;"), consumed))
+}
+
 /// 把常见的 HTML 标签换成 Markdown，其余标签直接去掉。
 fn render_html(text: &str) -> String {
+    render_html_impl(text, true)
+}
+
+fn render_html_impl(text: &str, allow_anchors: bool) -> String {
+    let allow_anchors = allow_anchors && (text.contains("<a") || text.contains("<A"));
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     let mut in_pre = false;
+    let mut html_code = 0usize;
+    let mut code_span = None;
     while let Some(start) = rest.find('<') {
-        let Some(len) = rest[start..].find('>') else {
-            break;
+        let tail = &rest[start..];
+        let len = if allow_anchors && anchor_open(tail) {
+            quoted_tag_end(tail).or_else(|| tail.find('>'))
+        } else {
+            tail.find('>')
         };
+        let Some(len) = len else { break };
+        if allow_anchors && !in_pre && html_code == 0 {
+            advance_code_span(&rest[..start], &mut code_span);
+        }
         let tag = &rest[start + 1..start + len];
         let name = tag
             .trim_start_matches('/')
@@ -329,7 +578,28 @@ fn render_html(text: &str) -> String {
                 }
                 out.push_str("```\n");
             }
-            ("code" | "tt", _) if !in_pre => out.push('`'),
+            ("code" | "tt", _) if !in_pre => {
+                if closing {
+                    html_code = html_code.saturating_sub(1);
+                } else {
+                    html_code += 1;
+                }
+                out.push('`');
+            }
+            ("a", false) if allow_anchors && !in_pre && html_code == 0 && code_span.is_none() => {
+                if let Some((link, consumed)) = render_anchor(tag, after_tag) {
+                    // A literal '!' immediately before a link must not become
+                    // Markdown image syntax and trigger an image fetch.
+                    if out.ends_with('!') && !escaped_at(out.as_bytes(), out.len() - 1) {
+                        out.insert(out.len() - 1, '\\');
+                    } else if escaped_at(out.as_bytes(), out.len()) {
+                        out.push('\\');
+                    }
+                    out.push_str(&link);
+                    rest = &after_tag[consumed..];
+                    continue;
+                }
+            }
             ("b" | "strong", _) => out.push_str("**"),
             ("i" | "em", _) => out.push('*'),
             ("li", false) => out.push_str("\n- "),
@@ -342,6 +612,146 @@ fn render_html(text: &str) -> String {
     }
     out.push_str(rest);
     decode_html_entities(&out)
+}
+
+// Recognize an HTML tag with a quoted attribute value, without treating an
+// arbitrary '<' in prose as a tag. The returned end includes '>'.
+fn preformatted_html_tag(text: &str) -> Option<(&str, usize)> {
+    let after = text.strip_prefix('<')?;
+    let name_start = usize::from(after.starts_with('/'));
+    let name = after[name_start..]
+        .split(|c: char| c.is_whitespace() || c == '/' || c == '>')
+        .next()?;
+    if !name.starts_with(|c: char| c.is_ascii_alphabetic())
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | ':'))
+    {
+        return None;
+    }
+    let name = &after[..name_start + name.len()];
+    let mut quote = None;
+    for (i, c) in after.char_indices().skip(name.len()) {
+        match (quote, c) {
+            (Some(q), c) if q == c => quote = None,
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '>') => return Some((name, i + 2)),
+            (None, '<') => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+// Render only pre blocks composed of text, inline literals and optional
+// code/tt markup. Other HTML falls back to the existing renderer.
+fn preformatted_body(mut text: &str) -> Option<(String, usize)> {
+    let original_len = text.len();
+    let mut code = String::new();
+    while let Some(start) = text.find(['<', '{']) {
+        code.push_str(&decode_html_entities(&text[..start]));
+        text = &text[start..];
+        if let Some(after) = text.strip_prefix("{@") {
+            let end = inline_tag_end(after)?;
+            let inner = &after[..end];
+            let delimiter = inner.find(char::is_whitespace).unwrap_or(inner.len());
+            if !matches!(&inner[..delimiter], "code" | "literal") {
+                return None;
+            }
+            // Javadoc consumes one separating space, not the code's indentation.
+            let content = &inner[delimiter..];
+            code.push_str(content.strip_prefix([' ', '\t']).unwrap_or(content));
+            text = &after[end + 1..];
+        } else if text.starts_with('{') {
+            code.push('{');
+            text = &text[1..];
+        } else if let Some((name, end)) = preformatted_html_tag(text) {
+            if name.eq_ignore_ascii_case("/pre") {
+                return Some((code, original_len - text.len() + end));
+            }
+            if !["code", "/code", "tt", "/tt"]
+                .iter()
+                .any(|tag| name.eq_ignore_ascii_case(tag))
+            {
+                return None;
+            }
+            text = &text[end..];
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+fn render_preformatted_blocks(text: &str, render_prose: impl Fn(&str) -> String) -> String {
+    // Most Javadocs contain no HTML pre block at all.
+    if !text
+        .as_bytes()
+        .windows(4)
+        .any(|w| w.eq_ignore_ascii_case(b"<pre"))
+    {
+        return render_prose(text);
+    }
+    let mut out = String::new();
+    let mut rest = text;
+    let mut scan = 0;
+    let append = |out: &mut String, chunk: &str| {
+        if !chunk.is_empty() {
+            if !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            out.push_str(chunk);
+        }
+    };
+    while let Some(offset) = rest[scan..].find(['<', '{']) {
+        let start = scan + offset;
+        let tail = &rest[start..];
+        if let Some(after) = tail.strip_prefix("{@") {
+            // Literal '<pre>' text inside an inline tag is not an HTML block.
+            let Some(end) = inline_tag_end(after) else {
+                break;
+            };
+            scan = start + end + 3;
+        } else if let Some(comment) = tail.strip_prefix("<!--") {
+            let Some(end) = comment.find("-->") else {
+                break;
+            };
+            scan = start + 4 + end + 3;
+        } else if let Some((name, end)) = preformatted_html_tag(tail) {
+            if name.eq_ignore_ascii_case("pre") {
+                if let Some((code, consumed)) = preformatted_body(&tail[end..]) {
+                    append(&mut out, &render_prose(&rest[..start]));
+                    let fence_len = code
+                        .as_bytes()
+                        .split(|&b| b != b'`')
+                        .map(<[u8]>::len)
+                        .max()
+                        .unwrap_or(0)
+                        .saturating_add(1)
+                        .max(3);
+                    let fence = "`".repeat(fence_len);
+                    let code = code.strip_prefix('\n').unwrap_or(&code);
+                    let mut block = format!("{fence}java\n{code}");
+                    if !block.ends_with('\n') {
+                        block.push('\n');
+                    }
+                    block.push_str(&fence);
+                    append(&mut out, &block);
+                    rest = &tail[end + consumed..];
+                    scan = 0;
+                    continue;
+                }
+            }
+            scan = start + end;
+        } else {
+            scan = start + 1;
+        }
+    }
+    if out.is_empty() {
+        return render_prose(text);
+    }
+    append(&mut out, &render_prose(rest));
+    out
 }
 
 /// 把一段 Javadoc 注释（含 `/** */` 或 `///`）转成 Markdown。
@@ -379,6 +789,33 @@ pub fn join_parts(description: &str, sections: &str) -> String {
     format!("{description}{sections}").trim().to_owned()
 }
 
+/// A leading @ inside a balanced inline tag is literal content, not a block tag.
+/// Match the same brace nesting as render_inline_tags; unclosed tags do not consume
+/// the rest of the document while the user is typing.
+fn inline_tag_continuation_lines(text: &str) -> Vec<bool> {
+    let mut lines = Vec::new();
+    let mut rest = text;
+    let mut line = 0;
+    let newlines = |s: &str| s.bytes().filter(|&b| b == b'\n').count();
+    while let Some(start) = rest.find("{@") {
+        line += newlines(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = inline_tag_end(after) else {
+            break;
+        };
+        let count = newlines(&after[..end]);
+        if count != 0 {
+            if lines.is_empty() {
+                lines.resize(text.lines().count(), false);
+            }
+            lines[line + 1..=line + count].fill(true);
+        }
+        line += count;
+        rest = &after[end + 1..];
+    }
+    lines
+}
+
 /// 正文是否缺失（按原文判断，渲染成空串的图片之类不算缺失）、渲染后的正文、块标签部分。
 fn javadoc_parts(raw: &str, inherit_doc: &str) -> (bool, String, String) {
     let is_markdown = raw.trim_start().starts_with("///");
@@ -387,7 +824,9 @@ fn javadoc_parts(raw: &str, inherit_doc: &str) -> (bool, String, String) {
         let code_lines = markdown_code_lines(&content);
         (content, code_lines)
     } else {
-        (strip_comment_markers(raw), Vec::new())
+        let content = strip_comment_markers(raw);
+        let code_lines = inline_tag_continuation_lines(&content);
+        (content, code_lines)
     };
 
     // 正文与块标签分开：块标签从行首的 `@` 开始
@@ -421,9 +860,16 @@ fn javadoc_parts(raw: &str, inherit_doc: &str) -> (bool, String, String) {
         let rendered = if is_markdown {
             render_markdown(text, inherit_doc)
         } else {
-            render_html(&render_inline_tags(text, inherit_doc))
+            render_html(&render_inline_tags(text, inherit_doc, true))
         };
         rendered.trim().to_owned()
+    };
+    let render = |text: &str, inherit_doc: &str| {
+        if is_markdown {
+            render(text, inherit_doc)
+        } else {
+            render_preformatted_blocks(text, |chunk| render(chunk, inherit_doc))
+        }
     };
     let missing = description.trim().is_empty();
     let description = render(&description, inherit_doc);
@@ -521,9 +967,166 @@ mod tests {
     }
 
     #[test]
+    fn inline_code_keeps_generic_types_and_literal_html() {
+        assert_eq!(
+            javadoc_to_markdown("/** Use {@code List<String>} or {@code Map<K,V>}. */"),
+            "Use `List<String>` or `Map<K,V>`."
+        );
+        assert_eq!(
+            javadoc_to_markdown("/** Literal {@literal <b>text</b>} and {@code &lt;}. */"),
+            "Literal `<b>text</b>` and `&lt;`."
+        );
+        assert_eq!(
+            javadoc_to_markdown("/** <b>Bold</b>, <code>&lt;b&gt;</code> and {@code <b>}. */"),
+            "**Bold**, `<b>` and `<b>`."
+        );
+    }
+
+    #[test]
+    fn inline_code_uses_a_delimiter_longer_than_embedded_backticks() {
+        assert_eq!(
+            javadoc_to_markdown("/** {@code a`b} and {@code `edge`}. */"),
+            "``a`b`` and `` `edge` ``."
+        );
+        assert_eq!(javadoc_to_markdown("/// {@code a`b}"), "``a`b``");
+    }
+
+    #[test]
+    fn html_anchor_preserves_http_destination_and_label() {
+        let md = javadoc_to_markdown(
+            r#"/** Read <a href="https://example.org/guide">the guide</a>.
+              * And <A title="a > b" HREF='https://example.org/path(a)?x=1&amp;y=2'>a [label] &amp; code</A>.
+              * <a href=https://example.org/other><code>foo[0]</code> and <b>bold</b></a>.
+              * @see <a href="http://example.org/reference">reference</a>
+              */"#,
+        );
+        assert!(
+            md.contains("[the guide](<https://example.org/guide>)"),
+            "{md}"
+        );
+        assert!(
+            md.contains("[a \\[label\\] &amp; code](<https://example.org/path(a)?x=1&amp;y=2>)"),
+            "{md}"
+        );
+        assert!(
+            md.contains("[`foo[0]` and **bold**](<https://example.org/other>)"),
+            "{md}"
+        );
+        assert!(
+            md.contains("- [reference](<http://example.org/reference>)"),
+            "{md}"
+        );
+    }
+
+    #[test]
+    fn html_anchor_preserves_list_and_inline_whitespace() {
+        let before = render_html("<ul><li>One: the guide</li><li>Two: more</li></ul><p>Next</p>");
+        let after = render_html(
+            r#"<ul><li>One: <a href="https://example.org/guide">the guide</a></li><li>Two: more</li></ul><p>Next</p>"#,
+        );
+        assert_eq!(
+            after,
+            before.replace("the guide", "[the guide](<https://example.org/guide>)")
+        );
+        assert_eq!(
+            render_html(r#"a<a href="https://example.org/guide"> text </a>b"#),
+            "a[ text ](<https://example.org/guide>)b"
+        );
+        assert_eq!(
+            render_html(r#"!<a href="https://example.org/guide">guide</a>"#),
+            r"\![guide](<https://example.org/guide>)"
+        );
+        assert_eq!(
+            render_html("<a href='https://example.org/guide'>the\n guide</a>"),
+            "[the  guide](<https://example.org/guide>)"
+        );
+    }
+
+    #[test]
+    fn html_anchor_does_not_activate_unsafe_or_code_links() {
+        for doc in [
+            r#"/** <a href="javascript:alert(1)">unsafe</a> */"#,
+            r#"/** <a href="command:workbench.action.openSettings">unsafe</a> */"#,
+            r#"/** <a href="file:///tmp/file">local</a> */"#,
+            r#"/** <a href="relative.html">relative</a> */"#,
+            r#"/** <a data-href="https://example.org">not href</a> */"#,
+            r#"/** <a href="https://example.org/&gt;)(command:test)">unsafe</a> */"#,
+            r#"/** <a href="https://example.org/">unclosed */"#,
+            r#"/** <a href="https://example.org/"><p>block</p></a> */"#,
+            r#"/** {@code <a href="https://example.org/">example</a>} */"#,
+            r#"/** <pre><a href="https://example.org/">example</a></pre> */"#,
+            r#"/** <code><a href="https://example.org/">example</a></code> */"#,
+        ] {
+            let md = javadoc_to_markdown(doc);
+            assert!(!md.contains("](<"), "{doc}: {md}");
+        }
+    }
+
+    #[test]
+    fn html_anchor_preserves_entities_and_does_not_wrap_inherited_documentation() {
+        let md = render_html(
+            r#"<a href="https://example.org/?x=&amp;copy;"><code>a&amp;b</code> &amp;copy;</a>"#,
+        );
+        assert_eq!(
+            md,
+            "[`a&b` &amp;copy;](<https://example.org/?x=&amp;copy;>)"
+        );
+        let (description, _) = javadoc_inheriting(
+            r#"/** <a href="https://example.org/">{@inheritDoc}</a> */"#,
+            || "inherited paragraph".to_owned(),
+        );
+        assert_eq!(description, "inherited paragraph");
+        let (description, _) = javadoc_inheriting(
+            r#"/** <a href="https://example.org/{@inheritDoc}">label</a> */"#,
+            || "inherited paragraph".to_owned(),
+        );
+        assert_eq!(description, "label");
+    }
+
+    #[test]
     fn keeps_non_tag_angle_brackets() {
         let md = javadoc_to_markdown("/** a < b and List<String> */");
         assert!(md.contains("a < b"), "{md}");
+    }
+
+    #[test]
+    fn multiline_inline_tags_do_not_start_block_tags() {
+        let md = javadoc_to_markdown(
+            r#"/** Example:
+             * <pre>{@code
+             * @Override
+             * public String toString() { return "hi"; }
+             * @param notABlockTag
+             * }</pre>
+             * More explanation.
+             * @param real the real parameter
+             * @return a result
+             */"#,
+        );
+        assert!(md.contains("@Override"), "{md}");
+        assert!(
+            md.contains("public String toString() { return \"hi\"; }"),
+            "{md}"
+        );
+        assert!(md.contains("@param notABlockTag"), "{md}");
+        assert!(md.contains("More explanation."), "{md}");
+        assert!(md.contains("- `real` — the real parameter"), "{md}");
+        assert!(md.contains("a result"), "{md}");
+        assert!(!md.contains("- `notABlockTag`"), "{md}");
+    }
+
+    #[test]
+    fn nested_and_unclosed_inline_tags_preserve_block_tag_boundaries() {
+        let md = javadoc_to_markdown(
+            "/** Before {@literal {\n * @Deprecated\n * }} after.\n * @since 1\n */",
+        );
+        assert!(md.contains("@Deprecated"), "{md}");
+        assert!(md.contains("after."), "{md}");
+        assert!(md.contains("1"), "{md}");
+
+        // An incomplete tag while typing should not swallow real block tags.
+        let md = javadoc_to_markdown("/** Before {@code {\n * @param actual description\n */");
+        assert!(md.contains("- `actual` — description"), "{md}");
     }
 
     #[test]
@@ -573,6 +1176,66 @@ mod tests {
             assert_eq!(javadoc_to_markdown(&raw.join("\n")), text);
         }
         assert_eq!(javadoc_to_markdown("/// [#f(int\\[\\])]"), "`f(int[])`");
+    }
+
+    #[test]
+    fn preformatted_inline_literals_are_not_markdown_or_html() {
+        let md = javadoc_to_markdown(
+            r#"/** Before.
+             * <pre>{@code
+             * List<String> names = List.of("one");
+             * if (names.size() < 2) {
+             *     System.out.println("&lt; </pre> ```");
+             * }
+             * }</pre>
+             * After {@code x}.
+             */"#,
+        );
+        assert_eq!(
+            md,
+            "Before.\n\n````java\nList<String> names = List.of(\"one\");\nif (names.size() < 2) {\n    System.out.println(\"&lt; </pre> ```\");\n}\n````\n\nAfter `x`."
+        );
+        let md = javadoc_to_markdown(
+            r#"/** <PRE class="example">{@literal
+             *    leading
+             *
+             *    trailing
+             * }</PRE>
+             */"#,
+        );
+        assert_eq!(md, "```java\n   leading\n\n   trailing\n```");
+        let md = javadoc_to_markdown("/** <pre>{@code    x  }</pre> */");
+        assert_eq!(md, "```java\n   x  \n```");
+    }
+
+    #[test]
+    fn preformatted_html_entities_and_fences_preserve_code() {
+        let md = javadoc_to_markdown(
+            r#"/** <pre><code>List&lt;String&gt; s = null;
+             * String ticks = "```";
+             * String literal = "&amp;lt;";</code></pre>
+             * <pre>raw &lt; {@code "&lt;"} &amp;lt;</pre>
+             */"#,
+        );
+        assert_eq!(
+            md,
+            "````java\nList<String> s = null;\nString ticks = \"```\";\nString literal = \"&lt;\";\n````\n\n```java\nraw < \"&lt;\" &lt;\n```"
+        );
+        // Unsupported and non-HTML pre text is left to the ordinary renderer.
+        for prose in [
+            "{@code <pre>{@code x}</pre>}",
+            "<a title='<pre>{@code x}</pre>'>text</a>",
+            "<!-- <pre>{@code x}</pre> -->",
+            "<pre><b>unsupported markup</b></pre>",
+            "<pre>{@code unclosed",
+        ] {
+            assert_eq!(render_preformatted_blocks(prose, str::to_owned), prose);
+        }
+        // Markdown documentation is not interpreted as classic Javadoc HTML.
+        assert_eq!(
+            javadoc_to_markdown("/// <pre>{`x`}</pre>"),
+            "<pre>{`x`}</pre>"
+        );
     }
 
     #[test]
