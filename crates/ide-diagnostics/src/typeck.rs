@@ -3517,6 +3517,83 @@ fn is_diamond_type(ty: &ast::Type) -> bool {
     )
 }
 
+// A diamond anonymous interface with no constructor arguments and a
+// direct raw/var initializer has no target constraints on its parameters.
+// For simple independent upper bounds, the default instantiation is known;
+// this is not true for arbitrary poly-expression or incomplete contexts.
+fn raw_initializer_diamond_supertype(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    new_expr: &ast::NewExpr,
+    super_ty: &Ty,
+) -> Option<Ty> {
+    if !is_raw(db, super_ty)
+        || new_expr.qualifier().is_some()
+        || new_expr.arg_list()?.args().next().is_some()
+    {
+        return None;
+    }
+    let Ty::Class(class, _) = super_ty else {
+        return None;
+    };
+    if sema.resolve_type(file, &new_expr.ty()?).as_class() != Some(*class) {
+        return None;
+    }
+    let header = class_header(db, *class)?;
+    // Interfaces have no constructor constraints. Avoid guessing about
+    // generic class constructors or enclosing type arguments.
+    if !header.is_interface() || header.type_params.is_empty() {
+        return None;
+    }
+    let mut initializer = new_expr.syntax().clone();
+    while let Some(parent) = initializer
+        .parent()
+        .filter(|p| p.kind() == SyntaxKind::PAREN_EXPR)
+    {
+        initializer = parent;
+    }
+    let declarator = initializer
+        .parent()
+        .and_then(ast::VariableDeclarator::cast)?;
+    if declarator.initializer()?.syntax() != &initializer || declarator.extra_dims() != 0 {
+        return None;
+    }
+    let declaration = declarator.syntax().parent()?;
+    let target = match declaration.kind() {
+        SyntaxKind::LOCAL_VAR_DECL => ast::LocalVarDecl::cast(declaration)?.ty()?,
+        SyntaxKind::FIELD_DECL => ast::FieldDecl::cast(declaration)?.ty()?,
+        _ => return None,
+    };
+    if target.syntax().text() != "var" {
+        let target = sema.resolve_type(file, &target);
+        if target.as_class() != Some(*class) || !is_raw(db, &target) {
+            return None;
+        }
+    }
+    let platform = hir::Platform::of_file(db, file);
+    let mut args = Vec::with_capacity(header.type_params.len());
+    for idx in 0..header.type_params.len() {
+        let bounds = hir::type_param_bounds(
+            db,
+            hir::TypeParamId {
+                owner: hir::GenericOwner::Class(*class),
+                idx: idx as u32,
+            },
+        );
+        let bound = match bounds.as_slice() {
+            [] => Ty::object(db, platform),
+            [bound @ Ty::Class(_, args)] if args.is_empty() && !is_raw(db, bound) => bound.clone(),
+            _ => return None,
+        };
+        if bound.contains_unknown() {
+            return None;
+        }
+        args.push(bound);
+    }
+    Some(Ty::class_with_args(*class, args))
+}
+
 /// 菱形匿名类的类体检查。它没有登记成类，用推断出的父类型代替 `ClassId`：方法按父类型的
 /// 成员检查覆写，类按父类型的抽象方法检查实现。
 fn anonymous_body_checks(
@@ -8349,6 +8426,10 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                         if let Some(body) = body {
                             let expr = ast::Expr::NewExpr(new_expr.clone());
                             if let Some(super_ty) = sema.type_of_expr(file, &expr) {
+                                let super_ty = raw_initializer_diamond_supertype(
+                                    db, sema, file, &new_expr, &super_ty,
+                                )
+                                .unwrap_or(super_ty);
                                 anonymous_body_checks(
                                     db,
                                     sema,
