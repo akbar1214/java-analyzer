@@ -3275,6 +3275,51 @@ fn assist_flip_binary_requires_operands_that_can_swap() {
 }
 
 #[test]
+fn assist_flip_equals_preserves_nullness_order_and_overloads() {
+    for body in [
+        r#"return "x".eq$0uals(s);"#,
+        r#"return s.eq$0uals("x");"#,
+        "return first().eq$0uals(second());",
+        r#"String a = "x"; a = s; return a.eq$0uals("x");"#,
+    ] {
+        let fx = fixture(&format!(
+            r#"
+class Main {{
+    String first() {{ return "x"; }}
+    String second() {{ return "x"; }}
+    boolean f(String s) {{ {body} }}
+}}
+"#
+        ));
+        assert!(assist(&fx, "flip_equals").is_none(), "{body}");
+    }
+    let fx = fixture(
+        r#"
+class A { boolean equals(B b) { return true; } }
+class B { boolean equals(A a) { return false; } }
+class Main { boolean f(A a, B b) { return a.eq$0uals(b); } }
+"#,
+    );
+    assert!(assist(&fx, "flip_equals").is_none());
+    let fx = fixture(r#"class Main { boolean f() { return "a".eq$0uals("b"); } }"#);
+    assert!(assist(&fx, "flip_equals")
+        .unwrap()
+        .contains(r#""b".equals("a")"#));
+    let fx = fixture(
+        r#"class Main { boolean f() {
+        String a = "a"; final String b = new String("b"); return a.eq$0uals(b);
+    } }"#,
+    );
+    assert!(assist(&fx, "flip_equals").unwrap().contains("b.equals(a)"));
+    let fx = fixture(
+        r#"class Main { boolean f() {
+        Integer a = 1; Integer b = 2; return a.eq$0uals(b);
+    } }"#,
+    );
+    assert!(assist(&fx, "flip_equals").unwrap().contains("b.equals(a)"));
+}
+
+#[test]
 fn assist_remove_redundant_else_rejects_name_clashes() {
     for body in [
         // else 里的变量和外层的局部变量同名
