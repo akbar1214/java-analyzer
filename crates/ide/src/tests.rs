@@ -3712,6 +3712,36 @@ fn assist_extract_constant_replace_all_skips_shadowed_name() {
 }
 
 #[test]
+fn assist_introduce_parameter_preserves_argument_evaluation_order() {
+    let cases = [
+        "class Main { static int value = 1; static int mutate() { value = 7; return 0; } private static int f(int a, int b) { return a + 1; } int call() { return f(value, mutate()); } }",
+        "class Main { private static int f(int a, int b) { return a + 1; } int call() { int x = 1; return f(x, x++); } }",
+        "class Main { private static int f(int a, int b) { return a + 1; } int call() { int x = 1; return f(x, (x)++); } }",
+        "class Main { static int[] values = {1}; static int mutate() { values[0] = 7; return 0; } private static int f(int a, int b) { return a + 1; } int call() { return f(values[0], mutate()); } }",
+    ];
+    for source in cases {
+        assert!(
+            assist_on_selection(source, "a + 1", "introduce_parameter").is_none(),
+            "{source}"
+        );
+    }
+
+    // An unrelated local write or a method call cannot change a captured
+    // primitive local variable. These remain safe to duplicate.
+    let cases = [
+        "class Main { static int count; static int mutate() { return ++count; } private static int f(int a, int b) { return a + 1; } int call() { int x = 1; return f(x, mutate()); } }",
+        "class Main { private static int f(int a, int b) { return a + 1; } int call() { int x = 1; int y = 0; return f(x, y++); } }",
+        "class Main { static int value = 1; private static int f(int a, int b) { return a + 1; } int call() { return f(value, 0); } }",
+    ];
+    for source in cases {
+        assert!(
+            assist_on_selection(source, "a + 1", "introduce_parameter").is_some(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn assist_extract_variable_replace_all_method_calls() {
     let source = "class Main {\n    int calc(int x) { return x * 2; }\n    int f(int n) {\n        return calc(n) + calc(n);\n    }\n}\n";
     let text = assist_on_selection_nth(source, "calc(n)", "extract_variable", 1).unwrap();
