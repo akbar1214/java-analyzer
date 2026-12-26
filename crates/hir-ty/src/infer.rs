@@ -1445,6 +1445,27 @@ impl<'a> InferCtx<'a> {
             );
             return;
         }
+        if !self.target_uncertain
+            && !to.contains_unknown()
+            && !crate::method_resolution::mentions_type_param(to)
+            && self.ty_hierarchy_reliable(to)
+            && matches!(to, Ty::Class(..) | Ty::Array(_) | Ty::Primitive(_))
+        {
+            if let Some(raw_result) = self.fixed_raw_call_result(&inner) {
+                if !is_assignable(self.db, self.platform, &raw_result, to) {
+                    self.diagnostic(
+                        range,
+                        InferDiagnosticKind::TypeMismatch {
+                            expected: to.display(self.db),
+                            actual: raw_result.display(self.db),
+                        },
+                    );
+                }
+                // The erased result is fixed. Unchecked conversion to a
+                // compatible parameterized target is still allowed.
+                return;
+            }
+        }
         // `T t = 1;`、`return "x";`（返回类型是 `T`）：具体类型的值不是任何类型变量的子类型
         if let Ty::TypeParam(param) = to {
             let concrete = from.is_primitive()

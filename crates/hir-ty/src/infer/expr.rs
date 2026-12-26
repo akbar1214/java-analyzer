@@ -6623,6 +6623,23 @@ impl InferCtx<'_> {
             if matches!(arg, Ty::Null) && param.is_primitive() {
                 return true;
             }
+            if let Some(result) = self.fixed_raw_call_result(&arg_exprs[idx]) {
+                let erased;
+                let target = if candidate.raw {
+                    erased = param.erasure(db, self.platform);
+                    &erased
+                } else {
+                    param
+                };
+                if !target.contains_unknown()
+                    && !mentions_type_param(target)
+                    && matches!(target, Ty::Class(..) | Ty::Array(_) | Ty::Primitive(_))
+                    && self.ty_hierarchy_reliable(target)
+                    && (candidate.raw || self.candidate_subst_certain(call_receiver, candidate.id))
+                {
+                    return !crate::subtype::is_assignable(db, self.platform, &result, target);
+                }
+            }
             // Target typing a diamond may change type arguments, not its constructed class.
             if matches!(
                 arg_exprs[idx],
@@ -6949,6 +6966,66 @@ impl InferCtx<'_> {
             }
             _ => None,
         }
+    }
+
+    /// A definitely resolved instance invocation on a raw receiver uses its
+    /// erased signature (JLS 4.8). Unlike an Object inference placeholder,
+    /// this return type cannot adapt to the assignment target.
+    pub(super) fn fixed_raw_call_result(&self, expr: &ast::Expr) -> Option<Ty> {
+        if self.suppress_unresolved || self.extension_methods {
+            return None;
+        }
+        if let ast::Expr::ParenExpr(paren) = expr {
+            return self.fixed_raw_call_result(&paren.expr()?);
+        }
+        let ast::Expr::MethodCall(call) = expr else {
+            return None;
+        };
+        let receiver = call.receiver()?;
+        // A fallback raw type in an uncertain poly chain is not evidence of
+        // erasure. A declared receiver, or a proven preceding raw call, is.
+        if !self.type_is_certain(&receiver) && self.fixed_raw_call_result(&receiver).is_none() {
+            return None;
+        }
+        let args = call.arg_list()?;
+        let info = self.result.calls.get(&args.syntax().text_range())?;
+        if !info.choice_certain || info.throws.is_none() {
+            return None;
+        }
+        let chosen = info.chosen?;
+        if !self.hierarchy_is_reliable(chosen.class)
+            || hir_def::has_versioned_copy(self.db, chosen.class)
+            || crate::lower::method_flags(self.db, chosen).is_some_and(|flags| flags.is_static())
+        {
+            return None;
+        }
+        // Do not guess among arity-compatible overloads whose selection
+        // could depend on the typing of nested poly arguments.
+        let n = args.args().count();
+        let mut candidates = info.candidates.iter().filter(|candidate| {
+            let sig = method_sig(self.db, candidate.id);
+            if sig.varargs {
+                n + 1 >= sig.params.len()
+            } else {
+                n == sig.params.len()
+            }
+        });
+        let candidate = candidates.next()?;
+        if candidates.next().is_some() || candidate.id != chosen || !candidate.raw {
+            return None;
+        }
+        let result = effective_sig(self.db, self.platform, candidate).ret.clone();
+        if result.contains_unknown()
+            || mentions_type_param(&result)
+            || !self.ty_hierarchy_reliable(&result)
+            || !matches!(result, Ty::Class(..) | Ty::Array(_) | Ty::Primitive(_))
+            || result
+                .as_class()
+                .is_some_and(|class| hir_def::has_versioned_copy(self.db, class))
+        {
+            return None;
+        }
+        Some(result)
     }
 
     /// A poly invocation can adapt its type arguments, but cannot change the
