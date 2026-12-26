@@ -2653,6 +2653,10 @@ impl Resolver {
         pending: &Pending,
         queue: &mut VecDeque<Pending>,
     ) {
+        // Maven's WAR/EAR/RAR artifact handlers include their dependencies.
+        if bundled_artifact(pending.dep.kind.as_deref().unwrap_or("jar")) {
+            return;
+        }
         let pom_path = self.pom_for(coord, version);
         let role = if self.reactor.contains_key(coord) {
             PomRole::Module
@@ -2807,7 +2811,7 @@ impl Resolver {
             let key = (
                 coord.group.clone(),
                 coord.artifact.clone(),
-                if kind == "pom" { "pom" } else { "jar" },
+                artifact_extension(kind),
                 pending
                     .dep
                     .classifier
@@ -2865,6 +2869,11 @@ impl Resolver {
                 continue;
             } else if let Some(pom) = self.reactor.get(&coord).cloned() {
                 // `<type>test-jar</type>` 和 `<classifier>tests</classifier>` 都是测试代码的 jar
+                if bundled_artifact(kind) {
+                    // Packaged applications have neither a classpath entry nor
+                    // transitive dependencies to enqueue, so they need no Seen entry.
+                    continue;
+                }
                 let test_jar =
                     kind == "test-jar" || pending.dep.classifier.as_deref() == Some("tests");
                 result.push(ResolvedDep::Module {
@@ -2952,11 +2961,23 @@ impl Resolver {
 
 /// 依赖类型对应的文件扩展名。只有 POM 和已知的非 jar 归档类型按类型名取扩展名，
 /// 未知类型（如 `hk2-jar`、`bundle`）照旧按 `jar`。只有 `jar` 进类路径。
-fn artifact_extension(kind: &str) -> &str {
+fn artifact_extension(kind: &str) -> &'static str {
     match kind {
-        "pom" | "war" | "ear" | "rar" | "zip" | "tar.gz" | "tgz" | "aar" => kind,
+        "pom" => "pom",
+        "war" => "war",
+        "ear" => "ear",
+        "rar" => "rar",
+        "zip" => "zip",
+        "tar.gz" => "tar.gz",
+        "tgz" => "tgz",
+        "aar" => "aar",
         _ => "jar",
     }
+}
+
+// Built-in Maven artifact handlers with includesDependencies=true and addedToClasspath=false.
+fn bundled_artifact(kind: &str) -> bool {
+    matches!(kind, "war" | "ear" | "rar")
 }
 
 /// 依赖在本地仓库里的文件名去掉 `{artifact}-{version}` 之后的部分：`.pom`、`.jar`、`-tests.jar`、`.war`、`.zip`……
@@ -4252,7 +4273,7 @@ fn import_once(
                     let Some(&id) = module_index.get(module_pom.as_path()) else {
                         continue;
                     };
-                    if Some(id) == this {
+                    if Some(id) == this || bundled_artifact(&dep.kind) {
                         continue;
                     }
                     if dep.kind == "test-jar" || dep.classifier.as_deref() == Some("tests") {
@@ -8390,6 +8411,130 @@ mod tests {
         import_with(&root, true, None, &other).unwrap();
         assert_eq!(maven_runs(), before + 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Maven's WAR/EAR/RAR handlers include dependencies in the artifact itself.
+    #[test]
+    fn bundled_artifacts_do_not_expose_reactor_classes_or_transitives() {
+        let dir = temp_dir("bundled-reactor");
+        let repo = dir.join("repo");
+        install(&repo, "helper", "");
+        let core = dir.join("core/pom.xml");
+        let app = dir.join("app/pom.xml");
+        write(&core, &pom("g", "core", &dep("helper", "")));
+        for kind in ["war", "ear", "rar"] {
+            let archive = dep("core", &format!("<type>{kind}</type>"));
+            for (dependencies, expected_modules, expected_helpers) in [
+                (archive.clone(), 0, 0),
+                (archive.clone() + &dep("helper", ""), 0, 1),
+                (archive.clone() + &dep("core", ""), 1, 1),
+                (dep("core", "") + &archive, 1, 1),
+            ] {
+                write(&app, &pom("g", "app", &dependencies));
+                let mut resolver = resolver(repo.clone());
+                resolver.index_reactor(&[core.clone(), app.clone()]);
+                let eff = resolver.effective(&app, 0).unwrap();
+                let deps = resolver.resolve_dependencies(&eff);
+                let modules = deps
+                    .iter()
+                    .filter(|dep| {
+                        matches!(dep,
+                            ResolvedDep::Module { pom, .. } if pom == &core
+                        )
+                    })
+                    .count();
+                let helpers = deps
+                    .iter()
+                    .filter(|dep| {
+                        matches!(dep,
+                            ResolvedDep::Library { name, .. } if name == "g:helper:1"
+                        )
+                    })
+                    .count();
+                assert_eq!(
+                    (modules, helpers),
+                    (expected_modules, expected_helpers),
+                    "type={kind}, dependencies={dependencies}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn bundled_repository_artifacts_do_not_propagate_dependencies() {
+        let dir = temp_dir("bundled-repository");
+        let repo = dir.join("repo");
+        install(&repo, "helper", "");
+        install(&repo, "core", &dep("helper", ""));
+        let app = dir.join("app/pom.xml");
+        for kind in ["war", "ear", "rar"] {
+            write(&repo.join(format!("g/core/1/core-1.{kind}")), "");
+            let archive = dep("core", &format!("<type>{kind}</type>"));
+            install(&repo, "wrapper", &archive);
+            install(&repo, "bridge", &archive);
+            for (dependencies, expected) in [
+                (archive.clone(), vec![]),
+                (dep("wrapper", ""), vec!["g:wrapper:1"]),
+                (
+                    dep("wrapper", "<scope>test</scope>") + &dep("bridge", ""),
+                    vec!["g:wrapper:1", "g:bridge:1"],
+                ),
+                (
+                    archive.clone() + &dep("core", ""),
+                    vec!["g:core:1", "g:helper:1"],
+                ),
+                (dep("core", "") + &archive, vec!["g:core:1", "g:helper:1"]),
+                (archive.clone() + &dep("helper", ""), vec!["g:helper:1"]),
+            ] {
+                write(&app, &pom("g", "app", &dependencies));
+                let mut resolver = resolver(repo.clone());
+                let eff = resolver.effective(&app, 0).unwrap();
+                let deps = resolver.resolve_dependencies(&eff);
+                let names: Vec<_> = deps
+                    .iter()
+                    .filter_map(|dep| match dep {
+                        ResolvedDep::Library { name, .. } => Some(name.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(names, expected, "type={kind}, dependencies={dependencies}");
+                assert!(resolver.missing.is_empty());
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn bundled_artifacts_do_not_add_reactor_sources_from_maven_cli() {
+        let dir = temp_dir("listed-bundled-reactor");
+        let repo = dir.join("repo");
+        let root = reactor(&dir, &dep("absent", ""));
+        let app = dir.join("app/pom.xml");
+        let core = dir.join("core/pom.xml");
+        let mut poms = Vec::new();
+        collect_reactor(&root, &mut poms);
+        for kind in ["war", "ear", "rar"] {
+            write(
+                &app,
+                &pom(
+                    "g",
+                    "app",
+                    &(dep("core", &format!("<type>{kind}</type>")) + &dep("absent", "")),
+                ),
+            );
+            let listing = format!("   g:core:{kind}:1:compile:{}\n", core.display());
+            let mut lists = DependencyLists::default();
+            lists.insert(dir.join("app"), parse_dependency_list(&listing));
+            let (import, _) = import_once(&poms, &repo, Some(&lists));
+            let app = import.modules.iter().find(|m| m.name == "app").unwrap();
+            assert!(
+                app.dependencies.is_empty(),
+                "type={kind}: {:?}",
+                app.dependencies
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
