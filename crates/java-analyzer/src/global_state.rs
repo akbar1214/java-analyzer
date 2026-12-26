@@ -3304,6 +3304,101 @@ mod tests {
     }
 
     #[test]
+    fn gradle_reload_responses_keep_their_detached_client_and_request_id() {
+        let config = Config::new(
+            &lsp_types::ClientCapabilities::default(),
+            &serde_json::Value::Null,
+            None,
+        );
+        let clients: ClientMap = Default::default();
+        let (first_tx, first_rx) = crossbeam_channel::unbounded();
+        let (second_tx, second_rx) = crossbeam_channel::unbounded();
+        clients.lock().unwrap().insert(ClientId(1), first_tx);
+        clients.lock().unwrap().insert(ClientId(2), second_tx);
+        let mut state = GlobalState::new_daemon(config, clients, Duration::from_secs(60));
+        let id = RequestId::from(7);
+        for client in [ClientId(1), ClientId(2)] {
+            state.current_client = Some(client);
+            state.on_request(Request::new(
+                id.clone(),
+                lsp_ext::GradleReload::METHOD.to_owned(),
+                serde_json::json!({"roots":[]}),
+            ));
+        }
+        state.current_client = None;
+        for _ in 0..2 {
+            let task = state.task_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            state.on_task(task);
+        }
+        for rx in [first_rx, second_rx] {
+            let Message::Response(response) = rx
+                .try_recv()
+                .expect("each originating client receives a response")
+            else {
+                panic!("expected a response");
+            };
+            assert_eq!(response.id, id);
+            assert!(response.error.is_none());
+            assert_eq!(response.result, Some(serde_json::json!([])));
+        }
+    }
+
+    #[test]
+    fn temporary_library_scans_are_client_scoped_and_reference_counted() {
+        let config = Arc::new(Config::new(
+            &lsp_types::ClientCapabilities::default(),
+            &serde_json::Value::Null,
+            None,
+        ));
+        let clients: ClientMap = Default::default();
+        let (first_tx, first_rx) = crossbeam_channel::unbounded();
+        let (second_tx, second_rx) = crossbeam_channel::unbounded();
+        clients.lock().unwrap().insert(ClientId(1), first_tx);
+        clients.lock().unwrap().insert(ClientId(2), second_tx);
+        let mut state = GlobalState::empty(config, clients);
+        let path = std::env::temp_dir().join(format!(
+            "java-analyzer-shared-library-{}.java",
+            std::process::id()
+        ));
+        std::fs::write(&path, "class SharedLibrary {}").unwrap();
+        let id = RequestId::from(8);
+        for (client, complete) in [(ClientId(1), false), (ClientId(2), true)] {
+            state.current_client = Some(client);
+            state.req_queue().incoming.register(
+                id.clone(),
+                ("java-analyzer/findUsages".to_owned(), Instant::now()),
+            );
+            state.load_library_files(
+                &id,
+                library_usages::Plan {
+                    files: vec![path.clone()],
+                    complete,
+                },
+            );
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(state.library_scans.len(), 2);
+        assert_eq!(state.library_loads.get(&path), Some(&2));
+
+        state.current_client = None;
+        let response =
+            || Response::new_ok(id.clone(), serde_json::json!({"usages":[],"complete":true}));
+        state.on_task(Task::Response(ClientId(1), response()));
+        assert_eq!(state.library_loads.get(&path), Some(&1));
+        let Message::Response(first) = first_rx.try_recv().unwrap() else {
+            panic!("expected response");
+        };
+        assert_eq!(first.result.unwrap()["complete"], false);
+        state.on_task(Task::Response(ClientId(2), response()));
+        assert!(state.library_loads.is_empty());
+        assert!(state.library_scans.is_empty());
+        let Message::Response(second) = second_rx.try_recv().unwrap() else {
+            panic!("expected response");
+        };
+        assert_eq!(second.result.unwrap()["complete"], true);
+    }
+
+    #[test]
     fn send_to_does_not_fall_back_to_primary_client() {
         let config = Arc::new(Config::new(
             &lsp_types::ClientCapabilities::default(),
