@@ -1467,6 +1467,16 @@ impl<'a> InferCtx<'a> {
             }
             return;
         }
+        if !self.target_uncertain && self.fixed_diamond_class_mismatch(from, to, &inner) {
+            self.diagnostic(
+                range,
+                InferDiagnosticKind::TypeMismatch {
+                    expected: to.display(self.db),
+                    actual: from.display(self.db),
+                },
+            );
+            return;
+        }
         // 数组类型没有类型实参：两边的类型都完全确定时，能否赋值直接由元素类型决定
         // （`int[]` 不能赋给 `int` 或 `String[]`，可以赋给 `Object`、`Object[]`、`Cloneable`）。
         // 泛型方法的结果也可能推成确定的数组类型（`<T> T[] id(T[])` 收 `int[]` 推出 `Integer[]`）。

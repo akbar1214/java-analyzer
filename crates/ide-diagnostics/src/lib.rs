@@ -21864,6 +21864,50 @@ class Main {
         );
     }
 
+    #[test]
+    fn diamond_never_changes_the_constructed_outer_class() {
+        let diags = without_unused(check(
+            r#"
+class Box<T> { Box(T value) {} }
+class Main {
+    static void number(Number n) {}
+    static void array(String[] a) {}
+    static void varargs(String... a) {}
+    String make() { return new Box<>(1); }
+    void f() {
+        String bad = new Box<>(1);
+        number(new Box<>(1));
+        array(new Box<>(1));
+        varargs((new Box<>(1)));
+        Box<Number> good = new Box<>(1);
+        Object object = new Box<>(1);
+    }
+}
+"#,
+        ));
+        let errors: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::TypeMismatch | DiagnosticCode::ArgumentMismatch
+                )
+            })
+            .map(|(code, _)| *code)
+            .collect();
+        assert_eq!(
+            errors,
+            [
+                DiagnosticCode::TypeMismatch,
+                DiagnosticCode::TypeMismatch,
+                DiagnosticCode::ArgumentMismatch,
+                DiagnosticCode::ArgumentMismatch,
+                DiagnosticCode::ArgumentMismatch,
+            ],
+            "{diags:?}"
+        );
+    }
+
     /// #580：嵌套的菱形逐层和对应的目标类型一起推断；普通菱形赋值（含直接赋值和
     /// 写明类型实参的实参）保持原样。
     #[test]
