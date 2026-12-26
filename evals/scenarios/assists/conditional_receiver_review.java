@@ -2,6 +2,7 @@ class ConditionalReceiverReview {
     ConditionalReceiverReview user, child;
     int value;
     volatile ConditionalReceiverReview volatileUser;
+    volatile boolean ready;
     boolean check(){ user=child;return true; }
     ConditionalReceiverReview next(){return user;}
     void fieldIf(boolean b){/*@fieldI*/if(b)user.value=1;else user.value=2;}
@@ -20,6 +21,8 @@ class ConditionalReceiverReview {
     void shadowTernary(Object o){user.value=o instanceof ConditionalReceiverReview user /*@shadowT*/? 1 : 2;}
     void abrupt(int n){/*@abrupt*/if(1/n>0)user.child.value=1;else user.child.value=2;}
     void volatileReceiver(boolean b){/*@volatileR*/if(b)volatileUser.value=1;else volatileUser.value=2;}
+    void volatileCondition(){/*@volatileC*/if(ready)user.value=1;else user.value=2;}
+    void stableLocalVolatile(ConditionalReceiverReview p){/*@volatileLocal*/if(ready)p.value=1;else p.value=2;}
 }
 //? assist if_to_ternary fieldI ; has "user.value = b ? 1 : 2;"
 //? assist ternary_to_if fieldT ; has "user.value = 1;"
@@ -37,3 +40,5 @@ class ConditionalReceiverReview {
 //? noassist ternary_to_if shadowT
 //? noassist if_to_ternary abrupt
 //? noassist if_to_ternary volatileR
+//? noassist if_to_ternary volatileC
+//? assist if_to_ternary volatileLocal ; has "p.value = ready ? 1 : 2;"

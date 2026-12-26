@@ -3446,6 +3446,24 @@ fn conditional_rewrites_reject_receiver_mutation_or_binding_changes() {
 }
 
 #[test]
+fn conditional_rewrites_preserve_volatile_publication_order() {
+    let prefix = "class C { C user; int value; volatile boolean ready;";
+    for (id, body) in [
+        (
+            "if_to_ternary",
+            "void f(){ $0if(ready)user.value=1;else user.value=2; }",
+        ),
+        ("ternary_to_if", "void f(){ user.value=ready $0? 1 : 2; }"),
+    ] {
+        let source = format!("{prefix}{body}}}");
+        assert!(assist(&fixture(&source), id).is_none(), "{id}: {source}");
+    }
+    let source = format!("{prefix}void f(C p){{ $0if(ready)p.value=1;else p.value=2; }}}}");
+    let text = assist(&fixture(&source), "if_to_ternary").unwrap();
+    assert!(text.contains("p.value = ready ? 1 : 2;"), "{text}");
+}
+
+#[test]
 fn assist_convert_to_enhanced_for_rejects_modified_collections() {
     for body in [
         // 体里给数组重新赋值
