@@ -356,6 +356,9 @@ fn try_stmt(p: &mut Parser<'_>) {
     if p.at(T!['(']) {
         let resources = p.start();
         p.bump(T!['(']);
+        if p.at(T![')']) {
+            p.error("此处应为资源声明或变量引用");
+        }
         while !p.at(EOF) && !p.at(T![')']) {
             let before = p.pos();
             let resource = p.start();

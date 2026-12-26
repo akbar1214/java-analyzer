@@ -1213,4 +1213,42 @@ class A {
             }
         }
     }
+
+    #[test]
+    fn empty_try_resource_list_reports_error() {
+        for stmt in ["try () {}", "try (    ) {}", "try (/* comment */) {}"] {
+            let text = format!("class A {{ void f() {{ {stmt} }} int after; }}");
+            let parse = CompilationUnit::parse(&text);
+            assert_eq!(parse.errors().len(), 1, "{text}");
+            assert_eq!(
+                parse.errors()[0].message,
+                "此处应为资源声明或变量引用",
+                "{text}"
+            );
+
+            let root = parse.syntax_node();
+            assert_eq!(root.text().to_string(), text);
+
+            let recovered = root
+                .descendants()
+                .filter_map(ast::VariableDeclarator::cast)
+                .any(|d| d.name().is_some_and(|n| n.text() == "after"));
+
+            assert!(recovered, "{text}");
+        }
+    }
+
+    #[test]
+    fn valid_try_resource_lists_parse_cleanly() {
+        for stmt in [
+            "try (R r = open()) {}",
+            "try (R r = open();) {}",
+            "try (r) {}",
+            "try (R a = open(); R b = open()) {}",
+            "try {} finally {}",
+        ] {
+            let text = format!("class A {{ void f() {{ {stmt} }} int after; }}");
+            check_ok(&text);
+        }
+    }
 }
