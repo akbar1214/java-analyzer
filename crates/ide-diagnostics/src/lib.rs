@@ -8156,6 +8156,7 @@ class Main {
     static F goodLocal() { int x; x=1; class L implements F { public int get() { return x; } } return new L(); }
     static F goodShadow() { int x; return new F() { int x=1; public int get() { return x; } }; }
     static F goodCtorArgument() { int x; return new Base(x=1) { public int get(){return x;} }; }
+    static F assignedInside() { int x; return () -> { x = 1; return x; }; }
 }
 "#,
         );

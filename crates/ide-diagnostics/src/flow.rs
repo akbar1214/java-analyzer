@@ -736,27 +736,37 @@ impl DefiniteAssignment<'_> {
         // References are resolved to the outer local's identity by inference.
         // Do not execute nested bodies or count their assignments as outer
         // assignments. Report the first captured read at its own location.
-        let first_read = node.descendants().find(|name| {
+        let mut first_read = None;
+        for name in node.descendants() {
             if name.kind() != SyntaxKind::NAME_REF || !self.refs.contains(&name.text_range()) {
-                return false;
+                continue;
             }
-            let Some(mut lhs) = name.parent() else {
-                return true;
-            };
-            while let Some(paren) = lhs.parent().filter(|p| p.kind() == SyntaxKind::PAREN_EXPR) {
-                lhs = paren;
+            let mut target = name.parent();
+            while let Some(paren) = target
+                .as_ref()
+                .and_then(SyntaxNode::parent)
+                .filter(|p| p.kind() == SyntaxKind::PAREN_EXPR)
+            {
+                target = Some(paren);
             }
-            // A plain assignment is not a read (assigning a captured local
-            // is diagnosed by the separate effectively-final rule).
-            !lhs.parent()
-                .and_then(ast::AssignExpr::cast)
-                .is_some_and(|assign| {
-                    assign
-                        .op_token()
-                        .is_some_and(|op| op.kind() == SyntaxKind::EQ)
-                        && assign.lhs().is_some_and(|target| *target.syntax() == lhs)
-                })
-        });
+            let assigned = target.is_some_and(|target| {
+                target
+                    .parent()
+                    .and_then(ast::AssignExpr::cast)
+                    .is_some_and(|assign| {
+                        assign
+                            .op_token()
+                            .is_some_and(|op| op.kind() == SyntaxKind::EQ)
+                            && assign.lhs().is_some_and(|lhs| *lhs.syntax() == target)
+                    })
+            });
+            if assigned {
+                // The effectively-final rule already reports a body that
+                // assigns the captured local, its reads included.
+                return;
+            }
+            first_read.get_or_insert(name);
+        }
         if let Some(name) = first_read {
             self.read(name.text_range());
             // Creating a lambda/class does not assign the outer variable.
