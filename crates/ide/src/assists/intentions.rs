@@ -1446,6 +1446,82 @@ pub(super) fn field_from_parameter(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some(class_body) = class_decl.body() else {
         return;
     };
+    // A final field must be initialized on every normal constructor exit.
+    // Do not generate a field when this edit cannot establish that invariant.
+    if class_body
+        .members()
+        .filter(|member| matches!(member, ast::Member::ConstructorDecl(_)))
+        .count()
+        != 1
+        || hir::can_complete_normally(&ast::Stmt::Block(body.clone())) == Some(false)
+        || body
+            .syntax()
+            .descendants()
+            .filter_map(ast::ReturnStmt::cast)
+            .any(|ret| {
+                !ret.syntax()
+                    .ancestors()
+                    .skip(1)
+                    .take_while(|node| node != body.syntax())
+                    .any(|node| {
+                        matches!(
+                            node.kind(),
+                            SyntaxKind::LAMBDA_EXPR | SyntaxKind::CLASS_BODY
+                        )
+                    })
+            })
+    {
+        return;
+    }
+    // A constructor's own type parameters are not in scope on a field.
+    if let Some(params) = ctor.type_param_list() {
+        for type_param in params.type_params() {
+            let Some(param_name) = type_param.name() else {
+                return;
+            };
+            let def = ctx.sema.classify_name(ctx.file, &param_name);
+            if ty
+                .syntax()
+                .descendants()
+                .filter_map(ast::NameRef::cast)
+                .any(|reference| {
+                    reference.text() == param_name.text()
+                        && (ctx.sema.classify_name_ref(ctx.file, &reference).is_none()
+                            || ctx.sema.classify_name_ref(ctx.file, &reference) == def)
+                })
+            {
+                return;
+            }
+        }
+    }
+    // Adding a field must not hide a field visible through the existing
+    // hierarchy, or redirect a known unqualified field reference.
+    let Some(class) = ctx.sema.enclosing_class(ctx.file, ctor.syntax()) else {
+        return;
+    };
+    if !hir::all_fields_matching(
+        ctx.db,
+        ctx.platform(),
+        &hir::this_ty(ctx.db, class),
+        |field| field == name,
+    )
+    .is_empty()
+        || class_body
+            .syntax()
+            .descendants()
+            .filter_map(ast::NameExpr::cast)
+            .any(|expr| {
+                expr.name_ref().is_some_and(|reference| {
+                    reference.text() == name.as_str()
+                        && matches!(
+                            ctx.sema.classify_name_ref(ctx.file, &reference),
+                            Some(Definition::Field(_))
+                        )
+                })
+            })
+    {
+        return;
+    }
     let class_indent = ctx.indent_at(class_decl.syntax().text_range().start());
     let member_indent = format!("{class_indent}    ");
     // 字段放在已有字段的后面；没有字段时放在类体开头
@@ -1453,7 +1529,17 @@ pub(super) fn field_from_parameter(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         .members()
         .filter(|m| matches!(m, ast::Member::FieldDecl(_)))
         .last();
-    let field_line = format!("private final {ty_text} {name};");
+    // Post-name array dimensions belong to the parameter's declared type.
+    let dims = if param.extra_dims() > 0 {
+        let Some(param_name) = param.name() else {
+            return;
+        };
+        &ctx.text[usize::from(param_name.syntax().text_range().end())
+            ..usize::from(param.syntax().text_range().end())]
+    } else {
+        ""
+    };
+    let field_line = format!("private final {ty_text} {name}{dims};");
     let field_edit = match last_field {
         Some(field) => TextEdit::insert(
             field.syntax().text_range().end(),
