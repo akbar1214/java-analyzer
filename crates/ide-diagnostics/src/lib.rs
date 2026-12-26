@@ -8133,6 +8133,41 @@ class Main {
     }
 
     #[test]
+    fn definite_assignment_checks_captured_locals_at_creation() {
+        let diags = check(
+            r#"
+class Main {
+    interface F { int get(); }
+    static class Base implements F {
+        Base(int n) {}
+        public int get() { return 0; }
+    }
+
+    static F badLambda() { int a; return () -> a; }
+    static F badBranch(boolean flag) { int b; if (flag) b = 1; return () -> b; }
+    static F badAnonymous() { int c; return new F() { public int get() { return c; } }; }
+    static F badLocal() { int d; class L implements F { public int get() { return d; } } d = 1; return new L(); }
+    static F badNested() { int e; return () -> new F() { public int get() { return e; } }.get(); }
+    static int badAfter() { int f; F action = () -> f; return f; }
+
+    static F goodLambda() { int x; x = 1; return () -> x; }
+    static F goodBranch(boolean flag) { int x; if (flag) x=1; else x=2; return () -> x; }
+    static F goodAnonymous() { int x; x=1; return new F() { public int get() { return x; } }; }
+    static F goodLocal() { int x; x=1; class L implements F { public int get() { return x; } } return new L(); }
+    static F goodShadow() { int x; return new F() { int x=1; public int get() { return x; } }; }
+    static F goodCtorArgument() { int x; return new Base(x=1) { public int get(){return x;} }; }
+}
+"#,
+        );
+        let reads: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UninitializedVariable)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(reads, ["a", "b", "c", "d", "e", "f", "f"], "{diags:?}");
+    }
+
+    #[test]
     fn definite_assignment_has_no_false_positives() {
         let diags = check(
             r#"
