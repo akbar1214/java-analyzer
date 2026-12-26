@@ -11197,6 +11197,7 @@ pub(crate) fn record_constructor_initialization(
                     bool_constants: &bool_constants,
                     assigned: false,
                     reportable: None,
+                    check_local_captures: false,
                     bad_reads: Vec::new(),
                     returns: Vec::new(),
                     labeled_breaks: Vec::new(),
