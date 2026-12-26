@@ -223,63 +223,101 @@ fn argument_is_stable(
     if later.is_empty() {
         return true;
     }
-    let mut reads_mutable_state = false;
-    let mut local_reads = rustc_hash::FxHashSet::default();
-    let mut unresolved = false;
-    for node in arg.syntax().descendants() {
-        if node.kind() == SyntaxKind::ARRAY_ACCESS {
-            reads_mutable_state = true;
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    enum Receiver {
+        Static,
+        This,
+        Local(hir::LocalDef),
+    }
+    fn unparenthesized(mut expr: ast::Expr) -> Option<ast::Expr> {
+        while let ast::Expr::ParenExpr(paren) = expr {
+            expr = paren.expr()?;
         }
-        let Some(name) = ast::NameRef::cast(node) else {
-            continue;
+        Some(expr)
+    }
+    fn field_key(
+        ctx: &AssistCtx<'_>,
+        file: base_db::SourceFile,
+        expr: ast::Expr,
+    ) -> Option<(hir::FieldId, Receiver)> {
+        let (name, receiver) = match unparenthesized(expr)? {
+            ast::Expr::NameExpr(name) => (name.name_ref()?, None),
+            ast::Expr::FieldAccess(field) => (field.name_ref()?, Some(field.receiver()?)),
+            _ => return None,
         };
-        match ctx.sema.classify_name_ref(file, &name) {
-            Some(Definition::Local(local)) => {
+        let Definition::Field(field) = ctx.sema.classify_name_ref(file, &name)? else {
+            return None;
+        };
+        let receiver = if hir::field_flags(ctx.db, field)?.is_static() {
+            Receiver::Static
+        } else if let Some(receiver) = receiver {
+            match unparenthesized(receiver)? {
+                ast::Expr::ThisExpr(this) if this.qualifier().is_none() => Receiver::This,
+                ast::Expr::SuperExpr(sup) if sup.qualifier().is_none() => Receiver::This,
+                ast::Expr::NameExpr(name) => {
+                    let Definition::Local(local) =
+                        ctx.sema.classify_name_ref(file, &name.name_ref()?)?
+                    else {
+                        return None;
+                    };
+                    Receiver::Local(local)
+                }
+                _ => return None,
+            }
+        } else {
+            Receiver::This
+        };
+        Some((field, receiver))
+    }
+
+    let mut reads_array = false;
+    let mut local_reads = rustc_hash::FxHashSet::default();
+    let mut field_reads = rustc_hash::FxHashSet::default();
+    for node in arg.syntax().descendants() {
+        reads_array |= node.kind() == SyntaxKind::ARRAY_ACCESS;
+        if let Some(name) = ast::NameRef::cast(node.clone()) {
+            if let Some(Definition::Local(local)) = ctx.sema.classify_name_ref(file, &name) {
                 local_reads.insert(local);
             }
-            Some(Definition::Field(field)) => {
-                reads_mutable_state |= !hir::field_flags(ctx.db, field)
-                    .is_some_and(|flags| flags.contains(hir::Modifiers::FINAL));
-            }
-            None => unresolved = true,
-            _ => {}
+        }
+        if let Some(field) = ast::Expr::cast(node).and_then(|expr| field_key(ctx, file, expr)) {
+            field_reads.insert(field);
         }
     }
-    for node in later.iter().flat_map(|arg| arg.syntax().descendants()) {
-        // Opaque calls/allocations may mutate fields or array elements, but
-        // cannot directly reassign a caller's local variable.
-        if matches!(node.kind(), SyntaxKind::METHOD_CALL | SyntaxKind::NEW_EXPR)
-            && (reads_mutable_state || unresolved)
-        {
-            return false;
+    // Only explicit writes in later arguments prove a conflict. An opaque
+    // call or allocation alone is not evidence that the earlier value changes.
+    for later_arg in later {
+        if later_arg.syntax().kind() == SyntaxKind::LAMBDA_EXPR {
+            continue;
         }
-        if let Some(mut target) = super::refactor::write_target(&node) {
-            while let Some(ast::Expr::ParenExpr(paren)) = &target {
-                target = paren.expr();
+        for node in later_arg.syntax().descendants() {
+            let Some(target) = super::refactor::write_target(&node)
+                .flatten()
+                .and_then(unparenthesized)
+            else {
+                continue;
+            };
+            // A nested lambda/class body does not execute as an argument
+            // expression merely by being created.
+            if node
+                .ancestors()
+                .take_while(|n| n != later_arg.syntax())
+                .any(|n| matches!(n.kind(), SyntaxKind::LAMBDA_EXPR | SyntaxKind::CLASS_BODY))
+            {
+                continue;
             }
-            match target {
-                Some(ast::Expr::NameExpr(name)) => {
-                    let def = name
-                        .name_ref()
-                        .and_then(|name| ctx.sema.classify_name_ref(file, &name));
-                    match def {
-                        Some(Definition::Local(local)) => {
-                            if local_reads.contains(&local) || unresolved {
-                                return false;
-                            }
-                        }
-                        None if !local_reads.is_empty() || reads_mutable_state || unresolved => {
-                            return false;
-                        }
-                        _ if reads_mutable_state || unresolved => return false,
-                        _ => {}
-                    }
+            if target.syntax().kind() == SyntaxKind::ARRAY_ACCESS && reads_array {
+                return false;
+            }
+            if let ast::Expr::NameExpr(name) = &target {
+                if name.name_ref().and_then(|name| ctx.sema.classify_name_ref(file, &name))
+                    .is_some_and(|def| matches!(def, Definition::Local(local) if local_reads.contains(&local)))
+                {
+                    return false;
                 }
-                None if !local_reads.is_empty() || reads_mutable_state || unresolved => {
-                    return false
-                }
-                _ if reads_mutable_state || unresolved => return false,
-                _ => {}
+            }
+            if field_key(ctx, file, target).is_some_and(|field| field_reads.contains(&field)) {
+                return false;
             }
         }
     }
