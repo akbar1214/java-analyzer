@@ -216,13 +216,17 @@ pub(super) fn concat_to_format(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         return;
     }
     let scope = ctx.sema.type_scope(ctx.file, expression.syntax());
-    let mut names_java = false;
-    let mut names_string = false;
-    for name in ctx.root.descendants().filter_map(ast::Name::cast) {
-        names_java |= name.text() == "java";
-        names_string |= name.text() == "String";
-    }
-    if let Some(class) = ctx.sema.enclosing_class(ctx.file, expression.syntax()) {
+    // Only the expression's body and accessible class/outer fields can
+    // shadow generated names; unrelated top-level types in the same file
+    // must not suppress the assist.
+    let inference = ctx.sema.infer(body);
+    let mut names_java = inference.locals().iter().any(|local| local.name == "java");
+    let mut names_string = inference
+        .locals()
+        .iter()
+        .any(|local| local.name == "String");
+    let mut containing = ctx.sema.enclosing_class(ctx.file, expression.syntax());
+    while let Some(class) = containing {
         let fields = hir::all_fields_matching(
             ctx.db,
             ctx.platform(),
@@ -235,6 +239,7 @@ pub(super) fn concat_to_format(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         names_string |= fields.iter().any(|field| {
             hir::field_data(ctx.db, field.id).is_some_and(|data| data.name == "String")
         });
+        containing = hir::outer_class(ctx.db, class);
     }
     // Qualified Java names must not resolve through a local or inherited "java".
     if names_java || hir::resolve_simple_type(ctx.db, &scope, "java").is_some() {
