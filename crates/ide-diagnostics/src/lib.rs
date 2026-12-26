@@ -13073,6 +13073,45 @@ class CAbstractViaSuper extends AbstractIface implements D2 { }
     /// 菱形匿名类没有登记成类，但它的方法仍要按推断出的父类型检查覆写，类仍要检查抽象方法
     /// 是否实现（#187）。
     #[test]
+    fn raw_target_diamond_anonymous_classes_use_known_default_bounds() {
+        let diags = check(
+            r#"
+interface C<T> { int compare(T a, T b); }
+interface B<T extends Number> { int compare(T a, T b); }
+class Main {
+    C rawBad = new C<>() { @Override public int compare(String a, String b) { return 0; } };
+    B boundBad = new B<>() { @Override public int compare(Integer a, Integer b) { return 0; } };
+    C rawGood = new C<>() { public int compare(Object a, Object b) { return 0; } };
+    B boundGood = new B<>() { public int compare(Number a, Number b) { return 0; } };
+    C<String> typedGood = new C<>() { public int compare(String a, String b) { return 0; } };
+    C rawTyped = new C<String>() { public int compare(String a, String b) { return 0; } };
+    C<? super String> wildcardGood = new C<>() { public int compare(String a, String b) { return 0; } };
+    void accept(C<String> c) {}
+    void locals() {
+        var varBad = new C<>() { @Override public int compare(String a, String b) { return 0; } };
+        var varGood = new C<>() { public int compare(Object a, Object b) { return 0; } };
+        accept(new C<>() { public int compare(String a, String b) { return 0; } });
+    }
+}
+"#,
+        );
+        let missing: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::MissingImplementation)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(missing, ["C<>", "B<>", "C<>"], "{diags:?}");
+        assert_eq!(
+            diags
+                .iter()
+                .filter(|(code, _)| *code == DiagnosticCode::InvalidOverride)
+                .count(),
+            3,
+            "{diags:?}"
+        );
+    }
+
+    #[test]
     fn diamond_anonymous_class_members_are_checked() {
         let diags = check(
             r#"
