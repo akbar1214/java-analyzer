@@ -678,9 +678,9 @@ fn maybe_constant_variable(field: &hir::FieldData) -> bool {
 /// 从 lambda 体、内部类或 guard 里引用的外层局部变量必须是 final 或 effectively final（JLS §4.12.4、
 /// §8.1.3、§14.11.1、§15.27.2），用作 try-with-resources 资源的变量也一样（JLS §14.20.3）。
 ///
-/// 只看有初值的局部变量和形参（包括 lambda、catch、foreach 的）：在可能执行到的地方被赋值或自增
-/// 自减过就不是 effectively final。没有初值的局部变量要看明确赋值，不报；可能是死代码里的赋值（javac
-/// 认为那里变量仍未赋值）不算。名字可能解析错的地方都跳过：内部类没有登记成类、继承链解析不全，
+/// 有初值的局部变量和形参（包括 lambda、catch、foreach 的）在可能执行到的地方被赋值或自增
+/// 自减过就不是 effectively final。没有初值的局部变量只在能证明重复赋值时报告；可能是死代码里的赋值
+/// （javac 认为那里变量仍未赋值）不算。名字可能解析错的地方都跳过：内部类没有登记成类、继承链解析不全，
 /// 或者祖先里有成员类型、JDK 以外的二进制类、带注解的源码类、和体里的局部类型同名的类；体里有
 /// 同名的别的局部变量或模式变量；类型位置的名字；`case` 标签。
 fn not_effectively_final(
@@ -731,7 +731,12 @@ fn not_effectively_final(
     if has_constant_condition(db, platform, result, body) {
         return;
     }
-    let mut assigned = FxHashSet::default();
+    enum CaptureWrites {
+        Ineligible,
+        Initialized,
+        Blank(Vec<SyntaxNode>),
+    }
+    let mut assigned: FxHashMap<_, CaptureWrites> = FxHashMap::default();
     for target in assignment_targets(body) {
         let Some((name, false)) = referenced_name(&target) else {
             continue;
@@ -740,7 +745,19 @@ fn not_effectively_final(
             if resolved_between(&name, result.local(id).decl_range)
                 && !may_be_unreachable(db, result, body, &target)
             {
-                assigned.insert(id);
+                // Existing initialized locals need no per-write allocation.
+                // Only blank declarations need the flow-analysis input.
+                let writes =
+                    assigned.entry(id).or_insert_with(|| {
+                        match non_final_local_initialized(db, platform, body, result.local(id)) {
+                            Some(true) => CaptureWrites::Initialized,
+                            Some(false) => CaptureWrites::Blank(Vec::new()),
+                            None => CaptureWrites::Ineligible,
+                        }
+                    });
+                if let CaptureWrites::Blank(writes) = writes {
+                    writes.push(name);
+                }
             }
         }
     }
@@ -757,19 +774,23 @@ fn not_effectively_final(
         };
         *name_count.entry(l.name.as_str()).or_default() += weight;
     }
-    assigned.retain(|&id| {
+    assigned.retain(|&id, writes| {
         let local = result.local(id);
         // `$` 开头的名字可能和 Lombok 生成的 `$lock` 之类字段同名
-        name_count.get(local.name.as_str()) == Some(&1)
+        !matches!(writes, CaptureWrites::Ineligible)
+            && name_count.get(local.name.as_str()) == Some(&1)
             && !local.name.starts_with('$')
-            && initialized_non_final(db, platform, body, local)
     });
+    if assigned.is_empty() {
+        return;
+    }
 
+    let mut reassigned = FxHashMap::default();
     for name in body
         .descendants()
         .filter(|n| n.kind() == SyntaxKind::NAME_REF)
     {
-        let Some(id) = local_of(&name).filter(|id| assigned.contains(id)) else {
+        let Some(id) = local_of(&name).filter(|id| assigned.contains_key(id)) else {
             continue;
         };
         let local = result.local(id);
@@ -784,7 +805,17 @@ fn not_effectively_final(
             .filter(|p| p.kind() == SyntaxKind::NAME_EXPR)
             .and_then(|p| p.parent())
             .is_some_and(|p| p.kind() == SyntaxKind::RESOURCE);
+        let mut is_reassigned = || match &assigned[&id] {
+            CaptureWrites::Initialized => true,
+            CaptureWrites::Blank(writes) => *reassigned
+                .entry(id)
+                .or_insert_with(|| blank_local_reassigned(body, local.decl_range, writes)),
+            CaptureWrites::Ineligible => false,
+        };
         if is_resource {
+            if !is_reassigned() {
+                continue;
+            }
             out.push(error(
                 name.text_range(),
                 DiagnosticCode::NotEffectivelyFinal,
@@ -811,6 +842,9 @@ fn not_effectively_final(
         else {
             continue;
         };
+        if !is_reassigned() {
+            continue;
+        }
         let message = match boundary.kind() {
             SyntaxKind::LAMBDA_EXPR => base_db::tr!(
                 "lambda 表达式里引用的局部变量必须是 final 或 effectively final",
@@ -831,6 +865,74 @@ fn not_effectively_final(
             message.to_owned(),
         ));
     }
+}
+
+/// Blank locals can be effectively final if every assignment happens when
+/// definitely unassigned. Reuse the blank-final flow analysis on the local's
+/// lexical block, not the outer method (which skips deferred lambda/class bodies).
+fn blank_local_reassigned(body: &SyntaxNode, decl: TextRange, writes: &[SyntaxNode]) -> bool {
+    let mut targets = FxHashSet::default();
+    for name in writes {
+        // Compound assignment, increment/decrement, or writing the outer local
+        // from a deferred body can never satisfy the capture rule.
+        if !is_assigned_to(name.parent().as_ref())
+            || name
+                .ancestors()
+                .take_while(|a| !a.text_range().contains_range(decl))
+                .any(|a| matches!(a.kind(), SyntaxKind::LAMBDA_EXPR | SyntaxKind::CLASS_BODY))
+        {
+            return true;
+        }
+        targets.insert(name.text_range());
+    }
+    let declaration = match body.covering_element(decl) {
+        syntax::NodeOrToken::Node(node) => node,
+        syntax::NodeOrToken::Token(token) => match token.parent() {
+            Some(node) => node,
+            None => return false,
+        },
+    };
+    let Some(scope) = declaration
+        .ancestors()
+        .find(|n| n.kind() == SyntaxKind::BLOCK)
+    else {
+        return false;
+    };
+    if targets.len() < 2 {
+        // Assignment in a loop can repeat even with one syntactic write.
+        // Include a loop containing its own initializer declaration; a
+        // declaration inside a fresh loop-body block instead resets each time.
+        if !writes.iter().any(|name| {
+            name.ancestors().take_while(|a| a != &scope).any(|a| {
+                matches!(
+                    a.kind(),
+                    SyntaxKind::WHILE_STMT
+                        | SyntaxKind::DO_WHILE_STMT
+                        | SyntaxKind::FOR_STMT
+                        | SyntaxKind::FOREACH_STMT
+                )
+            })
+        }) {
+            return false;
+        }
+    }
+    // Avoid making new claims about complex exceptional/switch flow from
+    // the intentionally approximate blank-final analysis.
+    if writes.iter().any(|name| {
+        !scope.text_range().contains_range(name.text_range())
+            || name.ancestors().take_while(|a| a != &scope).any(|a| {
+                matches!(
+                    a.kind(),
+                    SyntaxKind::TRY_STMT | SyntaxKind::SWITCH_STMT | SyntaxKind::SWITCH_EXPR
+                )
+            })
+    }) {
+        return false;
+    }
+    let mut analysis = MaybeAssigned::new(&targets);
+    analysis.reset_at(decl, false);
+    analysis.run(&scope, false);
+    !analysis.reports().is_empty()
 }
 
 /// try-with-resources 的表达式形式（JLS §14.20.3）：只能是对 final / effectively final
@@ -1143,58 +1245,48 @@ fn may_not_complete(
     })
 }
 
-/// 没有写 `final`（也不是 Lombok 的 `val`）、声明时就有值的局部变量或形参。
-fn initialized_non_final(
+/// 没有写 `final`（也不是 Lombok 的 `val`）的局部变量或形参，按声明时是否有值筛选。
+fn non_final_local_initialized(
     db: &dyn Db,
     platform: hir::Platform,
     body: &SyntaxNode,
     local: &hir::LocalData,
-) -> bool {
+) -> Option<bool> {
     // 记录紧凑构造器的形参声明在体外
     if !body.text_range().contains_range(local.decl_range) {
-        return false;
+        return None;
     }
     let decl = match body.covering_element(local.decl_range) {
         syntax::NodeOrToken::Node(node) => node,
-        syntax::NodeOrToken::Token(token) => match token.parent() {
-            Some(node) => node,
-            None => return false,
-        },
+        syntax::NodeOrToken::Token(token) => token.parent()?,
     };
-    let Some(owner) = decl.ancestors().find(|a| {
+    let owner = decl.ancestors().find(|a| {
         matches!(
             a.kind(),
             SyntaxKind::PARAM | SyntaxKind::VARIABLE_DECLARATOR
         )
-    }) else {
-        return false;
-    };
+    })?;
     match (local.kind, owner.kind()) {
         (hir::LocalKind::Local, SyntaxKind::VARIABLE_DECLARATOR) => {
-            let Some(declarator) = ast::VariableDeclarator::cast(owner) else {
-                return false;
-            };
-            let Some(decl) = declarator
+            let declarator = ast::VariableDeclarator::cast(owner)?;
+            let decl = declarator
                 .syntax()
                 .parent()
-                .filter(|p| p.kind() == SyntaxKind::LOCAL_VAR_DECL)
-            else {
-                return false;
-            };
+                .filter(|p| p.kind() == SyntaxKind::LOCAL_VAR_DECL)?;
             // switch 的语句组里声明的变量，跳过声明直接进入后面的组时还没有赋值，在那里的赋值
             // 不影响 effectively final（javac 的流分析）
             if decl
                 .parent()
                 .is_some_and(|p| p.kind() == SyntaxKind::SWITCH_CASE)
             {
-                return false;
+                return None;
             }
-            declarator
+            (declarator
                 .name()
                 .is_some_and(|n| n.syntax().text_range() == local.decl_range)
-                && declarator.initializer().is_some()
                 && !has_final(&decl)
-                && !is_lombok_val(db, platform, &decl)
+                && !is_lombok_val(db, platform, &decl))
+            .then(|| declarator.initializer().is_some())
         }
         (
             hir::LocalKind::Param
@@ -1202,14 +1294,13 @@ fn initialized_non_final(
             | hir::LocalKind::CatchParam
             | hir::LocalKind::ForeachVar,
             SyntaxKind::PARAM,
-        ) => {
-            ast::Param::cast(owner.clone())
-                .and_then(|p| p.name())
-                .is_some_and(|n| n.syntax().text_range() == local.decl_range)
-                && !has_final(&owner)
-                && !is_lombok_val(db, platform, &owner)
-        }
-        _ => false,
+        ) => (ast::Param::cast(owner.clone())
+            .and_then(|p| p.name())
+            .is_some_and(|n| n.syntax().text_range() == local.decl_range)
+            && !has_final(&owner)
+            && !is_lombok_val(db, platform, &owner))
+        .then_some(true),
+        _ => None,
     }
 }
 
