@@ -5509,6 +5509,78 @@ class Main {
         assert_eq!(mismatches, expected, "{diags:?}");
     }
 
+    #[test]
+    fn blank_locals_must_be_effectively_final_at_capture_or_resource() {
+        let diags = check(
+            r#"
+class Capture {
+    interface F { int get(); }
+    static class R implements AutoCloseable { public void close() {} }
+    F twice() { int twice; twice = 1; twice = 2; return () -> twice; }
+    F compound() { int compound; compound = 1; compound += 2; return () -> compound; }
+    F increment() { int increment; increment = 1; increment++; return () -> increment; }
+    F conditional(boolean flag) { int conditional; if (flag) conditional = 1; conditional = 2; return () -> conditional; }
+    Object inner() { int inner; inner = 1; inner = 2; return new Object() { int get() { return inner; } }; }
+    Object local() { int local; local = 1; local = 2; class L { int get() { return local; } } return new L(); }
+    void resource() { R resource; resource = new R(); resource = new R(); try (resource) {} }
+    F once() { int once; once = 1; return () -> once; }
+    F exclusive(boolean flag) { int exclusive; if (flag) exclusive = 1; else exclusive = 2; return () -> exclusive; }
+    F early(boolean flag) { int early; if (flag) { early = 1; return () -> early; } early = 2; return () -> early; }
+    Object shadow() { int shadow; shadow = 1; return new Object() { int shadow; int get() { shadow = 2; shadow++; return shadow; } }; }
+    void validResource() { R validResource; validResource = new R(); try (validResource) {} }
+    int notCaptured() { int notCaptured; notCaptured = 1; notCaptured = 2; return notCaptured; }
+}
+"#,
+        );
+        let captures: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::NotEffectivelyFinal)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            captures,
+            [
+                "twice",
+                "compound",
+                "increment",
+                "conditional",
+                "inner",
+                "local",
+                "resource"
+            ],
+            "{diags:?}"
+        );
+    }
+
+    #[test]
+    fn blank_effective_final_loop_and_deferred_body_controls() {
+        let diags = check(
+            r#"
+class Capture {
+    interface F { int get(); }
+    interface G { F get(); }
+    F loop(int n) { int repeated; do { repeated = 1; } while(n-- > 0); return () -> repeated; }
+    G nested() { return () -> { int nested; nested = 1; nested = 2; return () -> nested; }; }
+    G nestedValid() { return () -> { int nestedValid; nestedValid = 1; return () -> nestedValid; }; }
+    F deferred() { int deferred; return () -> { deferred = 1; return deferred; }; }
+    F loopFresh(int n) { F f = () -> 0; while(n-- > 0) { int fresh; fresh = 1; f = () -> fresh; } return f; }
+    F shortCircuit(boolean flag) { int ordinary; if (flag && (ordinary = 1) > 0) { return () -> ordinary; } else { return () -> 0; } }
+    F choice(int n) { int choice; switch(n) { case 0: choice = 1; break; default: choice = 2; } return () -> choice; }
+}
+"#,
+        );
+        let captures: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::NotEffectivelyFinal)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            captures,
+            ["repeated", "nested", "deferred", "deferred"],
+            "{diags:?}"
+        );
+    }
+
     /// #624：资源表达式只能引用 final / effectively final 变量；资源变量不能被重新赋值。
     #[test]
     fn try_resource_expression_must_be_final_variable() {
