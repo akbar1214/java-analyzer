@@ -8392,6 +8392,130 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // Maven's WAR/EAR/RAR handlers include dependencies in the artifact itself.
+    #[test]
+    fn bundled_artifacts_do_not_expose_reactor_classes_or_transitives() {
+        let dir = temp_dir("bundled-reactor");
+        let repo = dir.join("repo");
+        install(&repo, "helper", "");
+        let core = dir.join("core/pom.xml");
+        let app = dir.join("app/pom.xml");
+        write(&core, &pom("g", "core", &dep("helper", "")));
+        for kind in ["war", "ear", "rar"] {
+            let archive = dep("core", &format!("<type>{kind}</type>"));
+            for (dependencies, expected_modules, expected_helpers) in [
+                (archive.clone(), 0, 0),
+                (archive.clone() + &dep("helper", ""), 0, 1),
+                (archive.clone() + &dep("core", ""), 1, 1),
+                (dep("core", "") + &archive, 1, 1),
+            ] {
+                write(&app, &pom("g", "app", &dependencies));
+                let mut resolver = resolver(repo.clone());
+                resolver.index_reactor(&[core.clone(), app.clone()]);
+                let eff = resolver.effective(&app, 0).unwrap();
+                let deps = resolver.resolve_dependencies(&eff);
+                let modules = deps
+                    .iter()
+                    .filter(|dep| {
+                        matches!(dep,
+                            ResolvedDep::Module { pom, .. } if pom == &core
+                        )
+                    })
+                    .count();
+                let helpers = deps
+                    .iter()
+                    .filter(|dep| {
+                        matches!(dep,
+                            ResolvedDep::Library { name, .. } if name == "g:helper:1"
+                        )
+                    })
+                    .count();
+                assert_eq!(
+                    (modules, helpers),
+                    (expected_modules, expected_helpers),
+                    "type={kind}, dependencies={dependencies}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn bundled_repository_artifacts_do_not_propagate_dependencies() {
+        let dir = temp_dir("bundled-repository");
+        let repo = dir.join("repo");
+        install(&repo, "helper", "");
+        install(&repo, "core", &dep("helper", ""));
+        let app = dir.join("app/pom.xml");
+        for kind in ["war", "ear", "rar"] {
+            write(&repo.join(format!("g/core/1/core-1.{kind}")), "");
+            let archive = dep("core", &format!("<type>{kind}</type>"));
+            install(&repo, "wrapper", &archive);
+            install(&repo, "bridge", &archive);
+            for (dependencies, expected) in [
+                (archive.clone(), vec![]),
+                (dep("wrapper", ""), vec!["g:wrapper:1"]),
+                (
+                    dep("wrapper", "<scope>test</scope>") + &dep("bridge", ""),
+                    vec!["g:wrapper:1", "g:bridge:1"],
+                ),
+                (
+                    archive.clone() + &dep("core", ""),
+                    vec!["g:core:1", "g:helper:1"],
+                ),
+                (dep("core", "") + &archive, vec!["g:core:1", "g:helper:1"]),
+                (archive.clone() + &dep("helper", ""), vec!["g:helper:1"]),
+            ] {
+                write(&app, &pom("g", "app", &dependencies));
+                let mut resolver = resolver(repo.clone());
+                let eff = resolver.effective(&app, 0).unwrap();
+                let deps = resolver.resolve_dependencies(&eff);
+                let names: Vec<_> = deps
+                    .iter()
+                    .filter_map(|dep| match dep {
+                        ResolvedDep::Library { name, .. } => Some(name.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(names, expected, "type={kind}, dependencies={dependencies}");
+                assert!(resolver.missing.is_empty());
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn bundled_artifacts_do_not_add_reactor_sources_from_maven_cli() {
+        let dir = temp_dir("listed-bundled-reactor");
+        let repo = dir.join("repo");
+        let root = reactor(&dir, &dep("absent", ""));
+        let app = dir.join("app/pom.xml");
+        let core = dir.join("core/pom.xml");
+        let mut poms = Vec::new();
+        collect_reactor(&root, &mut poms);
+        for kind in ["war", "ear", "rar"] {
+            write(
+                &app,
+                &pom(
+                    "g",
+                    "app",
+                    &(dep("core", &format!("<type>{kind}</type>")) + &dep("absent", "")),
+                ),
+            );
+            let listing = format!("   g:core:{kind}:1:compile:{}\n", core.display());
+            let mut lists = DependencyLists::default();
+            lists.insert(dir.join("app"), parse_dependency_list(&listing));
+            let (import, _) = import_once(&poms, &repo, Some(&lists));
+            let app = import.modules.iter().find(|m| m.name == "app").unwrap();
+            assert!(
+                app.dependencies.is_empty(),
+                "type={kind}: {:?}",
+                app.dependencies
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn parses_dependency_list_output() {
         let output = "\n\
