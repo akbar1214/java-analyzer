@@ -1,11 +1,11 @@
 //! 几种多余或过时的写法，每个都带着修复用的编辑：
 //!
 //! - C 风格的数组声明：`int a[]`、`String f()[]`（改成 `int[] a`）；
-//! - 多余的 `toString()`：接收者本来就是 `String`，或者用在字符串拼接里（另一边已经是 `String`）；
+//! - 多余的 `toString()`：单独提示，只有证明安全的情况才批量修复；
 //! - 可以换成模式变量的强制转换（见 `pattern_vars`）；
 //! - 可以用 `getOrDefault` / `putIfAbsent` / `computeIfAbsent` 简化的 `Map` 操作（见 `map_api`）；
 //! - 可以改成 try-with-resources 的 `try` / `finally`（见 `try_resources`）；
-//! - 多余的 `new String(s)` / `new String()`（字段初值除外：那多半是靠对象身份区分的哨兵值）；
+//! - 多余的 `new String(s)` / `new String()`（批量修复需要证明不会改变行为）；
 //! - 可以用更直接的 API 写的调用（见 `simplifiable_calls`）；
 //! - 裸用的泛型类（见 `raw_types`，只有一部分带修复）；
 //! - 几种常见的错误写法（见 `bug_patterns`）。
@@ -24,6 +24,8 @@ pub struct RedundancyFix {
     pub diagnostic: Diagnostic,
     pub label: &'static str,
     pub edits: Vec<(TextRange, String)>,
+    /// Per-edit eligibility for source.fixAll; diagnostic-code exclusions still apply.
+    pub safe_for_bulk: bool,
 }
 
 fn is_string(db: &dyn Db, ty: Option<&Ty>) -> bool {
@@ -131,6 +133,7 @@ fn c_style_array(
         element = array.element()?;
     }
     out.push(RedundancyFix {
+        safe_for_bulk: true,
         diagnostic: Diagnostic {
             range: brackets,
             message: base_db::trs!(
@@ -153,16 +156,14 @@ fn c_style_array(
 
 /// `.toString()` 的范围（从点号到调用结束）。
 fn call_suffix(call: &ast::MethodCall) -> Option<TextRange> {
-    let name = call.name_ref()?;
-    let dot = name
+    let dot = call
         .syntax()
-        .first_token()?
-        .prev_token()
-        .filter(|t| t.kind() == SyntaxKind::DOT)?;
-    Some(TextRange::new(
-        dot.text_range().start(),
-        call.syntax().text_range().end(),
-    ))
+        .children_with_tokens()
+        .filter_map(|element| element.into_token())
+        .find(|token| token.kind() == SyntaxKind::DOT)?;
+    let range = TextRange::new(dot.text_range().start(), call.syntax().text_range().end());
+    // Do not delete comments attached to the call.
+    (!has_comment(call.syntax(), range)).then_some(range)
 }
 
 fn is_to_string_call(expr: &SyntaxNode) -> bool {
@@ -172,29 +173,139 @@ fn is_to_string_call(expr: &SyntaxNode) -> bool {
     })
 }
 
+fn has_comment(node: &SyntaxNode, range: TextRange) -> bool {
+    node.descendants_with_tokens()
+        .filter_map(|element| element.into_token())
+        .any(|token| token.kind().is_comment() && range.contains_range(token.text_range()))
+}
+
+fn is_string_literal(expr: &ast::Expr) -> bool {
+    matches!(expr, ast::Expr::Literal(lit) if
+        matches!(lit.kind(), Some(SyntaxKind::STRING_LITERAL | SyntaxKind::TEXT_BLOCK)))
+}
+
+// A small proof, not a guess based on the static type of a nullable reference.
+fn definitely_non_null(db: &dyn Db, result: &InferenceResult, expr: &ast::Expr) -> bool {
+    match expr {
+        ast::Expr::NewExpr(_) | ast::Expr::ThisExpr(_) => true,
+        ast::Expr::Literal(_) => is_string_literal(expr),
+        ast::Expr::ParenExpr(paren) => paren
+            .expr()
+            .is_some_and(|inner| definitely_non_null(db, result, &inner)),
+        ast::Expr::BinaryExpr(binary) => {
+            binary.op_kind() == Some(SyntaxKind::PLUS)
+                && is_string(db, result.type_of(expr.syntax().text_range()))
+        }
+        _ => false,
+    }
+}
+
+// String is final. These immediate, argument-free primitive value reads cannot
+// observe the identity of the removed String object or let it escape.
+fn string_value_only_consumer(node: &SyntaxNode) -> bool {
+    let mut receiver = node.clone();
+    while let Some(parent) = receiver.parent() {
+        if parent.kind() == SyntaxKind::PAREN_EXPR {
+            receiver = parent;
+            continue;
+        }
+        let Some(call) = ast::MethodCall::cast(parent) else {
+            return false;
+        };
+        return call
+            .receiver()
+            .is_some_and(|expr| expr.syntax() == &receiver)
+            && call
+                .name_ref()
+                .is_some_and(|name| name.text() == "length" || name.text() == "isEmpty")
+            && call
+                .arg_list()
+                .is_some_and(|args| args.args().next().is_none());
+    }
+    false
+}
+
+// Removing a call from a statement-expression position must leave another
+// statement expression, not e.g. a name, literal or parenthesized expression.
+fn statement_expression_context(node: &SyntaxNode) -> bool {
+    node.parent().is_some_and(|parent| {
+        matches!(
+            parent.kind(),
+            SyntaxKind::EXPR_STMT | SyntaxKind::FOR_INIT | SyntaxKind::FOR_UPDATE
+        )
+    })
+}
+
+fn is_statement_expression(expr: &ast::Expr) -> bool {
+    matches!(
+        expr,
+        ast::Expr::AssignExpr(_)
+            | ast::Expr::PostfixExpr(_)
+            | ast::Expr::MethodCall(_)
+            | ast::Expr::NewExpr(_)
+    ) || matches!(expr, ast::Expr::UnaryExpr(unary) if
+            matches!(unary.op_token().map(|token| token.kind()), Some(SyntaxKind::PLUS_PLUS | SyntaxKind::MINUS_MINUS)))
+}
+
+// An otherwise redundant call can stop a string concatenation from becoming
+// a compile-time constant; removing it may change the concatenation's identity.
+fn folds_string_concat(db: &dyn Db, result: &InferenceResult, node: &SyntaxNode) -> bool {
+    let mut child = node.clone();
+    while let Some(parent) = child.parent() {
+        if matches!(
+            parent.kind(),
+            SyntaxKind::PAREN_EXPR | SyntaxKind::CAST_EXPR | SyntaxKind::CONDITIONAL_EXPR
+        ) {
+            child = parent;
+            continue;
+        }
+        let Some(binary) = ast::BinaryExpr::cast(parent) else {
+            return false;
+        };
+        if binary.op_kind() != Some(SyntaxKind::PLUS) {
+            return false;
+        }
+        let other = match (binary.lhs(), binary.rhs()) {
+            (Some(lhs), Some(rhs)) if lhs.syntax() == &child => rhs,
+            (Some(lhs), Some(rhs)) if rhs.syntax() == &child => lhs,
+            _ => return false,
+        };
+        return hir::expr_constant(db, result, other.syntax()).is_some();
+    }
+    false
+}
+
 fn redundant_to_string(
     db: &dyn Db,
     result: &InferenceResult,
     call: &ast::MethodCall,
     out: &mut Vec<RedundancyFix>,
 ) -> Option<()> {
-    if !is_to_string_call(call.syntax()) {
+    if !is_to_string_call(call.syntax()) || call.type_arg_list().is_some() {
         return None;
     }
     let receiver = call.receiver()?;
-    if matches!(receiver, ast::Expr::SuperExpr(_)) {
+    if matches!(receiver, ast::Expr::SuperExpr(_))
+        || (statement_expression_context(call.syntax()) && !is_statement_expression(&receiver))
+    {
         return None;
     }
     let receiver_ty = result.type_of(receiver.syntax().text_range())?;
     if !matches!(receiver_ty, Ty::Class(..) | Ty::TypeParam(_)) {
         return None;
     }
-    let redundant = if is_string(db, Some(receiver_ty)) {
-        true
+    let non_null = definitely_non_null(db, result, &receiver);
+    let safe_for_bulk = if is_string(db, Some(receiver_ty)) {
+        if hir::expr_constant(db, result, receiver.syntax()).is_some()
+            && folds_string_concat(db, result, call.syntax())
+        {
+            return None;
+        }
+        non_null
+            && (matches!(receiver, ast::Expr::NewExpr(_))
+                || string_value_only_consumer(call.syntax()))
     } else {
-        // `"a" + x.toString()`：另一边是 String（而且不是另一个要去掉的 `toString()`）
-        let parent = call.syntax().parent()?;
-        let binary = ast::BinaryExpr::cast(parent)?;
+        let binary = ast::BinaryExpr::cast(call.syntax().parent()?)?;
         if binary.op_kind() != Some(SyntaxKind::PLUS) {
             return None;
         }
@@ -203,14 +314,18 @@ fn redundant_to_string(
             (Some(l), Some(r)) if r.syntax() == call.syntax() => l,
             _ => return None,
         };
-        is_string(db, result.type_of(other.syntax().text_range()))
-            && !is_to_string_call(other.syntax())
+        if !is_string(db, result.type_of(other.syntax().text_range()))
+            || is_to_string_call(other.syntax())
+        {
+            return None;
+        }
+        // The individual action remains available; the automatic edit needs
+        // a non-null receiver and no evaluation side effects from the other side.
+        non_null && is_string_literal(&other)
     };
-    if !redundant {
-        return None;
-    }
     let range = call_suffix(call)?;
     out.push(RedundancyFix {
+        safe_for_bulk,
         diagnostic: Diagnostic {
             range,
             message: base_db::trs!("多余的 `toString()` 调用", "Unnecessary `toString()` call")
@@ -234,14 +349,14 @@ fn redundant_string_constructor(
     if new.body().is_some() || new.qualifier().is_some() {
         return None;
     }
-    // 字段初值里的 `new String()` 多半是靠对象身份区分的哨兵值
+    // Field initializers often deliberately use String identity as a sentinel.
     let field_initializer = new
         .syntax()
         .parent()
         .filter(|p| p.kind() == SyntaxKind::VARIABLE_DECLARATOR)
         .and_then(|p| p.parent())
         .is_some_and(|p| p.kind() == SyntaxKind::FIELD_DECL);
-    if field_initializer {
+    if field_initializer || has_comment(new.syntax(), new.syntax().text_range()) {
         return None;
     }
     let ast::Type::ClassType(ty) = new.ty()? else {
@@ -251,9 +366,24 @@ fn redundant_string_constructor(
         return None;
     }
     let mut args = new.arg_list()?.args();
-    let replacement = match (args.next(), args.next()) {
-        (None, _) => "\"\"".to_owned(),
+    let consumer = string_value_only_consumer(new.syntax());
+    let (replacement, safe_for_bulk) = match (args.next(), args.next()) {
+        (None, _) => {
+            if statement_expression_context(new.syntax())
+                || folds_string_concat(db, result, new.syntax())
+            {
+                return None;
+            }
+            ("\"\"".to_owned(), consumer)
+        }
         (Some(arg), None) if is_string(db, result.type_of(arg.syntax().text_range())) => {
+            if (statement_expression_context(new.syntax()) && !is_statement_expression(&arg))
+                || (hir::expr_constant(db, result, arg.syntax()).is_some()
+                    && folds_string_concat(db, result, new.syntax()))
+            {
+                return None;
+            }
+            let safe = consumer && definitely_non_null(db, result, &arg);
             let text = arg.syntax().text().to_string();
             let atomic = matches!(
                 arg.syntax().kind(),
@@ -274,17 +404,21 @@ fn redundant_string_constructor(
                         | SyntaxKind::ASSIGN_EXPR
                         | SyntaxKind::PAREN_EXPR
                         | SyntaxKind::EXPR_STMT
+                        | SyntaxKind::FOR_INIT
+                        | SyntaxKind::FOR_UPDATE
                 )
             });
-            if !atomic && loose_context {
+            let replacement = if !atomic && loose_context {
                 format!("({text})")
             } else {
                 text
-            }
+            };
+            (replacement, safe)
         }
         _ => return None,
     };
     out.push(RedundancyFix {
+        safe_for_bulk,
         diagnostic: Diagnostic {
             range: new.syntax().text_range(),
             message: base_db::trs!(

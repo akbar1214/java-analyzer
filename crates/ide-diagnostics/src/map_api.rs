@@ -107,6 +107,7 @@ fn get_or_default(
     }
     let default = cond.else_expr()?;
     out.push(RedundancyFix {
+        safe_for_bulk: true,
         diagnostic: diagnostic(condition.syntax().text_range(), "getOrDefault"),
         label: base_db::trs!("换成 `getOrDefault()`", "Replace with `getOrDefault()`"),
         edits: vec![(
@@ -173,6 +174,7 @@ fn put_if_absent(
         return None;
     }
     out.push(RedundancyFix {
+        safe_for_bulk: true,
         diagnostic: diagnostic(contains.syntax().text_range(), "putIfAbsent"),
         label: base_db::trs!("换成 `putIfAbsent()`", "Replace with `putIfAbsent()`"),
         edits: vec![(
@@ -274,6 +276,7 @@ fn compute_if_absent(
     let param = fresh_name(body)?;
     let init = declarator.initializer()?;
     out.push(RedundancyFix {
+        safe_for_bulk: true,
         diagnostic: diagnostic(check.syntax().text_range(), "computeIfAbsent"),
         label: base_db::trs!(
             "换成 `computeIfAbsent()`",

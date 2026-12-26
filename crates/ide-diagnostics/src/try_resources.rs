@@ -153,6 +153,7 @@ pub(crate) fn check(
         .trim_end()
         .to_owned();
     out.push(RedundancyFix {
+        safe_for_bulk: true,
         diagnostic: Diagnostic {
             range: try_kw.text_range(),
             message: base_db::trs!(

@@ -131,6 +131,7 @@ fn fix(
     edits: Vec<(TextRange, String)>,
 ) -> RedundancyFix {
     RedundancyFix {
+        safe_for_bulk: true,
         diagnostic: Diagnostic {
             range,
             message,

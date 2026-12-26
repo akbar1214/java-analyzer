@@ -1782,6 +1782,9 @@ pub(crate) fn fix_all(db: &dyn Db, file_id: base_db::FileId) -> Option<Assist> {
     let file = base_db::source_file(db, file_id)?;
     let mut groups: Vec<Vec<TextEdit>> = Vec::new();
     for fix in ide_diagnostics::redundancy_fixes(db, file) {
+        if !fix.safe_for_bulk {
+            continue;
+        }
         let excluded = matches!(
             fix.diagnostic.code,
             Code::MapApi
