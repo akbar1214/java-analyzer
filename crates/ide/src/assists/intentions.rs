@@ -1911,7 +1911,7 @@ fn case_head(labels: &[ast::SwitchLabel]) -> String {
 
 /// 每个分支的结果：给同一个变量赋值、返回，或者抛异常。
 enum Arm {
-    Assign { target: String, value: ast::Expr },
+    Assign { target: ast::Expr, value: ast::Expr },
     Return(ast::Expr),
     Throw(ast::Stmt),
 }
@@ -1938,12 +1938,57 @@ fn classify_arm(stmts: &[ast::Stmt]) -> Option<Arm> {
                 return None;
             }
             Some(Arm::Assign {
-                target: target.syntax().text().to_string(),
+                target,
                 value: assign.rhs()?,
             })
         }
         ast::Stmt::ReturnStmt(ret) => Some(Arm::Return(ret.expr()?)),
         ast::Stmt::ThrowStmt(_) => Some(Arm::Throw(stmt.clone())),
+        _ => None,
+    }
+}
+
+/// The assignment target is moved before evaluation of the switch selector.
+fn switch_assignment_binding(
+    ctx: &AssistCtx<'_>,
+    switch: &ast::SwitchStmt,
+    target: &ast::Expr,
+) -> Option<Definition> {
+    let def = match target {
+        ast::Expr::NameExpr(name) => ctx.sema.classify_name_ref(ctx.file, &name.name_ref()?)?,
+        ast::Expr::FieldAccess(access) => {
+            let receiver = access.receiver()?;
+            let stable = matches!(receiver, ast::Expr::ThisExpr(_) | ast::Expr::SuperExpr(_))
+                || match &receiver {
+                    ast::Expr::NameExpr(name) => name.name_ref(),
+                    ast::Expr::FieldAccess(access) => access.name_ref(),
+                    _ => None,
+                }
+                .is_some_and(|name| {
+                    matches!(
+                        ctx.sema.classify_name_ref(ctx.file, &name),
+                        Some(Definition::Class(_))
+                    )
+                });
+            if !stable {
+                return None;
+            }
+            ctx.sema.classify_name_ref(ctx.file, &access.name_ref()?)?
+        }
+        _ => return None,
+    };
+    match &def {
+        Definition::Field(_) => Some(def),
+        Definition::Local(_) => {
+            // A pattern variable declared by a case is not in scope at the
+            // rewritten assignment outside the switch.
+            let source = def.source(ctx.db)?;
+            (!switch
+                .syntax()
+                .text_range()
+                .contains_range(source.full_range))
+            .then_some(def)
+        }
         _ => None,
     }
 }
@@ -2018,14 +2063,18 @@ pub(super) fn switch_to_expression(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         return;
     }
     // 所有分支的形式一致
-    let mut target: Option<String> = None;
+    let mut target: Option<(String, Definition)> = None;
     let mut returns = false;
     let mut assigns = false;
     for (_, arm) in &groups {
         match arm {
             Arm::Assign { target: t, .. } => {
                 assigns = true;
-                if target.get_or_insert_with(|| t.clone()) != t {
+                let Some(binding) = switch_assignment_binding(ctx, &switch, t) else {
+                    return;
+                };
+                let candidate = (t.syntax().text().to_string(), binding);
+                if target.get_or_insert_with(|| candidate.clone()) != &candidate {
                     return;
                 }
             }
@@ -2071,7 +2120,9 @@ pub(super) fn switch_to_expression(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let edit = if returns {
         TextEdit::replace(switch_range, format!("return switch {selector} {body};"))
     } else {
-        let target = target.unwrap_or_default();
+        let Some((target, _binding)) = target else {
+            return;
+        };
         // 前面紧挨着 `T x;`：合并
         let previous = switch
             .syntax()
