@@ -1060,172 +1060,58 @@ pub(super) fn extract_constant(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
 // 删除未使用的形参
 // ---------------------------------------------------------------------------
 
-// Removing an argument also removes abrupt completion and implicit unboxing.
-// Reordering additionally needs a stable value unless both evaluations are
-// proven harmless. Keep common safe expressions eligible without guessing
-// whether an arbitrary object receiver is non-null or a class is initialized.
-fn harmless_field_read(
-    sema: &Semantics<'_>,
-    file: SourceFile,
-    field: hir::FieldId,
-    receiver: Option<ast::Expr>,
-    node: &SyntaxNode,
-    allow_mutable_field_reads: bool,
-) -> bool {
-    let Some(flags) = hir::field_flags(sema.db, field) else {
-        return false;
-    };
-    if flags.contains(hir::Modifiers::VOLATILE) {
-        return false;
-    }
-    let constant = flags.is_static() && hir::field_constant(sema.db, field).is_some();
-    let stable = flags.contains(hir::Modifiers::FINAL) || constant;
-    if !allow_mutable_field_reads && !stable {
-        return false;
-    }
-    if flags.is_static() {
-        // A nonconstant static access can trigger initialization of another
-        // class. A class's own code is already executing in that context.
-        if !constant && sema.enclosing_class(file, node) != Some(field.class) {
-            return false;
+// Parameter removal intentionally drops the unused argument, and moving
+// parameters can reorder reads. An exception on a read (array bounds, null
+// receiver, unboxing, division, cast, etc.) is not itself a side effect.
+// Reject actual writes/calls and the implicit operations which can run user
+// code or synchronize, without trying to prove that every read is total.
+fn has_argument_side_effects(sema: &Semantics<'_>, file: SourceFile, expr: &ast::Expr) -> bool {
+    expr.syntax().descendants().any(|node| {
+        if matches!(node.kind(), SyntaxKind::METHOD_CALL | SyntaxKind::NEW_EXPR)
+            || write_target(&node).is_some()
+        {
+            return true;
         }
-        return receiver.is_none_or(|receiver| match receiver {
-            ast::Expr::ThisExpr(_) | ast::Expr::SuperExpr(_) => true,
-            ast::Expr::NameExpr(name) => name
-                .name_ref()
-                .and_then(|r| sema.classify_name_ref(file, &r))
-                .is_some_and(|def| matches!(def, Definition::Class(_) | Definition::Local(_))),
-            _ => false,
-        });
-    }
-    // The implicit receiver, this and super cannot be null.
-    receiver
-        .is_none_or(|receiver| matches!(receiver, ast::Expr::ThisExpr(_) | ast::Expr::SuperExpr(_)))
-}
-
-fn discardable_argument(
-    sema: &Semantics<'_>,
-    file: SourceFile,
-    expr: &ast::Expr,
-    allow_mutable_field_reads: bool,
-) -> bool {
-    let harmless =
-        |expr: &ast::Expr| discardable_argument(sema, file, expr, allow_mutable_field_reads);
-    match expr {
-        ast::Expr::Literal(_) | ast::Expr::ThisExpr(_) => true,
-        ast::Expr::NameExpr(name) => name
-            .name_ref()
-            .and_then(|r| sema.classify_name_ref(file, &r))
-            .is_some_and(|def| match def {
-                Definition::Local(_) => true,
-                Definition::Field(field) => harmless_field_read(
-                    sema,
-                    file,
-                    field,
-                    None,
-                    expr.syntax(),
-                    allow_mutable_field_reads,
-                ),
-                _ => false,
-            }),
-        ast::Expr::FieldAccess(access) => access
-            .name_ref()
-            .and_then(|r| sema.classify_name_ref(file, &r))
-            .is_some_and(|def| match def {
-                Definition::Field(field) => access.receiver().is_some_and(|receiver| {
-                    harmless_field_read(
-                        sema,
-                        file,
-                        field,
-                        Some(receiver),
-                        expr.syntax(),
-                        allow_mutable_field_reads,
-                    )
-                }),
-                _ => false,
-            }),
-        ast::Expr::ParenExpr(paren) => paren.expr().is_some_and(|inner| harmless(&inner)),
-        ast::Expr::CastExpr(cast) => cast.expr().is_some_and(|inner| {
-            sema.type_of_expr(file, &inner)
-                .is_some_and(|ty| ty.is_primitive())
-                && sema
-                    .type_of_expr(file, expr)
-                    .is_some_and(|ty| ty.is_primitive())
-                && harmless(&inner)
-        }),
-        ast::Expr::ConditionalExpr(cond) => {
-            let (Some(condition), Some(yes), Some(no), Some(result_ty)) = (
-                cond.condition(),
-                cond.then_expr(),
-                cond.else_expr(),
-                sema.type_of_expr(file, expr),
-            ) else {
-                return false;
-            };
-            !result_ty.contains_unknown()
-                && sema.type_of_expr(file, &condition) == Some(Ty::BOOLEAN)
-                && [&yes, &no].iter().all(|branch| {
-                    sema.type_of_expr(file, branch).is_some_and(|ty| {
-                        !ty.contains_unknown() && ty.is_primitive() == result_ty.is_primitive()
-                    }) && harmless(branch)
-                })
-                && harmless(&condition)
-        }
-        ast::Expr::BinaryExpr(binary) => {
-            let (Some(lhs), Some(rhs), Some(op)) = (binary.lhs(), binary.rhs(), binary.op_kind())
-            else {
-                return false;
-            };
-            let (Some(left), Some(right)) =
-                (sema.type_of_expr(file, &lhs), sema.type_of_expr(file, &rhs))
-            else {
-                return false;
-            };
-            let total = match (left, right) {
-                (Ty::Primitive(left), Ty::Primitive(right)) => {
-                    !matches!(op, SyntaxKind::SLASH | SyntaxKind::PERCENT)
-                        || matches!(left, PrimitiveType::Float | PrimitiveType::Double)
-                        || matches!(right, PrimitiveType::Float | PrimitiveType::Double)
-                        || sema
-                            .body_of(file, rhs.syntax())
-                            .and_then(|body| {
-                                hir::expr_constant(sema.db, &sema.infer(body), rhs.syntax())
-                            })
-                            .is_some_and(|constant| match constant {
-                                hir::Constant::Int(n) => n != 0,
-                                hir::Constant::Long(n) => n != 0,
-                                hir::Constant::Char(n) => n != 0,
-                                _ => false,
-                            })
+        if let Some(name) = ast::NameRef::cast(node.clone()) {
+            if let Some(Definition::Field(field)) = sema.classify_name_ref(file, &name) {
+                let Some(flags) = hir::field_flags(sema.db, field) else {
+                    return true;
+                };
+                if flags.contains(hir::Modifiers::VOLATILE) {
+                    return true;
                 }
-                (left, right) => {
-                    !left.contains_unknown()
-                        && !right.contains_unknown()
-                        && left.is_reference()
-                        && right.is_reference()
-                        && matches!(op, SyntaxKind::EQ_EQ | SyntaxKind::NEQ)
+                // A nonconstant static read can trigger another class's
+                // initialization, including its arbitrary user code.
+                if flags.is_static()
+                    && sema.enclosing_class(file, &node) != Some(field.class)
+                    && hir::field_constant(sema.db, field).is_none()
+                {
+                    return true;
                 }
-            };
-            total && harmless(&lhs) && harmless(&rhs)
+            }
         }
-        _ => false,
-    }
-}
-
-fn discardable_invocation_argument(
-    sema: &Semantics<'_>,
-    file: SourceFile,
-    expr: &ast::Expr,
-    formal: &hir::TypeRef,
-    allow_mutable_field_reads: bool,
-) -> bool {
-    sema.type_of_expr(file, expr).is_some_and(|actual| {
-        !actual.contains_unknown()
-            && !matches!(formal, hir::TypeRef::Error)
-            && (!matches!(formal, hir::TypeRef::Primitive(_)) || actual.is_primitive())
-            && (allow_mutable_field_reads
-                || matches!(formal, hir::TypeRef::Primitive(_)) == actual.is_primitive())
-            && discardable_argument(sema, file, expr, allow_mutable_field_reads)
+        if let Some(binary) = ast::BinaryExpr::cast(node.clone()) {
+            if binary.op_kind() == Some(SyntaxKind::PLUS)
+                && matches!(
+                    sema.type_of_expr(file, &ast::Expr::BinaryExpr(binary.clone())),
+                    Some(Ty::Class(class, _)) if class.binary_name(sema.db) == "java/lang/String"
+                )
+            {
+                // String concatenation on an arbitrary object implicitly
+                // invokes its overridable toString(). Primitive values,
+                // String, null and the final primitive wrappers are safe.
+                return [binary.lhs(), binary.rhs()].into_iter().any(|operand| {
+                    let Some(ty) = operand.and_then(|expr| sema.type_of_expr(file, &expr)) else {
+                        return true;
+                    };
+                    !ty.is_primitive()
+                        && !matches!(&ty, Ty::Null | Ty::Array(_))
+                        && !matches!(&ty, Ty::Class(class, _) if class.binary_name(sema.db) == "java/lang/String")
+                        && ty.unboxed(sema.db).is_none()
+                });
+            }
+        }
+        false
     })
 }
 
@@ -1296,9 +1182,6 @@ pub(super) fn remove_unused_parameter(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>
     else {
         return;
     };
-    let Some(removed_param) = method_data.params.get(idx) else {
-        return;
-    };
     let new_arity = param_ranges.len() - 1;
     // A same-named overload at the new arity can collide with the rewritten
     // declaration or capture an existing call, including a varargs call.
@@ -1337,10 +1220,8 @@ pub(super) fn remove_unused_parameter(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>
         if args.len() != param_ranges.len() {
             return;
         }
-        // Dropping an otherwise pure expression may still remove an
-        // exception from argument evaluation or invocation conversion.
-        let arg = &args[idx];
-        if !discardable_invocation_argument(&ctx.sema, file, arg, &removed_param.ty, true) {
+        // Keep ordinary reads available even if they could throw.
+        if has_argument_side_effects(&ctx.sema, file, &args[idx]) {
             return;
         }
         let arg_ranges: Vec<TextRange> = args.iter().map(|a| a.syntax().text_range()).collect();
@@ -2105,27 +1986,8 @@ pub(super) fn move_parameter(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
                 .unwrap_or_default();
             // 方法引用、实参个数对不上的调用：不能安全地改。交换会改变求值顺序，实参必须没有副作用
             if args.len() != params.len()
-                || !is_pure_argument(&args[first])
-                || !is_pure_argument(&args[second])
-            {
-                ok = false;
-                break;
-            }
-            let harmless = |index: usize, allow_mutable_field_reads| {
-                discardable_invocation_argument(
-                    &ctx.sema,
-                    file,
-                    &args[index],
-                    &method_data.params[index].ty,
-                    allow_mutable_field_reads,
-                )
-            };
-            // Two potentially throwing evaluations must not swap. Two
-            // total evaluations can commute, or one stable harmless value
-            // can move across the other without observing an intervening write.
-            if !(harmless(first, false)
-                || harmless(second, false)
-                || (harmless(first, true) && harmless(second, true)))
+                || has_argument_side_effects(&ctx.sema, file, &args[first])
+                || has_argument_side_effects(&ctx.sema, file, &args[second])
             {
                 ok = false;
                 break;
