@@ -394,6 +394,79 @@ fn single_statement(stmt: &ast::Stmt) -> Option<ast::Stmt> {
     }
 }
 
+/// The conditional operator may promote differing numeric or boxed operands
+/// before the surrounding assignment/return conversion (JLS 15.25). Preserve
+/// those conversions by requiring equal known types or ordinary reference
+/// operands, including null with a non-unboxable reference.
+fn conditional_branches_safe(ctx: &AssistCtx<'_>, a: &ast::Expr, b: &ast::Expr) -> bool {
+    let (Some(a), Some(b)) = (
+        ctx.sema.type_of_expr(ctx.file, a),
+        ctx.sema.type_of_expr(ctx.file, b),
+    ) else {
+        return false;
+    };
+    if a.contains_unknown()
+        || b.contains_unknown()
+        || matches!(a, Ty::Void)
+        || matches!(b, Ty::Void)
+    {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    let ordinary_reference =
+        |ty: &Ty| matches!(ty, Ty::Class(..) | Ty::Array(_)) && ty.unboxed(ctx.db).is_none();
+    (ordinary_reference(&a) && ordinary_reference(&b))
+        || (matches!(a, Ty::Null) && ordinary_reference(&b))
+        || (ordinary_reference(&a) && matches!(b, Ty::Null))
+}
+
+/// Moving a conditional across the LHS of an assignment must not change
+/// receiver/index evaluation, or when a compound assignment reads its value.
+/// Also return the resolved binding, so identical branch text cannot hide
+/// different fields or locals (for example a pattern variable shadowing a field).
+fn conditional_assignment_target(
+    ctx: &AssistCtx<'_>,
+    lhs: &ast::Expr,
+    op: SyntaxKind,
+    condition: &ast::Expr,
+) -> Option<Definition> {
+    match lhs {
+        ast::Expr::ParenExpr(paren) => {
+            conditional_assignment_target(ctx, &paren.expr()?, op, condition)
+        }
+        ast::Expr::NameExpr(name) => {
+            let def = ctx.sema.classify_name_ref(ctx.file, &name.name_ref()?)?;
+            match &def {
+                Definition::Local(_) if op == SyntaxKind::EQ || cannot_fail(ctx, condition) => {
+                    Some(def)
+                }
+                Definition::Field(_) if op == SyntaxKind::EQ => Some(def),
+                _ => None,
+            }
+        }
+        ast::Expr::FieldAccess(access) if op == SyntaxKind::EQ => {
+            let receiver = access.receiver()?;
+            let stable = matches!(receiver, ast::Expr::ThisExpr(_) | ast::Expr::SuperExpr(_))
+                || match &receiver {
+                    ast::Expr::NameExpr(name) => name.name_ref(),
+                    ast::Expr::FieldAccess(access) => access.name_ref(),
+                    _ => None,
+                }
+                .is_some_and(|name| {
+                    matches!(
+                        ctx.sema.classify_name_ref(ctx.file, &name),
+                        Some(Definition::Class(_))
+                    )
+                });
+            let def = ctx.sema.classify_name_ref(ctx.file, &access.name_ref()?)?;
+            (stable && matches!(def, Definition::Field(_))).then_some(def)
+        }
+        _ => None,
+    }
+}
+
 /// `return c ? a : b;` / `x = c ? a : b;` / `T x = c ? a : b;` 改成 if / else。
 pub(super) fn ternary_to_if(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some(token) = cursor_token(ctx) else {
@@ -435,6 +508,9 @@ pub(super) fn ternary_to_if(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let (Some(c), Some(a), Some(b)) = (cond.condition(), cond.then_expr(), cond.else_expr()) else {
         return;
     };
+    if !conditional_branches_safe(ctx, &a, &b) {
+        return;
+    }
     let parent = cond.syntax().parent();
     let Some(parent) = parent else {
         return;
@@ -462,6 +538,9 @@ pub(super) fn ternary_to_if(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
                 return;
             };
             if assign.rhs().map(|r| r.syntax().clone()) != Some(cond.syntax().clone()) {
+                return;
+            }
+            if conditional_assignment_target(ctx, &lhs, op.kind(), &c).is_none() {
                 return;
             }
             indent = ctx.indent_at(stmt.text_range().start());
@@ -493,8 +572,18 @@ pub(super) fn ternary_to_if(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
                 return;
             }
             indent = ctx.indent_at(decl.syntax().text_range().start());
+            let Some(eq) = declarator
+                .syntax()
+                .children_with_tokens()
+                .filter_map(|element| element.into_token())
+                .find(|token| token.kind() == SyntaxKind::EQ)
+            else {
+                return;
+            };
+            // Retain post-name array dimensions and any annotations/comments.
             let head = ctx.text[usize::from(decl.syntax().text_range().start())
-                ..usize::from(name.syntax().text_range().end())]
+                ..usize::from(eq.text_range().start())]
+                .trim_end_matches([' ', '\t'])
                 .to_owned();
             let name = name.text().to_string();
             (
@@ -554,6 +643,9 @@ pub(super) fn if_to_ternary(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             let (Some(a), Some(b)) = (a.expr(), b.expr()) else {
                 return;
             };
+            if !conditional_branches_safe(ctx, &a, &b) {
+                return;
+            }
             format!("return {cond_text} ? {} : {};", wrap(&a), wrap(&b))
         }
         (ast::Stmt::ExprStmt(a), ast::Stmt::ExprStmt(b)) => {
@@ -572,7 +664,16 @@ pub(super) fn if_to_ternary(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             ) else {
                 return;
             };
-            if la.syntax().text() != lb.syntax().text() || oa.text() != ob.text() {
+            if la.syntax().text() != lb.syntax().text()
+                || oa.text() != ob.text()
+                || !conditional_branches_safe(ctx, &ra, &rb)
+            {
+                return;
+            }
+            let Some(target) = conditional_assignment_target(ctx, &la, oa.kind(), &c) else {
+                return;
+            };
+            if conditional_assignment_target(ctx, &lb, ob.kind(), &c) != Some(target) {
                 return;
             }
             format!(
