@@ -3713,31 +3713,37 @@ fn assist_extract_constant_replace_all_skips_shadowed_name() {
 
 #[test]
 fn assist_introduce_parameter_preserves_argument_evaluation_order() {
-    let cases = [
-        "class Main { static int value = 1; static int mutate() { value = 7; return 0; } private static int f(int a, int b) { return a + 1; } int call() { return f(value, mutate()); } }",
+    for source in [
         "class Main { private static int f(int a, int b) { return a + 1; } int call() { int x = 1; return f(x, x++); } }",
         "class Main { private static int f(int a, int b) { return a + 1; } int call() { int x = 1; return f(x, (x)++); } }",
-        "class Main { static int[] values = {1}; static int mutate() { values[0] = 7; return 0; } private static int f(int a, int b) { return a + 1; } int call() { return f(values[0], mutate()); } }",
-    ];
-    for source in cases {
-        assert!(
-            assist_on_selection(source, "a + 1", "introduce_parameter").is_none(),
-            "{source}"
-        );
+        "class Main { private static int f(int a, int b) { return a + 1; } int call() { int x = 1; return f(x, x = 7); } }",
+        "class Main { private static int f(int a, int b) { return a + 1; } static int g(int n) { return n; } int call() { int x = 1; return f(x, g(++x)); } }",
+        "class Main { static int value = 1; private static int f(int a, int b) { return a + 1; } int call() { return f(value, Main.value++); } }",
+        "class Main { int value = 1; private int f(int a, int b) { return a + 1; } int call() { return f(value, this.value = 7); } }",
+        "class Main { int value = 1; private static int f(int a, int b) { return a + 1; } int call(Main box) { return f(box.value, ++box.value); } }",
+        "class Main { static int[] values = {1}; private static int f(int a, int b) { return a + 1; } int call() { return f(values[0], values[0]++); } }",
+    ] {
+        assert!(assist_on_selection(source, "a + 1", "introduce_parameter").is_none(), "{source}");
     }
+}
 
-    // An unrelated local write or a method call cannot change a captured
-    // primitive local variable. These remain safe to duplicate.
-    let cases = [
+#[test]
+fn assist_introduce_parameter_keeps_opaque_calls_and_unrelated_writes_available() {
+    // Introducing a parameter intentionally substitutes arguments. Unknown
+    // effects of later calls or allocations should not hide the assist.
+    for source in [
+        "class Main { static int value = 1; static int mutate() { value = 7; return 0; } private static int f(int a, int b) { return a + 1; } int call() { return f(value, mutate()); } }",
+        "class Main { static int[] values = {1}; static int mutate() { values[0] = 7; return 0; } private static int f(int a, int b) { return a + 1; } int call() { return f(values[0], mutate()); } }",
         "class Main { static int count; static int mutate() { return ++count; } private static int f(int a, int b) { return a + 1; } int call() { int x = 1; return f(x, mutate()); } }",
-        "class Main { private static int f(int a, int b) { return a + 1; } int call() { int x = 1; int y = 0; return f(x, y++); } }",
+        "import java.util.List; class Main { int title=1; private int render(int a, int b) { return a + 1; } int call(List<String> items) { return render(title, items.size()); } }",
+        "import java.util.Date; class Main { int name=1; private int save(int a, Date b) { return a + 1; } int call() { return save(name, new Date()); } }",
+        "class Main { private static int f(int a, int b) { return a + 1; } int call() { int x = 1; int y=0; return f(x, y++); } }",
+        "class Main { static int value = 1; static int other; private static int f(int a, int b) { return a + 1; } int call() { return f(value, other++); } }",
+        "class Main { int value = 1; private static int f(int a, int b) { return a + 1; } int call(Main x, Main y) { return f(x.value, y.value++); } }",
+        "class Main { static int value = 1; private static int f(int a, Runnable b) { return a + 1; } int call() { return f(value, () -> value++); } }",
         "class Main { static int value = 1; private static int f(int a, int b) { return a + 1; } int call() { return f(value, 0); } }",
-    ];
-    for source in cases {
-        assert!(
-            assist_on_selection(source, "a + 1", "introduce_parameter").is_some(),
-            "{source}"
-        );
+    ] {
+        assert!(assist_on_selection(source, "a + 1", "introduce_parameter").is_some(), "{source}");
     }
 }
 
