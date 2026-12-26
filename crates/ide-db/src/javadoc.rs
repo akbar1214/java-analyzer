@@ -344,6 +344,146 @@ fn render_html(text: &str) -> String {
     decode_html_entities(&out)
 }
 
+// Recognize an HTML tag with a quoted attribute value, without treating an
+// arbitrary '<' in prose as a tag. The returned end includes '>'.
+fn preformatted_html_tag(text: &str) -> Option<(&str, usize)> {
+    let after = text.strip_prefix('<')?;
+    let name_start = usize::from(after.starts_with('/'));
+    let name = after[name_start..]
+        .split(|c: char| c.is_whitespace() || c == '/' || c == '>')
+        .next()?;
+    if !name.starts_with(|c: char| c.is_ascii_alphabetic())
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | ':'))
+    {
+        return None;
+    }
+    let name = &after[..name_start + name.len()];
+    let mut quote = None;
+    for (i, c) in after.char_indices().skip(name.len()) {
+        match (quote, c) {
+            (Some(q), c) if q == c => quote = None,
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '>') => return Some((name, i + 2)),
+            (None, '<') => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+// Render only pre blocks composed of text, inline literals and optional
+// code/tt markup. Other HTML falls back to the existing renderer.
+fn preformatted_body(mut text: &str) -> Option<(String, usize)> {
+    let original_len = text.len();
+    let mut code = String::new();
+    while let Some(start) = text.find(['<', '{']) {
+        code.push_str(&decode_html_entities(&text[..start]));
+        text = &text[start..];
+        if let Some(after) = text.strip_prefix("{@") {
+            let end = inline_tag_end(after)?;
+            let inner = &after[..end];
+            let delimiter = inner.find(char::is_whitespace).unwrap_or(inner.len());
+            if !matches!(&inner[..delimiter], "code" | "literal") {
+                return None;
+            }
+            // Javadoc consumes one separating space, not the code's indentation.
+            let content = &inner[delimiter..];
+            code.push_str(content.strip_prefix([' ', '\t']).unwrap_or(content));
+            text = &after[end + 1..];
+        } else if text.starts_with('{') {
+            code.push('{');
+            text = &text[1..];
+        } else if let Some((name, end)) = preformatted_html_tag(text) {
+            if name.eq_ignore_ascii_case("/pre") {
+                return Some((code, original_len - text.len() + end));
+            }
+            if !["code", "/code", "tt", "/tt"]
+                .iter()
+                .any(|tag| name.eq_ignore_ascii_case(tag))
+            {
+                return None;
+            }
+            text = &text[end..];
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+fn render_preformatted_blocks(text: &str, render_prose: impl Fn(&str) -> String) -> String {
+    // Most Javadocs contain no HTML pre block at all.
+    if !text
+        .as_bytes()
+        .windows(4)
+        .any(|w| w.eq_ignore_ascii_case(b"<pre"))
+    {
+        return render_prose(text);
+    }
+    let mut out = String::new();
+    let mut rest = text;
+    let mut scan = 0;
+    let append = |out: &mut String, chunk: &str| {
+        if !chunk.is_empty() {
+            if !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            out.push_str(chunk);
+        }
+    };
+    while let Some(offset) = rest[scan..].find(['<', '{']) {
+        let start = scan + offset;
+        let tail = &rest[start..];
+        if let Some(after) = tail.strip_prefix("{@") {
+            // Literal '<pre>' text inside an inline tag is not an HTML block.
+            let Some(end) = inline_tag_end(after) else {
+                break;
+            };
+            scan = start + end + 3;
+        } else if let Some(comment) = tail.strip_prefix("<!--") {
+            let Some(end) = comment.find("-->") else {
+                break;
+            };
+            scan = start + 4 + end + 3;
+        } else if let Some((name, end)) = preformatted_html_tag(tail) {
+            if name.eq_ignore_ascii_case("pre") {
+                if let Some((code, consumed)) = preformatted_body(&tail[end..]) {
+                    append(&mut out, &render_prose(&rest[..start]));
+                    let fence_len = code
+                        .as_bytes()
+                        .split(|&b| b != b'`')
+                        .map(<[u8]>::len)
+                        .max()
+                        .unwrap_or(0)
+                        .saturating_add(1)
+                        .max(3);
+                    let fence = "`".repeat(fence_len);
+                    let code = code.strip_prefix('\n').unwrap_or(&code);
+                    let mut block = format!("{fence}java\n{code}");
+                    if !block.ends_with('\n') {
+                        block.push('\n');
+                    }
+                    block.push_str(&fence);
+                    append(&mut out, &block);
+                    rest = &tail[end + consumed..];
+                    scan = 0;
+                    continue;
+                }
+            }
+            scan = start + end;
+        } else {
+            scan = start + 1;
+        }
+    }
+    if out.is_empty() {
+        return render_prose(text);
+    }
+    append(&mut out, &render_prose(rest));
+    out
+}
+
 /// 把一段 Javadoc 注释（含 `/** */` 或 `///`）转成 Markdown。
 pub fn javadoc_to_markdown(raw: &str) -> String {
     let (_, description, sections) = javadoc_parts(raw, "");
@@ -424,6 +564,13 @@ fn javadoc_parts(raw: &str, inherit_doc: &str) -> (bool, String, String) {
             render_html(&render_inline_tags(text, inherit_doc))
         };
         rendered.trim().to_owned()
+    };
+    let render = |text: &str, inherit_doc: &str| {
+        if is_markdown {
+            render(text, inherit_doc)
+        } else {
+            render_preformatted_blocks(text, |chunk| render(chunk, inherit_doc))
+        }
     };
     let missing = description.trim().is_empty();
     let description = render(&description, inherit_doc);
@@ -618,6 +765,16 @@ mod tests {
             md,
             "````java\nList<String> s = null;\nString ticks = \"```\";\nString literal = \"&lt;\";\n````\n\n```java\nraw < \"&lt;\" &lt;\n```"
         );
+        // Unsupported and non-HTML pre text is left to the ordinary renderer.
+        for prose in [
+            "{@code <pre>{@code x}</pre>}",
+            "<a title='<pre>{@code x}</pre>'>text</a>",
+            "<!-- <pre>{@code x}</pre> -->",
+            "<pre><b>unsupported markup</b></pre>",
+            "<pre>{@code unclosed",
+        ] {
+            assert_eq!(render_preformatted_blocks(prose, str::to_owned), prose);
+        }
         // Markdown documentation is not interpreted as classic Javadoc HTML.
         assert_eq!(
             javadoc_to_markdown("/// <pre>{`x`}</pre>"),
