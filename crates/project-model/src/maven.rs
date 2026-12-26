@@ -2653,6 +2653,10 @@ impl Resolver {
         pending: &Pending,
         queue: &mut VecDeque<Pending>,
     ) {
+        // Maven's WAR/EAR/RAR artifact handlers include their dependencies.
+        if bundled_artifact(pending.dep.kind.as_deref().unwrap_or("jar")) {
+            return;
+        }
         let pom_path = self.pom_for(coord, version);
         let role = if self.reactor.contains_key(coord) {
             PomRole::Module
@@ -2807,7 +2811,7 @@ impl Resolver {
             let key = (
                 coord.group.clone(),
                 coord.artifact.clone(),
-                if kind == "pom" { "pom" } else { "jar" },
+                artifact_extension(kind),
                 pending
                     .dep
                     .classifier
@@ -2865,6 +2869,11 @@ impl Resolver {
                 continue;
             } else if let Some(pom) = self.reactor.get(&coord).cloned() {
                 // `<type>test-jar</type>` 和 `<classifier>tests</classifier>` 都是测试代码的 jar
+                if bundled_artifact(kind) {
+                    // Packaged applications have neither a classpath entry nor
+                    // transitive dependencies to enqueue, so they need no Seen entry.
+                    continue;
+                }
                 let test_jar =
                     kind == "test-jar" || pending.dep.classifier.as_deref() == Some("tests");
                 result.push(ResolvedDep::Module {
@@ -2952,11 +2961,23 @@ impl Resolver {
 
 /// 依赖类型对应的文件扩展名。只有 POM 和已知的非 jar 归档类型按类型名取扩展名，
 /// 未知类型（如 `hk2-jar`、`bundle`）照旧按 `jar`。只有 `jar` 进类路径。
-fn artifact_extension(kind: &str) -> &str {
+fn artifact_extension(kind: &str) -> &'static str {
     match kind {
-        "pom" | "war" | "ear" | "rar" | "zip" | "tar.gz" | "tgz" | "aar" => kind,
+        "pom" => "pom",
+        "war" => "war",
+        "ear" => "ear",
+        "rar" => "rar",
+        "zip" => "zip",
+        "tar.gz" => "tar.gz",
+        "tgz" => "tgz",
+        "aar" => "aar",
         _ => "jar",
     }
+}
+
+// Built-in Maven artifact handlers with includesDependencies=true and addedToClasspath=false.
+fn bundled_artifact(kind: &str) -> bool {
+    matches!(kind, "war" | "ear" | "rar")
 }
 
 /// 依赖在本地仓库里的文件名去掉 `{artifact}-{version}` 之后的部分：`.pom`、`.jar`、`-tests.jar`、`.war`、`.zip`……
@@ -4252,7 +4273,7 @@ fn import_once(
                     let Some(&id) = module_index.get(module_pom.as_path()) else {
                         continue;
                     };
-                    if Some(id) == this {
+                    if Some(id) == this || bundled_artifact(&dep.kind) {
                         continue;
                     }
                     if dep.kind == "test-jar" || dep.classifier.as_deref() == Some("tests") {
