@@ -223,6 +223,151 @@ fn append_to_list(list: &SyntaxNode, has_items: bool, text: &str) -> Option<Text
     Some(TextEdit::insert(close.text_range().start(), insert))
 }
 
+// Identify a field by its resolved declaration and, for instance fields, a
+// definite local receiver. Unknown aliases are not evidence of a conflict.
+fn definite_field(
+    ctx: &AssistCtx<'_>,
+    mut expr: ast::Expr,
+) -> Option<(hir::FieldId, Option<hir::LocalDef>)> {
+    while let ast::Expr::ParenExpr(paren) = expr {
+        expr = paren.expr()?;
+    }
+    let (name, receiver) = match expr {
+        ast::Expr::NameExpr(name) => (name.name_ref()?, None),
+        ast::Expr::FieldAccess(field) => (field.name_ref()?, field.receiver()),
+        _ => return None,
+    };
+    let Definition::Field(field) = ctx.sema.classify_name_ref(ctx.file, &name)? else {
+        return None;
+    };
+    let flags = hir::field_flags(ctx.db, field)?;
+    if flags.is_static() {
+        return Some((field, None));
+    }
+    let mut receiver = receiver?;
+    while let ast::Expr::ParenExpr(paren) = receiver {
+        receiver = paren.expr()?;
+    }
+    let ast::Expr::NameExpr(receiver) = receiver else {
+        return None;
+    };
+    let Definition::Local(local) = ctx
+        .sema
+        .classify_name_ref(ctx.file, &receiver.name_ref()?)?
+    else {
+        return None;
+    };
+    Some((field, Some(local)))
+}
+
+fn crosses_exception_or_lock_boundary(node: &SyntaxNode, block: &SyntaxNode) -> bool {
+    node.ancestors()
+        .skip(1)
+        .take_while(|n| n != block)
+        .any(|n| {
+            matches!(
+                n.kind(),
+                SyntaxKind::TRY_STMT
+                    | SyntaxKind::CATCH_CLAUSE
+                    | SyntaxKind::FINALLY_CLAUSE
+                    | SyntaxKind::SYNCHRONIZED_STMT
+            )
+        })
+}
+
+// Introducing a parameter deliberately changes evaluation placement. Do not
+// guess about opaque calls: only suppress explicit conditional writes or a
+// direct read moved before a proven preceding write to the same field.
+fn evaluated_at_entry(ctx: &AssistCtx<'_>, expr: &ast::Expr, method: &ast::MethodDecl) -> bool {
+    let Some(body) = method.body() else {
+        return false;
+    };
+    let body = body.syntax();
+    let selected = expr.syntax().text_range();
+    let explicit_write = expr
+        .syntax()
+        .descendants()
+        .any(|node| super::refactor::write_target(&node).is_some());
+    if explicit_write {
+        if !super::hoistable(expr.syntax(), body)
+            || crosses_exception_or_lock_boundary(expr.syntax(), body)
+        {
+            return false;
+        }
+        // An earlier return/throw may skip an otherwise unconditional write;
+        // returns in a nested lambda or class are unrelated.
+        if body
+            .descendants()
+            .filter(|node| node.text_range().end() <= selected.start())
+            .any(|node| {
+                matches!(
+                    node.kind(),
+                    SyntaxKind::RETURN_STMT | SyntaxKind::THROW_STMT
+                ) && !node.ancestors().skip(1).take_while(|n| n != body).any(|n| {
+                    matches!(
+                        n.kind(),
+                        SyntaxKind::LAMBDA_EXPR | SyntaxKind::METHOD_DECL | SyntaxKind::CLASS_BODY
+                    )
+                })
+            })
+        {
+            return false;
+        }
+    }
+
+    let reads: rustc_hash::FxHashSet<_> = expr
+        .syntax()
+        .descendants()
+        .filter_map(ast::Expr::cast)
+        .filter_map(|read| definite_field(ctx, read))
+        .collect();
+    let writes: rustc_hash::FxHashSet<_> = expr
+        .syntax()
+        .descendants()
+        .filter_map(|node| super::refactor::write_target(&node).flatten())
+        .filter_map(|target| definite_field(ctx, target))
+        .collect();
+    if reads.is_empty() && writes.is_empty() {
+        return true;
+    }
+    for node in body
+        .descendants()
+        .filter(|node| node.text_range().end() <= selected.start())
+    {
+        let prior_write = super::refactor::write_target(&node)
+            .flatten()
+            .and_then(|target| definite_field(ctx, target))
+            .is_some_and(|field| reads.contains(&field) || writes.contains(&field));
+        let prior_read = !writes.is_empty()
+            && ast::Expr::cast(node.clone())
+                .and_then(|read| definite_field(ctx, read))
+                .is_some_and(|field| writes.contains(&field));
+        if !prior_write && !prior_read {
+            continue;
+        }
+        // Only an access that is unconditional in a block shared by the
+        // selection can prove the dependency. A write in another arm,
+        // a nested lambda/class, or a caught path is not such evidence.
+        let Some(block) = expr.syntax().ancestors().find(|ancestor| {
+            ancestor.kind() == SyntaxKind::BLOCK
+                && ancestor.text_range().contains_range(node.text_range())
+        }) else {
+            continue;
+        };
+        if super::hoistable(&node, &block)
+            && !crosses_exception_or_lock_boundary(&node, &block)
+            && !node
+                .ancestors()
+                .skip(1)
+                .take_while(|n| n != &block)
+                .any(|n| matches!(n.kind(), SyntaxKind::METHOD_DECL | SyntaxKind::CLASS_BODY))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 pub(super) fn introduce_parameter(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let db = ctx.db;
     let Some(selection) = trimmed_selection(ctx) else {
@@ -289,6 +434,21 @@ pub(super) fn introduce_parameter(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     }
     let params: Vec<ast::Param> = param_list.params().collect();
     if params.iter().any(|p| p.is_varargs()) {
+        return;
+    }
+    // Changing the arity must not collide with an existing overload or redirect
+    // the newly rewritten call sites. Avoid guessing among overlapping arities.
+    let new_arity = params.len() + 1;
+    if data.methods.iter().enumerate().any(|(idx, other)| {
+        idx != method.idx as usize
+            && !other.is_constructor
+            && other.name == method_data.name
+            && (other.params.len() == new_arity
+                || (other.is_varargs() && other.params.len().saturating_sub(1) <= new_arity))
+    }) {
+        return;
+    }
+    if !evaluated_at_entry(ctx, &expr, &method_decl) {
         return;
     }
     let param_decls: Vec<TextRange> = params.iter().map(|p| p.syntax().text_range()).collect();
