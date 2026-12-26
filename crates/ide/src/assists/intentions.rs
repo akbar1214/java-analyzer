@@ -1809,7 +1809,17 @@ pub(super) fn remove_redundant_else(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) 
             let lines: Vec<&str> = inner.lines().collect();
             let first = lines.iter().position(|l| !l.trim().is_empty());
             let last = lines.iter().rposition(|l| !l.trim().is_empty());
+            // Retain a standalone block when flattening would extend a local
+            // type's scope, or when statements start on the opening-brace
+            // line and continue below it. Removing just else preserves every
+            // statement and the original lexical scope and indentation.
+            let keep_block = else_block
+                .syntax()
+                .children()
+                .any(|node| ast::TypeDecl::cast(node).is_some())
+                || matches!((first, last), (Some(0), Some(last)) if last > 0);
             match (first, last) {
+                _ if keep_block => format!("\n{indent}{text}"),
                 (Some(first), Some(last)) if lines.len() > 1 && first > 0 => lines[first..=last]
                     .iter()
                     .map(|l| format!("\n{}", dedent_line(l.trim_end())))

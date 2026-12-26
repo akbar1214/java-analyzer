@@ -3275,6 +3275,24 @@ fn assist_flip_binary_requires_operands_that_can_swap() {
 }
 
 #[test]
+fn remove_redundant_else_preserves_mixed_layout_and_local_type_scope() {
+    let fx = fixture("class C { int f(boolean b){int value=0;if(b)return -1;e$0lse {value+=1;\n    value+=2;\n}return value;} }");
+    let text = assist(&fx, "remove_redundant_else").unwrap();
+    assert!(
+        text.contains("return -1;\n{value+=1;\n    value+=2;\n}"),
+        "{text}"
+    );
+    assert!(!text.contains("else"), "{text}");
+    let fx = fixture("class C { static class Kind {} int f(boolean b){if(b)return -1; e$0lse {\n    class Kind {}\n}\nreturn new Kind().hashCode();} }");
+    let text = assist(&fx, "remove_redundant_else").unwrap();
+    assert!(
+        text.contains("return -1;\n{\n    class Kind {}\n}\nreturn new Kind()"),
+        "{text}"
+    );
+    assert!(!text.contains("else"), "{text}");
+}
+
+#[test]
 fn assist_remove_redundant_else_rejects_name_clashes() {
     for body in [
         // else 里的变量和外层的局部变量同名
