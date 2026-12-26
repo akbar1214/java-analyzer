@@ -1658,6 +1658,60 @@ fn innermost_instance_available(node: &SyntaxNode) -> bool {
     true
 }
 
+/// An ordinary local or parameter may be captured by an inner class or lambda,
+/// but not through a static member/class declared between its lexical
+/// declaration and the reference. Stop before checking the common ancestor:
+/// a static method's own parameters and locals are still available.
+fn static_capture_barrier(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    name: &SyntaxNode,
+    declaration: TextRange,
+) -> bool {
+    let mut barrier = false;
+    for ancestor in name.ancestors().skip(1) {
+        if ancestor.text_range().contains_range(declaration) {
+            return barrier;
+        }
+        match ancestor.kind() {
+            SyntaxKind::METHOD_DECL | SyntaxKind::FIELD_DECL => {
+                barrier |= has_static_modifier(&ancestor);
+            }
+            SyntaxKind::INITIALIZER_BLOCK => barrier |= is_static_initializer(&ancestor),
+            SyntaxKind::ENUM_CONSTANT => barrier = true,
+            SyntaxKind::CLASS_BODY => {
+                // Incomplete class resolution can make an inherited field
+                // look like a captured outer local. Do not guess.
+                let Some(class) = class_of_body_scope(sema, file, &ancestor) else {
+                    return false;
+                };
+                if !hierarchy_is_resolved(db, class) {
+                    return false;
+                }
+                if let Some(decl) = ancestor.parent().and_then(ast::TypeDecl::cast) {
+                    let syntax = decl.syntax();
+                    barrier |=
+                        has_static_modifier(syntax) || syntax.kind() != SyntaxKind::CLASS_DECL;
+                    // An implicitly static member class of an interface also
+                    // cuts captures. Do not use class flags for an ordinary
+                    // local class in a static method: it can capture that
+                    // method's locals even without an enclosing instance.
+                    if syntax
+                        .parent()
+                        .is_some_and(|p| p.kind() == SyntaxKind::CLASS_BODY)
+                    {
+                        barrier |=
+                            class_header(db, class).is_some_and(|header| header.flags.is_static());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// 静态上下文里用简单名引用实例字段 / 实例方法，或使用 `this` / `super`。
 fn static_context(
     db: &dyn Db,
@@ -1721,6 +1775,28 @@ fn static_context(
             _ => false,
         };
         if !unqualified {
+            continue;
+        }
+        if let Some(Resolution::Local(id)) = result.resolution(name.text_range()) {
+            let local = result.local(*id);
+            if parent.kind() == SyntaxKind::NAME_EXPR
+                && !matches!(
+                    local.kind,
+                    LocalKind::LocalClassField | LocalKind::LocalClassMethod
+                )
+                && !local.decl_range.is_empty()
+                && static_capture_barrier(db, sema, file, &name, local.decl_range)
+            {
+                out.push(error(
+                    name.text_range(),
+                    DiagnosticCode::StaticContext,
+                    base_db::tr!(
+                        "不能在静态上下文里引用外层变量 `{}`",
+                        "Cannot reference enclosing variable `{}` from a static context",
+                        name.text()
+                    ),
+                ));
+            }
             continue;
         }
         let (flags, declaring, what) = match result.resolution(name.text_range()) {
