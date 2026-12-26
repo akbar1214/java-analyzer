@@ -3971,6 +3971,15 @@ fn assist_concat_to_format_preserves_string_conversion_semantics() {
     }
     chain.push_str(r#"return "n=" + d28; } }"#);
     assert!(assist_on_selection(&chain, "\"n=\"", "concat_to_format").is_none());
+
+    let unrelated = r#"class Other { Object java; Object String; } class Main {
+        String f(int n) { return "n=" + n; }
+    }"#;
+    let text = assist_on_selection(unrelated, "\"n=\"", "concat_to_format").unwrap();
+    assert!(
+        text.contains("return String.format(java.util.Locale.ROOT"),
+        "{text}"
+    );
 }
 
 #[test]
