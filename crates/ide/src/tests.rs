@@ -3280,6 +3280,72 @@ fn split_join_declaration_keep_dimensions_and_constant_status() {
 }
 
 #[test]
+fn split_join_declaration_distinguish_constant_and_runtime_reads() {
+    let runtime_cases = [
+        ("int", "count", ""),
+        ("String", "user.name", ""),
+        ("int", "mutable + 1", "int mutable=2;"),
+        ("int", "runtime + 1", "final int runtime=count;"),
+        ("int", "user.constant", ""),
+        ("int", "this.constant", ""),
+        ("int", "READ", ""),
+        ("int", "1/0", ""),
+        ("int", "ZERO", ""),
+    ];
+    for (ty, rhs, prelude) in runtime_cases {
+        for (id, separator) in [("split_declaration", "="), ("join_declaration", ";x=")] {
+            let source = format!(
+                "class C {{ String name; final int constant=1; static final C USER=new C(); static final int READ=USER.constant; static final int ZERO=1/0; {ty} f(C user,int count){{{prelude}final {ty} x$0{separator}{rhs};return x;}} }}"
+            );
+            let text = assist(&fixture(&source), id).unwrap_or_else(|| panic!("{id}: {source}"));
+            if id == "split_declaration" {
+                assert!(text.contains(&format!("final {ty} x;")), "{text}");
+                assert!(text.contains(&format!("x = {rhs};")), "{text}");
+            } else {
+                assert!(text.contains(&format!("final {ty} x = {rhs};")), "{text}");
+            }
+        }
+    }
+    let constant_cases = [
+        ("int", "K+1", ""),
+        ("int", "C.K+1", ""),
+        ("int", "local+1", "final int local=2;"),
+        (
+            "int",
+            "local2+1",
+            "final int local=2;final int local2=local+1;",
+        ),
+        ("String", "local+\"b\"", "final String local=\"a\";"),
+        ("String", "\"\"\"\nhello\n\"\"\"", ""),
+        (
+            "String",
+            "local+\"!\"",
+            "final String local=\"\"\"\nhello\n\"\"\";",
+        ),
+        ("double", "0x1.0p0", ""),
+        ("double", "local+1", "final double local=0x1.0p0;"),
+        ("String", r#""\uD800""#, ""),
+    ];
+    for (ty, rhs, prelude) in constant_cases {
+        for (id, separator) in [("split_declaration", "="), ("join_declaration", ";x=")] {
+            let source = format!(
+                "class C {{ static final int K=1; {ty} f(){{{prelude}final {ty} x$0{separator}{rhs};return x;}} }}"
+            );
+            assert!(assist(&fixture(&source), id).is_none(), "{id}: {source}");
+        }
+    }
+    let declarations = (1..=24)
+        .map(|i| format!("final int v{i}=v{}+1;", i - 1))
+        .collect::<String>();
+    for (id, separator) in [("split_declaration", "="), ("join_declaration", ";x=")] {
+        let source = format!(
+            "class C {{ int f(){{final int v0=1;{declarations}final int x$0{separator}v24;return x;}} }}"
+        );
+        assert!(assist(&fixture(&source), id).is_none(), "{id}: {source}");
+    }
+}
+
+#[test]
 fn assist_flip_binary_requires_operands_that_can_swap() {
     let wrap = |body: &str| {
         format!(
