@@ -809,6 +809,96 @@ pub(super) fn lambda_to_method_ref(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     ));
 }
 
+/// A bound method reference evaluates and null-checks its receiver immediately.
+/// A lambda would instead read/evaluate it on each invocation. Only receivers
+/// with a stable, definitely non-null value can be reused in the lambda body.
+fn stable_bound_receiver(ctx: &AssistCtx<'_>, receiver: &ast::Expr) -> bool {
+    fn non_null_value(expr: &ast::Expr) -> bool {
+        match expr {
+            ast::Expr::ThisExpr(_) | ast::Expr::SuperExpr(_) | ast::Expr::ClassLiteral(_) => true,
+            ast::Expr::Literal(lit) => matches!(
+                lit.kind(),
+                Some(SyntaxKind::STRING_LITERAL | SyntaxKind::TEXT_BLOCK)
+            ),
+            ast::Expr::ParenExpr(paren) => paren.expr().is_some_and(|expr| non_null_value(&expr)),
+            _ => false,
+        }
+    }
+    if non_null_value(receiver) {
+        return true;
+    }
+    if let ast::Expr::ParenExpr(paren) = receiver {
+        return paren
+            .expr()
+            .is_some_and(|expr| stable_bound_receiver(ctx, &expr));
+    }
+    let ast::Expr::NameExpr(name) = receiver else {
+        return false;
+    };
+    let Some(Definition::Local(local)) = name
+        .name_ref()
+        .and_then(|name| ctx.sema.classify_name_ref(ctx.file, &name))
+    else {
+        return false;
+    };
+    let infer = hir::infer(ctx.db, local.body);
+    let data = infer.local(local.id);
+    if data.kind != hir::LocalKind::Local {
+        return false;
+    }
+    let Some(declarator) = ctx
+        .root
+        .covering_element(data.decl_range)
+        .ancestors()
+        .find_map(ast::VariableDeclarator::cast)
+    else {
+        return false;
+    };
+    let Some(decl) = declarator
+        .syntax()
+        .parent()
+        .and_then(ast::LocalVarDecl::cast)
+    else {
+        return false;
+    };
+    if !declarator
+        .initializer()
+        .is_some_and(|init| matches!(init, ast::Expr::NewExpr(_)) || non_null_value(&init))
+    {
+        return false;
+    }
+    if decl.modifier_list().is_some_and(|mods| {
+        mods.keywords()
+            .any(|token| token.kind() == SyntaxKind::FINAL_KW)
+    }) {
+        return true;
+    }
+    // With a non-null initializer, every later assignment would make the
+    // local non-effectively-final and would also change the snapshot.
+    let refs = ide_db::search::references_in_file(
+        ctx.db,
+        ctx.file,
+        &Definition::Local(local),
+        data.name.as_str(),
+    );
+    !refs.is_empty() && refs.iter().all(|reference| !reference.kind.is_write())
+}
+
+fn fresh_lambda_parameter(base: &str, names: &[String], occupied: &[String]) -> String {
+    let base = if crate::rename::is_valid_identifier(base) {
+        base
+    } else {
+        "arg"
+    };
+    let mut name = base.to_owned();
+    let mut n = 2;
+    while names.contains(&name) || occupied.contains(&name) {
+        name = format!("{base}{n}");
+        n += 1;
+    }
+    name
+}
+
 /// 方法引用换成 lambda：`String::length` → `s -> s.length()`。
 pub(super) fn method_ref_to_lambda(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some(token) = cursor_token(ctx) else {
@@ -828,16 +918,29 @@ pub(super) fn method_ref_to_lambda(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let param_tys = sam.param_tys(db, ctx.platform());
     let arity = param_tys.len();
     // 形参名：按函数式接口方法的形参类型起名，重名时加序号
+    let mut occupied = super::refactor::local_names_around(ctx, method_ref.syntax());
+    if let Some(receiver) = method_ref.receiver_expr() {
+        occupied.extend(
+            receiver
+                .syntax()
+                .descendants()
+                .filter_map(ast::NameRef::cast)
+                .map(|name| name.text().to_string()),
+        );
+    }
+    if let Some(receiver) = method_ref.receiver_type() {
+        occupied.extend(
+            receiver
+                .syntax()
+                .descendants()
+                .filter_map(ast::NameRef::cast)
+                .map(|name| name.text().to_string()),
+        );
+    }
     let mut names: Vec<String> = Vec::new();
     for ty in &param_tys {
         let base = super::fixes::name_for_type(&ty.display(db));
-        let mut name = base.clone();
-        let mut n = 2;
-        while names.contains(&name) {
-            name = format!("{base}{n}");
-            n += 1;
-        }
-        names.push(name);
+        names.push(fresh_lambda_parameter(&base, &names, &occupied));
     }
     let body = if method_ref.is_constructor() {
         let Some(ty) = method_ref.receiver_type() else {
@@ -894,6 +997,13 @@ pub(super) fn method_ref_to_lambda(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
                 })) || matches!(&e, ast::Expr::FieldAccess(_))
                     && ctx.sema.type_of_expr(ctx.file, &e).is_none()
             });
+        if !receiver_is_type
+            && !method_ref
+                .receiver_expr()
+                .is_some_and(|receiver| stable_bound_receiver(ctx, &receiver))
+        {
+            return;
+        }
         if receiver_is_type && !method_data.flags.is_static() {
             if arity == 0 {
                 return;
@@ -901,9 +1011,7 @@ pub(super) fn method_ref_to_lambda(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             // 接收者形参按接收者的类型起名：`String::length` → `string -> string.length()`
             let receiver_name =
                 super::fixes::name_for_type(receiver_text.rsplit('.').next().unwrap_or(""));
-            if !names[1..].contains(&receiver_name) {
-                names[0] = receiver_name;
-            }
+            names[0] = fresh_lambda_parameter(&receiver_name, &names[1..], &occupied);
             format!("{}.{}({})", names[0], name.text(), names[1..].join(", "))
         } else {
             format!("{receiver_text}.{}({})", name.text(), names.join(", "))
