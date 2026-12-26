@@ -46,29 +46,38 @@ class Main {
 //? diag c-style-array c3
 //? diag c-style-array c4
 //? diag only c-style-array
+//? diag redundant-to-string t1
+//? diag redundant-to-string t2
+//? diag redundant-to-string t3
 //? diag redundant-to-string t4
 //? diag redundant-to-string t5
 //? diag redundant-to-string t6
 //? diag redundant-to-string t9
+//? diag redundant-to-string t10
 //? diag only redundant-to-string
+//? diag redundant-string-constructor s1
+//? diag redundant-string-constructor s2
 //? diag redundant-string-constructor s3
+//? diag redundant-string-constructor s4
+//? diag redundant-string-constructor s5
 //? diag redundant-string-constructor s6
+//? diag redundant-string-constructor s7
 //? diag only redundant-string-constructor
 //? assist fix_redundancy c1 ; has "private int[] counts;"
 //? assist fix_redundancy c2 ; has "String[] names() {"
 //? assist fix_redundancy c3 ; has "void params(String[] args, String... rest)"
 //? assist fix_redundancy c4 ; has "int[][] grid = new int[2][2];"
-//? noassist fix_redundancy t1
-//? noassist fix_redundancy t2
-//? noassist fix_redundancy t3
+//? assist fix_redundancy t1 ; has "String t = s;"
+//? assist fix_redundancy t2 ; has "String u = \"o=\" + o;"
+//? assist fix_redundancy t3 ; has "String v = o + s;"
 //? noassist fix_redundancy t7
 //? noassist fix_redundancy t8
-//? noassist fix_redundancy t10
-//? noassist fix_redundancy s1
-//? noassist fix_redundancy s2
-//? noassist fix_redundancy s4
-//? noassist fix_redundancy s5
-//? noassist fix_redundancy s7
+//? assist fix_redundancy t10 ; has "String dynamic = new Object() + s;"
+//? assist fix_redundancy s1 ; has "String z = \"literal\";"
+//? assist fix_redundancy s2 ; has "String e = \"\";"
+//? assist fix_redundancy s4 ; has "String copy = s;"
+//? assist fix_redundancy s5 ; has "int uncertain = s.length();"
+//? assist fix_redundancy s7 ; has "String mayEscape = \"x\".trim();"
 //? noassist fix_redundancy s8
 //? assist fix_redundancy t4 ; has "int plain = \"text\".length();"
 //? assist fix_redundancy t5 ; has "String known = new String(\"text\");"
