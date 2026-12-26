@@ -1330,8 +1330,10 @@ pub(super) fn switch_to_arrow(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let mut text = String::from("{\n");
     for group in &groups {
         text.push_str(&case_indent);
-        if group.labels.iter().any(|l| l.is_default()) {
-            text.push_str("default");
+        if let [label] = group.labels.as_slice() {
+            // A single label may contain both null and default. Its complete
+            // AST text also retains comments and guards without reconstruction.
+            text.push_str(label.syntax().text().to_string().trim());
         } else {
             let mut items: Vec<String> = Vec::new();
             for label in &group.labels {
@@ -1367,8 +1369,16 @@ pub(super) fn switch_to_arrow(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
                 let line_start = ctx.text[..usize::from(start)]
                     .rfind('\n')
                     .map_or(0, |i| i + 1);
-                let original = &ctx.text[line_start..usize::from(end)];
-                let old_indent: String = original
+                // If the case label and first statement share a line, the
+                // whole line prefix is not part of the statement span.
+                let prefix = &ctx.text[line_start..usize::from(start)];
+                let body_start = if prefix.trim().is_empty() {
+                    line_start
+                } else {
+                    usize::from(start)
+                };
+                let original = &ctx.text[body_start..usize::from(end)];
+                let old_indent: String = prefix
                     .chars()
                     .take_while(|c| *c == ' ' || *c == '\t')
                     .collect();
