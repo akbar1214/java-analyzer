@@ -4065,8 +4065,6 @@ fn remove_unused_parameter_preserves_argument_side_effects_and_overloads() {
         "class Main { int side() { return 3; } private int f(int unused) { return 7; } int g() { return f(side()); } }",
         "class Main { private int f(Object unused) { return 7; } int g() { return f(new Object()); } }",
         r#"class Main { private int f(String unused) { return 7; } int g(Object obj) { return f("v=" + obj); } }"#,
-        "class Main { volatile int value; private int f(int unused) { return 7; } int g() { return f(value); } }",
-        "class Main { static class Other { static int value = 7; } private int f(int unused) { return 7; } int g() { return f(Other.value); } }",
         "class Main { private int f(int unused) { return 7; } private int f() { return 8; } int g() { return f(0); } }",
         "class Main { private int f(int unused) { return 7; } private int f(String... values) { return 8; } int g() { return f(0); } }",
     ] {
@@ -4095,6 +4093,9 @@ fn remove_unused_parameter_preserves_argument_side_effects_and_overloads() {
         "class Main { private int f(int unused) { return 7; } int g(long n) { return f((int) n); } }",
         "class Main { private int f(Object unused) { return 7; } int g() { return f(1); } }",
         "class Main { private int f(String unused) { return 7; } int g() { return f(null); } }",
+        "class Main { volatile int value; private int f(int unused) { return 7; } int g() { return f(value); } }",
+        "class Main { static class Other { static int value = 7; } private int f(int unused) { return 7; } int g() { return f(Other.value); } }",
+        "class Main { enum Mode { A } private int f(Mode unused) { return 7; } int g() { return f(Mode.A); } }",
     ] {
         assert!(assist_on_selection(source, "unused", "remove_unused_parameter").is_some(), "{source}");
     }
@@ -4107,7 +4108,6 @@ fn move_parameter_preserves_argument_side_effects_and_overloads() {
         ("class Main { private int f(int first, int second) { return first + second; } int g(int x) { return f(x, --x); } }", "first", "second"),
         ("class Main { private int f(int first, int second) { return first + second; } int g(int x) { return f(x = 2, x); } }", "first", "second"),
         ("class Main { int side() { return 1; } private int f(int first, int second) { return first + second; } int g() { return f(side(), side()); } }", "first", "second"),
-        ("class Main { volatile int v; private int f(int first, int second) { return first + second; } int g(int x) { return f(v, x); } }", "first", "second"),
         (r#"class Main { private String f(String first, String second) { return first + second; } String g(Object x, Object y) { return f("v=" + x, "v=" + y); } }"#, "first", "second"),
         ("class Main { private int f(int first, String second) { return 7; } private int f(Object... values) { return 8; } int g() { return f(1, \"x\") + f(\"x\", 1); } }", "first", "second"),
     ] {
@@ -4125,6 +4125,7 @@ fn move_parameter_preserves_argument_side_effects_and_overloads() {
         "class Main { private int f(int first, int second) { return first + second; } int g(Integer boxed) { return f(boxed, 3); } }",
         "class Main { int a, b; private int f(int first, int second) { return first - second; } int g() { return f(this.a, this.b); } }",
         "class Main { private int f(int first, int second) { return first - second; } int g(int n) { return f(n / 2, n + 1); } }",
+        "class Main { volatile int v; private int f(int first, int second) { return first + second; } int g(int x) { return f(v, x); } }",
     ] {
         assert!(assist_on_selection(source, "first", "move_parameter_right").is_some(), "{source}");
         assert!(assist_on_selection(source, "second", "move_parameter_left").is_some(), "{source}");

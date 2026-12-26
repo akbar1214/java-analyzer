@@ -1063,32 +1063,15 @@ pub(super) fn extract_constant(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
 // Parameter removal intentionally drops the unused argument, and moving
 // parameters can reorder reads. An exception on a read (array bounds, null
 // receiver, unboxing, division, cast, etc.) is not itself a side effect.
-// Reject actual writes/calls and the implicit operations which can run user
-// code or synchronize, without trying to prove that every read is total.
+// Neither is the class initialization a static field or enum constant can
+// trigger. Reject writes, calls and the implicit `toString()` of a string
+// concatenation, without trying to prove that every read is total.
 fn has_argument_side_effects(sema: &Semantics<'_>, file: SourceFile, expr: &ast::Expr) -> bool {
     expr.syntax().descendants().any(|node| {
         if matches!(node.kind(), SyntaxKind::METHOD_CALL | SyntaxKind::NEW_EXPR)
             || write_target(&node).is_some()
         {
             return true;
-        }
-        if let Some(name) = ast::NameRef::cast(node.clone()) {
-            if let Some(Definition::Field(field)) = sema.classify_name_ref(file, &name) {
-                let Some(flags) = hir::field_flags(sema.db, field) else {
-                    return true;
-                };
-                if flags.contains(hir::Modifiers::VOLATILE) {
-                    return true;
-                }
-                // A nonconstant static read can trigger another class's
-                // initialization, including its arbitrary user code.
-                if flags.is_static()
-                    && sema.enclosing_class(file, &node) != Some(field.class)
-                    && hir::field_constant(sema.db, field).is_none()
-                {
-                    return true;
-                }
-            }
         }
         if let Some(binary) = ast::BinaryExpr::cast(node.clone()) {
             if binary.op_kind() == Some(SyntaxKind::PLUS)
