@@ -4700,6 +4700,98 @@ fn anonymous_to_lambda_rejects_implicit_this() {
 }
 
 #[test]
+fn method_ref_to_lambda_preserves_receiver_evaluation() {
+    for expression in [
+        "make()::g$0et",
+        "field::g$0et",
+        "nullable::g$0et",
+        "new C()::g$0et",
+        "this.field::g$0et",
+    ] {
+        let source = format!(
+            r#"
+interface F {{ int run(); }}
+class C {{
+    static C make() {{ return new C(); }}
+    C field;
+    int get() {{ return 1; }}
+    F f(C nullable) {{ return {expression}; }}
+}}
+"#
+        );
+        assert!(
+            assist(&fixture(&source), "method_ref_to_lambda").is_none(),
+            "{expression}"
+        );
+    }
+    let source = r#"
+interface F { int run(); }
+class C {
+    int get() { return 1; }
+    F f() { return this::g$0et; }
+}
+"#;
+    assert!(assist(&fixture(source), "method_ref_to_lambda")
+        .unwrap()
+        .contains("() -> this.get()"));
+    let source = r#"
+interface F { int run(); }
+class C {
+    int get() { return 1; }
+    F f() { final C stable = new C(); return stable::g$0et; }
+}
+"#;
+    assert!(assist(&fixture(source), "method_ref_to_lambda")
+        .unwrap()
+        .contains("() -> stable.get()"));
+    let effectively_final = source.replace("final C stable", "C stable");
+    assert!(assist(&fixture(&effectively_final), "method_ref_to_lambda")
+        .unwrap()
+        .contains("() -> stable.get()"));
+    let reassigned = r#"
+interface F { int run(); }
+class C {
+    int get() { return 1; }
+    F f() { C stable = new C(); F result = stable::g$0et; stable = new C(); return result; }
+}
+"#;
+    assert!(assist(&fixture(reassigned), "method_ref_to_lambda").is_none());
+}
+
+#[test]
+fn method_ref_to_lambda_avoids_parameter_name_collisions() {
+    let source = r#"
+interface F { int run(int i); }
+class C {
+    static int twice(int n) { return n * 2; }
+    F f(int i) { return C::tw$0ice; }
+}
+"#;
+    let text = assist(&fixture(source), "method_ref_to_lambda").unwrap();
+    assert!(text.contains("i2 -> C.twice(i2)"), "{text}");
+    let source = r#"
+interface F { int run(C c); }
+class C {
+    int get() { return 1; }
+    F f(C c) { return C::g$0et; }
+}
+"#;
+    let text = assist(&fixture(source), "method_ref_to_lambda").unwrap();
+    assert!(text.contains("c2 -> c2.get()"), "{text}");
+}
+
+#[test]
+fn method_ref_to_lambda_avoids_java_keywords() {
+    let source = r#"
+interface F { int run(Class c); }
+class Class { int read() { return 6; } }
+class Main { F f() { return Class::re$0ad; } }
+"#;
+    let text = assist(&fixture(source), "method_ref_to_lambda").unwrap();
+    assert!(text.contains("arg -> arg.read()"), "{text}");
+}
+
+#[test]
 fn method_ref_to_lambda_keeps_array_dimensions() {
     let source =
         "interface F { String[][] make(int n); }\nclass Main { F f = String[][]::n$0ew; }\n";
