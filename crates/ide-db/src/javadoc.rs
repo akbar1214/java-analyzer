@@ -379,10 +379,9 @@ pub fn join_parts(description: &str, sections: &str) -> String {
     format!("{description}{sections}").trim().to_owned()
 }
 
-/// 正文是否缺失（按原文判断，渲染成空串的图片之类不算缺失）、渲染后的正文、块标签部分。
-// A leading @ inside a balanced inline tag is literal content, not a block tag.
-// Match the same brace nesting as render_inline_tags; unclosed tags do not consume
-// the rest of the document while the user is typing.
+/// A leading @ inside a balanced inline tag is literal content, not a block tag.
+/// Match the same brace nesting as render_inline_tags; unclosed tags do not consume
+/// the rest of the document while the user is typing.
 fn inline_tag_continuation_lines(text: &str) -> Vec<bool> {
     let mut lines = Vec::new();
     let mut rest = text;
@@ -407,6 +406,7 @@ fn inline_tag_continuation_lines(text: &str) -> Vec<bool> {
     lines
 }
 
+/// 正文是否缺失（按原文判断，渲染成空串的图片之类不算缺失）、渲染后的正文、块标签部分。
 fn javadoc_parts(raw: &str, inherit_doc: &str) -> (bool, String, String) {
     let is_markdown = raw.trim_start().starts_with("///");
     let (content, code_lines) = if is_markdown {
