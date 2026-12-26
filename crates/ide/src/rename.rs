@@ -14,6 +14,7 @@
 //! 同一个类里已有参数类型擦除后相同的同名方法、目标在依赖库里）。
 
 mod capture;
+mod overload;
 
 use base_db::Db;
 use hir::{
@@ -808,6 +809,7 @@ pub(crate) fn rename(
                 }
                 add_declaration(&member_def, &mut items);
             }
+            overload::check(db, &family, new_name)?;
             // 菱形匿名类里的覆写（没有登记成类，覆写链里没有它们）
             for (file, member) in crate::navigation::diamond_anonymous_overrides(db, &family) {
                 items.push((file.file_id(db), member.name_range, new_name.to_owned()));
