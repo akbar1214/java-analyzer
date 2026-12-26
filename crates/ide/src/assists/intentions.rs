@@ -1031,6 +1031,36 @@ pub(super) fn convert_to_enhanced_for(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>
         return;
     }
     let collection_text = collection.syntax().text().to_string();
+    // Matching method names is not enough: arbitrary size()/get() APIs
+    // may not be iterable, or may iterate in an unrelated order.
+    let list_element = if !is_array {
+        let Some(ty) = ctx.sema.type_of_expr(ctx.file, &collection) else {
+            return;
+        };
+        let Some(list) = hir::class_by_key(ctx.db, ctx.platform(), "java/util/List") else {
+            return;
+        };
+        let Some(Ty::Class(_, args)) =
+            hir::find_super_keeping_raw(ctx.db, ctx.platform(), &ty, list)
+        else {
+            return;
+        };
+        match args.as_ref() {
+            [element] if !matches!(element, Ty::Wildcard(_)) => Some(element.clone()),
+            [] => {
+                // A raw List's iteration element and erased get() result
+                // are Object, unless a covariant override proves otherwise.
+                let Some(object) = hir::class_by_key(ctx.db, ctx.platform(), "java/lang/Object")
+                else {
+                    return;
+                };
+                Some(Ty::Class(object, Default::default()))
+            }
+            _ => return,
+        }
+    } else {
+        None
+    };
     // 体里每个 `i` 都必须是 `a[i]` / `list.get(i)` 的下标
     let mut accesses: Vec<SyntaxNode> = Vec::new();
     for name_ref in body.syntax().descendants().filter_map(ast::NameRef::cast) {
@@ -1153,12 +1183,15 @@ pub(super) fn convert_to_enhanced_for(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>
     }) else {
         return;
     };
-    if element_ty.contains_unknown() || matches!(element_ty, Ty::Null | Ty::Void) {
+    if element_ty.contains_unknown()
+        || matches!(element_ty, Ty::Null | Ty::Void)
+        || list_element.is_some_and(|element| element != element_ty)
+    {
         return;
     }
     // 元素名不能和体里已有的名字冲突
     let mut name = element_name(&collection_text);
-    let used: Vec<String> = body
+    let mut used: Vec<String> = body
         .syntax()
         .descendants()
         .filter_map(|n| {
@@ -1167,6 +1200,19 @@ pub(super) fn convert_to_enhanced_for(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>
                 .or_else(|| ast::NameRef::cast(n).map(|n| n.text().to_string()))
         })
         .collect();
+    // The generated local must not shadow an enclosing method or lambda
+    // parameter/local, even if that symbol is not referenced inside the loop.
+    if let Some(member) = for_stmt.syntax().ancestors().find(|node| {
+        node.parent()
+            .is_some_and(|parent| parent.kind() == SyntaxKind::CLASS_BODY)
+    }) {
+        used.extend(
+            member
+                .descendants()
+                .filter_map(ast::Name::cast)
+                .map(|name| name.text().to_string()),
+        );
+    }
     while used.contains(&name) || name == index {
         name.push('_');
     }

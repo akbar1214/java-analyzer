@@ -6969,6 +6969,34 @@ public class Test1TableDef {{
 
 /// #737：生成源码目录里的类声明了 `TEST1`，别处不加限定地用它时，在 "Create class" 旁边给出静态导入。
 #[test]
+fn enhanced_for_requires_list_semantics_and_a_fresh_element_name() {
+    for source in [
+        "class C { static class Indexed { int size(){return 2;} int get(int i){return i;} } int f(Indexed values){int sum=0;f$0or(int i=0;i<values.size();i++){sum+=values.get(i);}return sum;} }",
+        "class C { static class Indexed implements Iterable<Integer> { int size(){return 2;} int get(int i){return i;} public java.util.Iterator<Integer> iterator(){return java.util.List.of(7,8).iterator();} } int f(Indexed values){int sum=0;f$0or(int i=0;i<values.size();i++){sum+=values.get(i);}return sum;} }",
+        "class C { static class Words extends java.util.ArrayList<Object> { @Override public String get(int i){return \"value\";} } int f(Words values){int sum=0;f$0or(int i=0;i<values.size();i++){sum+=values.get(i).length();}return sum;} }",
+    ] {
+        let fx = fixture(source);
+        assert!(assist(&fx, "convert_to_enhanced_for").is_none(), "{source}");
+    }
+    let fx = fixture("class C { int f(int[] items,int item){int sum=0;f$0or(int i=0;i<items.length;i++){sum+=items[i];}return sum+item;} }");
+    let text = assist(&fx, "convert_to_enhanced_for").unwrap();
+    assert!(text.contains("for (int item_ : items)"), "{text}");
+    let fx = fixture("class C { int f(java.util.List<Integer> values){int sum=0;f$0or(int i=0;i<values.size();i++){sum+=values.get(i);}return sum;} }");
+    assert!(assist(&fx, "convert_to_enhanced_for").is_some());
+    for source in [
+        "class C { int f(java.util.List values){int sum=0;f$0or(int i=0;i<values.size();i++){sum+=values.get(i).toString().length();}return sum;} }",
+        "class C { <T extends Number> int f(java.util.List<T> values){int sum=0;f$0or(int i=0;i<values.size();i++){sum+=values.get(i).intValue();}return sum;} }",
+    ] {
+        let fx = fixture(source);
+        assert!(assist(&fx, "convert_to_enhanced_for").is_some(), "{source}");
+    }
+    for ty in ["?", "? extends Number", "? super Integer"] {
+        let fx = fixture(&format!("class C {{ int f(java.util.List<{ty}> values){{int sum=0;f$0or(int i=0;i<values.size();i++){{sum+=values.get(i).toString().length();}}return sum;}} }}"));
+        assert!(assist(&fx, "convert_to_enhanced_for").is_none(), "{ty}");
+    }
+}
+
+#[test]
 fn assist_import_static_member_for_an_unresolved_constant() {
     let fx = static_import_fixture(
         "package app;\n\nclass Main {\n    Object f() {\n        return TEST1$0.hashCode();\n    }\n}\n",
