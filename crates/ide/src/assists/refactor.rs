@@ -1460,6 +1460,16 @@ fn inline_argument_may_throw(ctx: &AssistCtx<'_>, arg: &ast::Expr, declared: &Ty
                 let Some(receiver) = field.receiver() else {
                     return false;
                 };
+                // Array length is not a regular field Definition, but
+                // evaluating it on a null array has the same eager NPE.
+                if field.name_ref().is_some_and(|name| name.text() == "length")
+                    && ctx
+                        .sema
+                        .type_of_expr(ctx.file, &receiver)
+                        .is_some_and(|ty| matches!(ty, Ty::Array(_)))
+                {
+                    return true;
+                }
                 !matches!(receiver, ast::Expr::ThisExpr(_) | ast::Expr::SuperExpr(_))
                     && field
                         .name_ref()
