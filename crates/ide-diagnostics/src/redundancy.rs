@@ -35,23 +35,35 @@ fn is_string(db: &dyn Db, ty: Option<&Ty>) -> bool {
     }
 }
 
-/// 节点自己的（不在子节点里的）`[` `]` token 范围；没有时为 `None`。
-fn own_brackets(node: &SyntaxNode) -> Option<(TextRange, usize)> {
-    let brackets: Vec<_> = node
-        .children_with_tokens()
-        .filter_map(|e| e.into_token())
-        .filter(|t| matches!(t.kind(), SyntaxKind::L_BRACK | SyntaxKind::R_BRACK))
-        .collect();
-    let first = brackets.first()?;
-    let last = brackets.last()?;
-    let dims = brackets
-        .iter()
-        .filter(|t| t.kind() == SyntaxKind::L_BRACK)
-        .count();
-    Some((
-        TextRange::new(first.text_range().start(), last.text_range().end()),
-        dims,
-    ))
+/// Declarator-side dimensions, including annotations preceding the first bracket.
+fn own_brackets(node: &SyntaxNode) -> Option<TextRange> {
+    let mut first = None;
+    let mut last = None;
+    let mut annotation_start = None;
+    let mut open = false;
+    for child in node.children_with_tokens() {
+        match child.kind() {
+            SyntaxKind::L_BRACK if !open => {
+                first.get_or_insert(annotation_start.unwrap_or(child.text_range().start()));
+                open = true;
+            }
+            SyntaxKind::R_BRACK if open => {
+                last = Some(child.text_range().end());
+                open = false;
+            }
+            // In an incomplete declaration, never move unpaired dimensions.
+            SyntaxKind::L_BRACK | SyntaxKind::R_BRACK => return None,
+            SyntaxKind::ANNOTATION => {
+                annotation_start.get_or_insert(child.text_range().start());
+            }
+            kind if kind.is_trivia() => {}
+            _ => annotation_start = None,
+        }
+    }
+    if open {
+        return None;
+    }
+    Some(TextRange::new(first?, last?))
 }
 
 /// 前一个不是空白 / 注释的 token 的结束位置。
@@ -66,9 +78,14 @@ fn prev_significant_end(offset: syntax::TextSize, node: &SyntaxNode) -> Option<s
     None
 }
 
-fn c_style_array(node: &SyntaxNode, root: &SyntaxNode, out: &mut Vec<RedundancyFix>) -> Option<()> {
+fn c_style_array(
+    node: &SyntaxNode,
+    root: &SyntaxNode,
+    text: &str,
+    out: &mut Vec<RedundancyFix>,
+) -> Option<()> {
     // 大多数声明没有自己的 `[`，先排除
-    let (brackets, dims) = own_brackets(node)?;
+    let brackets = own_brackets(node)?;
     let ty = match node.kind() {
         SyntaxKind::VARIABLE_DECLARATOR => {
             let parent = node.parent()?;
@@ -103,6 +120,16 @@ fn c_style_array(node: &SyntaxNode, root: &SyntaxNode, out: &mut Vec<RedundancyF
         return None;
     }
     let start = prev_significant_end(brackets.start(), root)?;
+    let suffix = TextRange::new(start, brackets.end());
+    let moved = text[usize::from(suffix.start())..usize::from(suffix.end())].to_owned();
+
+    // JLS 10.2: dimensions after the declarator are the outermost dimensions
+    // (the first in source order when all dimensions are moved to the type).
+    // Appending after existing type-side dimensions changes annotation positions.
+    let mut element = ty;
+    while let ast::Type::ArrayType(array) = element {
+        element = array.element()?;
+    }
     out.push(RedundancyFix {
         diagnostic: Diagnostic {
             range: brackets,
@@ -117,11 +144,8 @@ fn c_style_array(node: &SyntaxNode, root: &SyntaxNode, out: &mut Vec<RedundancyF
         },
         label: base_db::trs!("把 `[]` 移到类型后面", "Move `[]` to the type"),
         edits: vec![
-            (
-                TextRange::empty(ty.syntax().text_range().end()),
-                "[]".repeat(dims),
-            ),
-            (TextRange::new(start, brackets.end()), String::new()),
+            (TextRange::empty(element.syntax().text_range().end()), moved),
+            (suffix, String::new()),
         ],
     });
     Some(())
@@ -320,7 +344,7 @@ fn redundancy_fixes_in(view: &View<'_>) -> Vec<RedundancyFix> {
             SyntaxKind::VARIABLE_DECLARATOR | SyntaxKind::PARAM | SyntaxKind::METHOD_DECL
                 if arrays =>
             {
-                c_style_array(&node, root, &mut out);
+                c_style_array(&node, root, text, &mut out);
             }
             SyntaxKind::METHOD_CALL if strings && is_to_string_call(&node) => {
                 pending.extend(ast::MethodCall::cast(node).map(Pending::ToString));

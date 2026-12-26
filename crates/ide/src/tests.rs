@@ -7160,3 +7160,37 @@ fn assist_extract_variable_replace_all_not_before_constructor_call() {
         "class Main {\n    static int sg() { return 1; }\n    static void use(int x) {}\n    Main(int a) {}\n    Main() {\n        this(sg());\n        int sg = sg();\n        int a = sg;\n        use(sg);\n    }\n}\n"
     );
 }
+
+#[test]
+fn fix_all_preserves_array_dimension_annotations_and_comments() {
+    let fx = fixture(
+        r#"
+//- /app/Main.java
+package app;
+class Main {
+    @interface A {}
+    @interface B {}
+    int value @A [];
+    int @B [] matrix[];
+    int method() @A [] { return null; }
+    void f(int x @B [], int y[]) {
+        int local[/* keep */] = new int[1];
+    }
+    int @A[] multi @B [] /* dimension */ [];
+}
+"#,
+    );
+    let fix = crate::assists::fix_all(&fx.db, fx.files[0].file_id)
+        .expect("C-style array dimensions should be moved");
+    let text = apply_change(&fx, &fix.change).remove(0).1;
+    for expected in [
+        "int @A [] value;",
+        "int[] @B [] matrix;",
+        "int @A [] method()",
+        "void f(int @B [] x, int[] y)",
+        "int[/* keep */] local = new int[1];",
+        "int @B [] /* dimension */ [] @A[] multi;",
+    ] {
+        assert!(text.contains(expected), "missing {expected} in {text}");
+    }
+}
