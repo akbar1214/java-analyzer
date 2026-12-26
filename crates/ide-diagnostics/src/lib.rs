@@ -19281,6 +19281,59 @@ class Main {
     }
 
     #[test]
+    fn erased_raw_invocation_results_are_not_target_adaptable() {
+        for source in [
+            "class Main { static class Box<T> { T get() { return null; } } void f(Box raw) { String s = raw.get(); } }",
+            "class Main { static class Box<T> { <R> R identity(R v) { return v; } } void f(Box raw) { String s = raw.identity(\"x\"); } }",
+            "class Main { static class Box<T> { T get() { return null; } } String f(Box raw) { return (raw.get()); } }",
+            "class Main { static class Box<T extends Number> { T get() { return null; } } void f(Box raw) { String s = raw.get(); } }",
+            "class Main { static class Box<T> { T[] get() { return null; } } void f(Box raw) { String[] s = raw.get(); } }",
+            "class Main { void f(java.util.List raw) { String s = raw.get(0); } }",
+            "class Main { static class Stream<T> { <R> R collect(R arg) { return arg; } } void f(Stream raw) { String s = raw.collect(\"x\"); } }",
+            "class Main { static class Stream<T> { <R> R collect(R arg) { return arg; } } static class Source<T> { Stream<T> stream() { return null; } } void f(Source raw) { String grouped = raw.stream().collect(\"x\"); } }",
+        ] {
+            let diags = check(source);
+            assert!(diags.iter().any(|(code, _)| *code == DiagnosticCode::TypeMismatch), "{source}: {diags:?}");
+        }
+        for source in [
+            "class Main { static class Box<T> { T get() { return null; } } void f(Box raw) { Object s = raw.get(); } }",
+            "class Main { static class Box<T> { <R> R identity(R v) { return v; } } void f(Box raw) { Object s = raw.identity(\"x\"); } }",
+            "class Main { static class Box<T> { <R> R identity(R v) { return v; } } void f(Box<Integer> box) { String s = box.identity(\"x\"); } }",
+            "class Main { static class Box<T> { static <R> R identity(R v) { return v; } } void f() { String s = Box.identity(\"x\"); } }",
+            "class Main { static class Box<T extends Number> { T get() { return null; } } void f(Box raw) { Number n = raw.get(); } }",
+            "class Main { static class Stream<T> { <R> R collect(R arg) { return arg; } } void f(Stream raw) { Object s = raw.collect(\"x\"); } }",
+            "class Main { static class Stream<T> { <R> R collect(R arg) { return arg; } } void f(Stream raw) { String s = (String) raw.collect(\"x\"); } }",
+            "import java.util.*; class Main { static class Box<T> { List<T> values() { return null; } } void f(Box raw) { List<String> s = raw.values(); } }",
+        ] {
+            let diags = check(source);
+            assert!(diags.iter().all(|(code, _)| *code != DiagnosticCode::TypeMismatch), "{source}: {diags:?}");
+        }
+    }
+
+    #[test]
+    fn erased_raw_invocation_results_cannot_adapt_to_unrelated_formals() {
+        for source in [
+            "class Main { static class Box<T> { T get() { return null; } } void take(String s) {} void f(Box raw) { take(raw.get()); } }",
+            "class Main { static class Box<T> { <R> R identity(R v) { return v; } } void take(String s) {} void f(Box raw) { take(raw.identity(\"x\")); } }",
+            "class Main { static class Box<T> { T[] get() { return null; } } void take(String[] s) {} void f(Box raw) { take(raw.get()); } }",
+            "class Main { static class Stream<T> { <R> R collect(R arg) { return arg; } } void take(String s) {} void f(Stream raw) { take(raw.collect(\"x\")); } }",
+        ] {
+            let diags = check(source);
+            assert!(diags.iter().any(|(code, _)| *code == DiagnosticCode::ArgumentMismatch), "{source}: {diags:?}");
+        }
+        for source in [
+            "class Main { static class Box<T> { T get() { return null; } } void take(Object s) {} void f(Box raw) { take(raw.get()); } }",
+            "class Main { static class Box<T> { T get() { return null; } } void take(String s) {} void take(Object o) {} void f(Box raw) { take(raw.get()); } }",
+            "class Main { static class Box<T> { T[] get() { return null; } } void take(Object[] s) {} void f(Box raw) { take(raw.get()); } }",
+            "class Main { static class Box<T> { <R> R identity(R v) { return v; } } void take(String s) {} void f(Box<Integer> box) { take(box.identity(\"x\")); } }",
+            "class Main { static class Stream<T> { <R> R collect(R arg) { return arg; } } void take(Object s) {} void f(Stream raw) { take(raw.collect(\"x\")); } }",
+        ] {
+            let diags = check(source);
+            assert!(diags.iter().all(|(code, _)| *code != DiagnosticCode::ArgumentMismatch), "{source}: {diags:?}");
+        }
+    }
+
+    #[test]
     fn fixed_generic_return_classes_do_not_adapt_to_unrelated_formals() {
         let diags = check(
             r#"
