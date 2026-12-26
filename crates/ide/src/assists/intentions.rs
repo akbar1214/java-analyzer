@@ -422,16 +422,237 @@ fn conditional_branches_safe(ctx: &AssistCtx<'_>, a: &ast::Expr, b: &ast::Expr) 
         || (ordinary_reference(&a) && matches!(b, Ty::Null))
 }
 
+/// A movable receiver must be a name or a chain of plain field reads.
+/// Collect every binding along the chain, and return whether evaluating the
+/// chain can throw; evaluating the final field assignment is handled separately.
+fn conditional_receiver_bindings(
+    ctx: &AssistCtx<'_>,
+    receiver: &ast::Expr,
+    bindings: &mut Vec<Definition>,
+) -> Option<bool> {
+    let (def, mut may_throw, dereference) = match receiver {
+        ast::Expr::ParenExpr(paren) => {
+            return conditional_receiver_bindings(ctx, &paren.expr()?, bindings);
+        }
+        ast::Expr::ThisExpr(_) | ast::Expr::SuperExpr(_) => return Some(false),
+        ast::Expr::NameExpr(name) => (
+            ctx.sema.classify_name_ref(ctx.file, &name.name_ref()?)?,
+            false,
+            false,
+        ),
+        ast::Expr::FieldAccess(access) => {
+            let may_throw = conditional_receiver_bindings(ctx, &access.receiver()?, bindings)?;
+            // An empty path means this/super; a class qualifier does not
+            // evaluate an instance either.
+            let dereference = bindings
+                .last()
+                .is_some_and(|def| !matches!(def, Definition::Class(_)));
+            (
+                ctx.sema.classify_name_ref(ctx.file, &access.name_ref()?)?,
+                may_throw,
+                dereference,
+            )
+        }
+        _ => return None,
+    };
+    match &def {
+        Definition::Field(field) => {
+            let flags = hir::field_flags(ctx.db, *field)?;
+            // A volatile read or a static read that triggers another class's
+            // initialization is not an ordinary field snapshot.
+            if flags.contains(hir::Modifiers::VOLATILE)
+                || (flags.is_static()
+                    && ctx
+                        .sema
+                        .body_of(ctx.file, receiver.syntax())
+                        .is_none_or(|body| body.class() != field.class))
+            {
+                return None;
+            }
+            may_throw |= dereference && !flags.is_static();
+        }
+        Definition::Local(_) | Definition::Class(_) | Definition::Package(_) => {}
+        _ => return None,
+    }
+    bindings.push(def);
+    Some(may_throw)
+}
+
+fn unparenthesized(mut expr: ast::Expr) -> Option<ast::Expr> {
+    while let ast::Expr::ParenExpr(paren) = expr {
+        expr = paren.expr()?;
+    }
+    Some(expr)
+}
+
+/// The condition can affect a field receiver through explicit effects or
+/// implicit calls (class initialization, converting an object to a string).
+fn conditional_changes_receiver(ctx: &AssistCtx<'_>, condition: &ast::Expr) -> bool {
+    condition.syntax().descendants().any(|node| {
+        if matches!(node.kind(), SyntaxKind::METHOD_CALL | SyntaxKind::NEW_EXPR)
+            || super::refactor::write_target(&node).is_some()
+        {
+            return true;
+        }
+        if let Some(name) = ast::NameRef::cast(node.clone()) {
+            if let Some(Definition::Field(field)) =
+                ctx.sema.classify_name_ref(ctx.file, &name)
+            {
+                if hir::field_flags(ctx.db, field).is_some_and(|flags| {
+                    flags.is_static()
+                        && ctx
+                            .sema
+                            .body_of(ctx.file, name.syntax())
+                            .is_none_or(|body| body.class() != field.class)
+                }) && hir::field_constant(ctx.db, field).is_none()
+                {
+                    return true;
+                }
+            }
+        }
+        if let Some(binary) = ast::BinaryExpr::cast(node) {
+            let is_string = |ty: &Ty| {
+                matches!(ty, Ty::Class(class, _) if class.binary_name(ctx.db) == "java/lang/String")
+            };
+            if binary.op_kind() == Some(SyntaxKind::PLUS)
+                && ctx
+                    .sema
+                    .type_of_expr(ctx.file, &ast::Expr::BinaryExpr(binary.clone()))
+                    .is_some_and(|ty| is_string(&ty))
+            {
+                return [binary.lhs(), binary.rhs()].into_iter().any(|operand| {
+                    operand
+                        .and_then(|expr| ctx.sema.type_of_expr(ctx.file, &expr))
+                        .is_none_or(|ty| {
+                            !matches!(ty, Ty::Primitive(_) | Ty::Null)
+                                && !is_string(&ty)
+                                && ty.unboxed(ctx.db).is_none()
+                        })
+                });
+            }
+        }
+        false
+    })
+}
+
+/// In addition to the ordinary non-throwing primitive conditions, allow
+/// comparisons of plain reference names (including null checks). A reference
+/// equality does not unbox or dereference either operand.
+fn conditional_condition_cannot_fail(ctx: &AssistCtx<'_>, condition: &ast::Expr) -> bool {
+    if cannot_fail(ctx, condition) {
+        return true;
+    }
+    let Some(ast::Expr::BinaryExpr(binary)) = unparenthesized(condition.clone()) else {
+        return false;
+    };
+    let (Some(lhs), Some(rhs)) = (binary.lhs(), binary.rhs()) else {
+        return false;
+    };
+    if matches!(
+        binary.op_kind(),
+        Some(SyntaxKind::AMP_AMP | SyntaxKind::PIPE_PIPE)
+    ) {
+        return conditional_condition_cannot_fail(ctx, &lhs)
+            && conditional_condition_cannot_fail(ctx, &rhs);
+    }
+    if !matches!(binary.op_kind(), Some(SyntaxKind::EQ_EQ | SyntaxKind::NEQ)) {
+        return false;
+    }
+    [lhs, rhs].into_iter().all(|expr| {
+        ctx.sema
+            .type_of_expr(ctx.file, &expr)
+            .is_some_and(|ty| {
+                matches!(
+                    ty,
+                    Ty::Null | Ty::Class(..) | Ty::Array(_) | Ty::TypeParam(_)
+                )
+            })
+            && conditional_receiver_bindings(ctx, &expr, &mut Vec::new())
+                .is_some_and(|may_throw| !may_throw)
+            || matches!(unparenthesized(expr), Some(ast::Expr::Literal(l)) if l.syntax().text() == "null")
+    })
+}
+
+fn conditional_receiver_stable(
+    ctx: &AssistCtx<'_>,
+    receiver: &ast::Expr,
+    bindings: &[Definition],
+    may_throw: bool,
+    condition: &ast::Expr,
+) -> bool {
+    let Some(receiver) = unparenthesized(receiver.clone()) else {
+        return false;
+    };
+    if matches!(receiver, ast::Expr::ThisExpr(_) | ast::Expr::SuperExpr(_))
+        || matches!(bindings.last(), Some(Definition::Class(_)))
+    {
+        return true;
+    }
+
+    // Calls can change fields, but not the reference stored in a local or
+    // parameter. A direct local receiver is movable even across an effectful
+    // condition, provided the condition never writes that same local.
+    if let (ast::Expr::NameExpr(_), [Definition::Local(local)]) = (&receiver, bindings) {
+        let inference = hir::infer(ctx.db, local.body);
+        let data = inference.local(local.id);
+        if !matches!(
+            data.kind,
+            hir::LocalKind::LocalClassField | hir::LocalKind::LocalClassMethod
+        ) {
+            return !condition.syntax().descendants().any(|node| {
+                let Some(target) = super::refactor::write_target(&node) else {
+                    return false;
+                };
+                let Some(target) = target.and_then(unparenthesized) else {
+                    return true;
+                };
+                let ast::Expr::NameExpr(name) = target else {
+                    return false;
+                };
+                name.name_ref()
+                    .and_then(|name| ctx.sema.classify_name_ref(ctx.file, &name))
+                    .is_none_or(|def| def == Definition::Local(*local))
+            });
+        }
+    }
+
+    if conditional_changes_receiver(ctx, condition) {
+        return false;
+    }
+
+    // For a chain such as user.child.name, reading child may throw when
+    // user is null. Do not move that dereference across another condition
+    // that may throw, even when the condition has no explicit effects.
+    !may_throw || conditional_condition_cannot_fail(ctx, condition)
+}
+
 /// Moving a conditional across the LHS of an assignment must not change
 /// receiver/index evaluation, or when a compound assignment reads its value.
-/// Also return the resolved binding, so identical branch text cannot hide
-/// different fields or locals (for example a pattern variable shadowing a field).
+/// Return the bindings of both the receiver and target so identical branch text
+/// cannot hide distinct locals (including pattern variables shadowing a field).
 fn conditional_assignment_target(
     ctx: &AssistCtx<'_>,
     lhs: &ast::Expr,
     op: SyntaxKind,
     condition: &ast::Expr,
-) -> Option<Definition> {
+) -> Option<Vec<Definition>> {
+    // A pattern introduced by the condition may shadow a simple name from the
+    // old LHS in just one of the branches. It also may not be in scope at all
+    // when the original branch LHS is moved before the condition.
+    if condition
+        .syntax()
+        .descendants()
+        .filter_map(ast::Name::cast)
+        .any(|decl| {
+            lhs.syntax()
+                .descendants()
+                .filter_map(ast::NameExpr::cast)
+                .filter_map(|name| name.name_ref())
+                .any(|name| name.text() == decl.text())
+        })
+    {
+        return None;
+    }
     match lhs {
         ast::Expr::ParenExpr(paren) => {
             conditional_assignment_target(ctx, &paren.expr()?, op, condition)
@@ -440,28 +661,25 @@ fn conditional_assignment_target(
             let def = ctx.sema.classify_name_ref(ctx.file, &name.name_ref()?)?;
             match &def {
                 Definition::Local(_) if op == SyntaxKind::EQ || cannot_fail(ctx, condition) => {
-                    Some(def)
+                    Some(vec![def])
                 }
-                Definition::Field(_) if op == SyntaxKind::EQ => Some(def),
+                Definition::Field(_) if op == SyntaxKind::EQ => Some(vec![def]),
                 _ => None,
             }
         }
         ast::Expr::FieldAccess(access) if op == SyntaxKind::EQ => {
             let receiver = access.receiver()?;
-            let stable = matches!(receiver, ast::Expr::ThisExpr(_) | ast::Expr::SuperExpr(_))
-                || match &receiver {
-                    ast::Expr::NameExpr(name) => name.name_ref(),
-                    ast::Expr::FieldAccess(access) => access.name_ref(),
-                    _ => None,
-                }
-                .is_some_and(|name| {
-                    matches!(
-                        ctx.sema.classify_name_ref(ctx.file, &name),
-                        Some(Definition::Class(_))
-                    )
-                });
+            let mut bindings = Vec::new();
+            let may_throw = conditional_receiver_bindings(ctx, &receiver, &mut bindings)?;
+            if !conditional_receiver_stable(ctx, &receiver, &bindings, may_throw, condition) {
+                return None;
+            }
             let def = ctx.sema.classify_name_ref(ctx.file, &access.name_ref()?)?;
-            (stable && matches!(def, Definition::Field(_))).then_some(def)
+            if !matches!(def, Definition::Field(_)) {
+                return None;
+            }
+            bindings.push(def);
+            Some(bindings)
         }
         _ => None,
     }
