@@ -220,7 +220,7 @@ pub(crate) fn lookup_methods_where(
     let mut seen: Vec<(Vec<Ty>, usize)> = Vec::new();
     // The other declarations of a signature, with the index of the one that was kept
     let mut dropped: Vec<(usize, MethodCandidate)> = Vec::new();
-    for ty in all_super_tys(
+    for ty in crate::subtype::member_super_tys(
         db,
         platform,
         &Subst::capture_receiver(db, platform, receiver),
@@ -671,7 +671,7 @@ pub fn all_methods_matching(
 ) -> Vec<MethodCandidate> {
     let mut res: Vec<MethodCandidate> = Vec::new();
     let mut seen: Vec<((Name, Vec<Ty>), usize)> = Vec::new();
-    for ty in all_super_tys(
+    for ty in crate::subtype::member_super_tys(
         db,
         platform,
         &Subst::capture_receiver(db, platform, receiver),
