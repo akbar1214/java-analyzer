@@ -379,6 +379,33 @@ pub fn join_parts(description: &str, sections: &str) -> String {
     format!("{description}{sections}").trim().to_owned()
 }
 
+/// A leading @ inside a balanced inline tag is literal content, not a block tag.
+/// Match the same brace nesting as render_inline_tags; unclosed tags do not consume
+/// the rest of the document while the user is typing.
+fn inline_tag_continuation_lines(text: &str) -> Vec<bool> {
+    let mut lines = Vec::new();
+    let mut rest = text;
+    let mut line = 0;
+    let newlines = |s: &str| s.bytes().filter(|&b| b == b'\n').count();
+    while let Some(start) = rest.find("{@") {
+        line += newlines(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = inline_tag_end(after) else {
+            break;
+        };
+        let count = newlines(&after[..end]);
+        if count != 0 {
+            if lines.is_empty() {
+                lines.resize(text.lines().count(), false);
+            }
+            lines[line + 1..=line + count].fill(true);
+        }
+        line += count;
+        rest = &after[end + 1..];
+    }
+    lines
+}
+
 /// 正文是否缺失（按原文判断，渲染成空串的图片之类不算缺失）、渲染后的正文、块标签部分。
 fn javadoc_parts(raw: &str, inherit_doc: &str) -> (bool, String, String) {
     let is_markdown = raw.trim_start().starts_with("///");
@@ -387,7 +414,9 @@ fn javadoc_parts(raw: &str, inherit_doc: &str) -> (bool, String, String) {
         let code_lines = markdown_code_lines(&content);
         (content, code_lines)
     } else {
-        (strip_comment_markers(raw), Vec::new())
+        let content = strip_comment_markers(raw);
+        let code_lines = inline_tag_continuation_lines(&content);
+        (content, code_lines)
     };
 
     // 正文与块标签分开：块标签从行首的 `@` 开始
@@ -524,6 +553,46 @@ mod tests {
     fn keeps_non_tag_angle_brackets() {
         let md = javadoc_to_markdown("/** a < b and List<String> */");
         assert!(md.contains("a < b"), "{md}");
+    }
+
+    #[test]
+    fn multiline_inline_tags_do_not_start_block_tags() {
+        let md = javadoc_to_markdown(
+            r#"/** Example:
+             * <pre>{@code
+             * @Override
+             * public String toString() { return "hi"; }
+             * @param notABlockTag
+             * }</pre>
+             * More explanation.
+             * @param real the real parameter
+             * @return a result
+             */"#,
+        );
+        assert!(md.contains("@Override"), "{md}");
+        assert!(
+            md.contains("public String toString() { return \"hi\"; }"),
+            "{md}"
+        );
+        assert!(md.contains("@param notABlockTag"), "{md}");
+        assert!(md.contains("More explanation."), "{md}");
+        assert!(md.contains("- `real` — the real parameter"), "{md}");
+        assert!(md.contains("a result"), "{md}");
+        assert!(!md.contains("- `notABlockTag`"), "{md}");
+    }
+
+    #[test]
+    fn nested_and_unclosed_inline_tags_preserve_block_tag_boundaries() {
+        let md = javadoc_to_markdown(
+            "/** Before {@literal {\n * @Deprecated\n * }} after.\n * @since 1\n */",
+        );
+        assert!(md.contains("@Deprecated"), "{md}");
+        assert!(md.contains("after."), "{md}");
+        assert!(md.contains("1"), "{md}");
+
+        // An incomplete tag while typing should not swallow real block tags.
+        let md = javadoc_to_markdown("/** Before {@code {\n * @param actual description\n */");
+        assert!(md.contains("- `actual` — description"), "{md}");
     }
 
     #[test]
