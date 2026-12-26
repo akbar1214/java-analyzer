@@ -1447,32 +1447,33 @@ pub(super) fn field_from_parameter(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         return;
     };
     // A final field must be initialized on every normal constructor exit.
-    // Do not generate a field when this edit cannot establish that invariant.
-    if class_body
-        .members()
-        .filter(|member| matches!(member, ast::Member::ConstructorDecl(_)))
-        .count()
-        != 1
-        || hir::can_complete_normally(&ast::Stmt::Block(body.clone())) == Some(false)
-        || body
-            .syntax()
-            .descendants()
-            .filter_map(ast::ReturnStmt::cast)
-            .any(|ret| {
-                !ret.syntax()
-                    .ancestors()
-                    .skip(1)
-                    .take_while(|node| node != body.syntax())
-                    .any(|node| {
-                        matches!(
-                            node.kind(),
-                            SyntaxKind::LAMBDA_EXPR | SyntaxKind::CLASS_BODY
-                        )
-                    })
-            })
-    {
+    // Multiple constructors and early returns still allow a mutable field.
+    let has_early_return = body
+        .syntax()
+        .descendants()
+        .filter_map(ast::ReturnStmt::cast)
+        .any(|ret| {
+            !ret.syntax()
+                .ancestors()
+                .skip(1)
+                .take_while(|node| node != body.syntax())
+                .any(|node| {
+                    matches!(
+                        node.kind(),
+                        SyntaxKind::LAMBDA_EXPR | SyntaxKind::CLASS_BODY
+                    )
+                })
+        });
+    let completion = hir::can_complete_normally(&ast::Stmt::Block(body.clone()));
+    if completion == Some(false) && !has_early_return {
         return;
     }
+    let is_final = !has_early_return
+        && class_body
+            .members()
+            .filter(|member| matches!(member, ast::Member::ConstructorDecl(_)))
+            .count()
+            == 1;
     // A constructor's own type parameters are not in scope on a field.
     if let Some(params) = ctor.type_param_list() {
         for type_param in params.type_params() {
@@ -1539,7 +1540,8 @@ pub(super) fn field_from_parameter(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     } else {
         ""
     };
-    let field_line = format!("private final {ty_text} {name}{dims};");
+    let final_modifier = if is_final { "final " } else { "" };
+    let field_line = format!("private {final_modifier}{ty_text} {name}{dims};");
     let field_edit = match last_field {
         Some(field) => TextEdit::insert(
             field.syntax().text_range().end(),
@@ -1568,7 +1570,32 @@ pub(super) fn field_from_parameter(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let close_start = usize::from(close.text_range().start());
     let line_start = ctx.text[..close_start].rfind('\n').map_or(0, |i| i + 1);
     let assign = format!("this.{name} = {name};");
-    let assign_edit = if ctx.text[line_start..close_start].trim().is_empty() && line_start > 0 {
+    let assign_edit = if has_early_return || completion.is_none() {
+        // Any constructor return may bypass an appended assignment, and
+        // completion analysis is intentionally conservative for complex bodies.
+        // Initialize before the body, but after any explicit this()/super().
+        let statements: Vec<_> = body.statements().collect();
+        let after_invocation = statements
+            .iter()
+            .position(|stmt| {
+                matches!(stmt, ast::Stmt::ExprStmt(expr)
+                    if matches!(expr.expr(), Some(ast::Expr::ExplicitConstructorCall(_))))
+            })
+            .map_or(0, |idx| idx + 1);
+        let Some(first) = statements.get(after_invocation) else {
+            return;
+        };
+        let start = usize::from(first.syntax().text_range().start());
+        let line = ctx.text[..start].rfind('\n').map_or(0, |i| i + 1);
+        if line > 0 && ctx.text[line..start].trim().is_empty() {
+            TextEdit::insert(
+                TextSize::from(line as u32),
+                format!("{stmt_indent}{assign}\n"),
+            )
+        } else {
+            TextEdit::insert(first.syntax().text_range().start(), format!("{assign} "))
+        }
+    } else if ctx.text[line_start..close_start].trim().is_empty() && line_start > 0 {
         TextEdit::insert(
             TextSize::from(line_start as u32),
             format!("{stmt_indent}{assign}\n"),
