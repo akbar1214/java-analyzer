@@ -2867,11 +2867,14 @@ impl Resolver {
                 // `<type>test-jar</type>` 和 `<classifier>tests</classifier>` 都是测试代码的 jar
                 let test_jar =
                     kind == "test-jar" || pending.dep.classifier.as_deref() == Some("tests");
-                result.push(ResolvedDep::Module {
-                    pom,
-                    scope: pending.scope,
-                    test_jar,
-                });
+                // A POM dependency contributes its transitive dependencies, not Java sources.
+                if kind != "pom" {
+                    result.push(ResolvedDep::Module {
+                        pom,
+                        scope: pending.scope,
+                        test_jar,
+                    });
+                }
             } else if kind != "pom" {
                 let dir = self.artifact_dir(&coord.group, &coord.artifact, &version);
                 let stem = format!("{}-{}", coord.artifact, version);
@@ -4244,6 +4247,10 @@ fn import_once(
             // Maven 解析出的依赖是完整的、仲裁过的，代替静态解析的结果
             let this = module_index.get(pom.as_path()).copied();
             for dep in listed {
+                // A reactor POM is not a Java classpath entry either.
+                if dep.kind == "pom" {
+                    continue;
+                }
                 let coord = Coord {
                     group: dep.group.clone(),
                     artifact: dep.artifact.clone(),
