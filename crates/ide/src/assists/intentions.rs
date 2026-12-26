@@ -285,6 +285,81 @@ fn cannot_fail(ctx: &AssistCtx<'_>, expr: &ast::Expr) -> bool {
     })
 }
 
+/// Swapping equals receivers can change null behavior, overload resolution,
+/// and evaluation order. Restrict the rewrite to known final JDK value
+/// classes whose equals(Object) is symmetric on the same class.
+fn symmetric_equals_class(ctx: &AssistCtx<'_>, operand: &ast::Expr) -> Option<hir::ClassId> {
+    let Ty::Class(class, _) = ctx.sema.type_of_expr(ctx.file, operand)? else {
+        return None;
+    };
+    matches!(
+        class.binary_name(ctx.db).as_str(),
+        "java/lang/String"
+            | "java/lang/Boolean"
+            | "java/lang/Byte"
+            | "java/lang/Short"
+            | "java/lang/Integer"
+            | "java/lang/Long"
+            | "java/lang/Character"
+            | "java/lang/Float"
+            | "java/lang/Double"
+    )
+    .then_some(class)
+}
+
+/// A read of a stable, initialized local or a non-null literal has no
+/// observable operand evaluation.
+fn safe_equals_operand(ctx: &AssistCtx<'_>, operand: &ast::Expr) -> bool {
+    fn literal(expr: &ast::Expr) -> bool {
+        matches!(expr, ast::Expr::Literal(lit) if lit.kind().is_some_and(|kind| kind != SyntaxKind::NULL_KW))
+    }
+    if literal(operand) {
+        return true;
+    }
+    if let ast::Expr::ParenExpr(paren) = operand {
+        return paren
+            .expr()
+            .is_some_and(|expr| safe_equals_operand(ctx, &expr));
+    }
+    let ast::Expr::NameExpr(name) = operand else {
+        return false;
+    };
+    let Some(Definition::Local(local)) = name
+        .name_ref()
+        .and_then(|name| ctx.sema.classify_name_ref(ctx.file, &name))
+    else {
+        return false;
+    };
+    let infer = hir::infer(ctx.db, local.body);
+    let data = infer.local(local.id);
+    if data.kind != hir::LocalKind::Local {
+        return false;
+    }
+    let Some(declarator) = ctx
+        .root
+        .covering_element(data.decl_range)
+        .ancestors()
+        .find_map(ast::VariableDeclarator::cast)
+    else {
+        return false;
+    };
+    // A completed new expression or non-null literal assigned directly to
+    // this local cannot be null. Do not assume that a call or another variable is.
+    if !declarator
+        .initializer()
+        .is_some_and(|init| literal(&init) || matches!(init, ast::Expr::NewExpr(_)))
+    {
+        return false;
+    }
+    let refs = ide_db::search::references_in_file(
+        ctx.db,
+        ctx.file,
+        &Definition::Local(local),
+        data.name.as_str(),
+    );
+    !refs.is_empty() && refs.iter().all(|reference| !reference.kind.is_write())
+}
+
 /// 翻转比较：`a == b` → `b == a`，`a < b` → `b > a`；`a.equals(b)` → `b.equals(a)`。
 pub(super) fn flip_binary(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some(token) = cursor_token(ctx) else {
@@ -355,10 +430,16 @@ pub(super) fn flip_binary(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let (Some(arg), None) = (args.next(), args.next()) else {
         return;
     };
-    // 实参是基本类型或者 null 时翻过来就编不过了
-    match ctx.sema.type_of_expr(ctx.file, &arg) {
-        Some(Ty::Class(..)) => {}
-        _ => return,
+    // Arbitrary equals overloads and nullable or effectful operands cannot
+    // be swapped. Require the same known final JDK value class on both sides.
+    let Some(class) = symmetric_equals_class(ctx, &receiver) else {
+        return;
+    };
+    if symmetric_equals_class(ctx, &arg) != Some(class)
+        || !safe_equals_operand(ctx, &receiver)
+        || !safe_equals_operand(ctx, &arg)
+    {
+        return;
     }
     let arg_text = match &arg {
         ast::Expr::NameExpr(_)
