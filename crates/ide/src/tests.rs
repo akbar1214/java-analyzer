@@ -3346,6 +3346,106 @@ fn conditional_rewrites_preserve_lhs_evaluation_and_numeric_conversion() {
 }
 
 #[test]
+fn conditional_rewrites_allow_stable_field_receivers() {
+    let prefix = "class C { C user; C child; int value; boolean check(){user=child;return true;} C next(){return user;}";
+    for (id, body, expected) in [
+        (
+            "if_to_ternary",
+            "void f(boolean b){ $0if(b)user.value=1;else user.value=2; }",
+            "user.value = b ? 1 : 2;",
+        ),
+        (
+            "ternary_to_if",
+            "void f(boolean b){ user.value=b $0? 1 : 2; }",
+            "user.value = 1;",
+        ),
+        (
+            "if_to_ternary",
+            "void f(C p){ $0if(check())p.value=1;else p.value=2; }",
+            "p.value = check() ? 1 : 2;",
+        ),
+        (
+            "ternary_to_if",
+            "void f(){ C p=user; p.value=check() $0? 1 : 2; }",
+            "p.value = 1;",
+        ),
+        (
+            "if_to_ternary",
+            "void f(C p, int x){ $0if(++x>0)p.value=1;else p.value=2; }",
+            "p.value = ++x>0 ? 1 : 2;",
+        ),
+        (
+            "if_to_ternary",
+            "void f(boolean b){ $0if(!b)this.user.child.value=1;else this.user.child.value=2; }",
+            "this.user.child.value = !b ? 1 : 2;",
+        ),
+        (
+            "if_to_ternary",
+            "void f(C p){ $0if(p!=null)user.child.value=1;else user.child.value=2; }",
+            "user.child.value = p!=null ? 1 : 2;",
+        ),
+    ] {
+        let source = format!("{prefix}{body}}}");
+        let text = assist(&fixture(&source), id).unwrap_or_else(|| panic!("{id}: {source}"));
+        assert!(text.contains(expected), "{text}");
+    }
+}
+
+#[test]
+fn conditional_rewrites_reject_receiver_mutation_or_binding_changes() {
+    let prefix = "class C { C user; C child; int value; boolean check(){user=child;return true;} C next(){return user;}";
+    for (id, body) in [
+        (
+            "if_to_ternary",
+            "void f(C p){ $0if((p=child)!=null)p.value=1;else p.value=2; }",
+        ),
+        (
+            "ternary_to_if",
+            "void f(C p){ p.value=(p=child)!=null $0? 1 : 2; }",
+        ),
+        (
+            "if_to_ternary",
+            "void f(){ $0if(check())user.value=1;else user.value=2; }",
+        ),
+        (
+            "if_to_ternary",
+            "void f(C p){ $0if(check())p.child.value=1;else p.child.value=2; }",
+        ),
+        (
+            "ternary_to_if",
+            "void f(boolean b){ next().value=b $0? 1 : 2; }",
+        ),
+        (
+            "if_to_ternary",
+            "void f(boolean b){ $0if(b)next().value=1;else next().value=2; }",
+        ),
+        (
+            "if_to_ternary",
+            "void f(Object o){ $0if(o instanceof C user)user.value=1;else user.value=2; }",
+        ),
+        (
+            "ternary_to_if",
+            "void f(Object o){ user.value=o instanceof C user $0? 1 : 2; }",
+        ),
+        (
+            "if_to_ternary",
+            "void f(int n){ $0if(1/n>0)user.child.value=1;else user.child.value=2; }",
+        ),
+        (
+            "if_to_ternary",
+            r#"void f(Object x){ $0if("" + x == "x")user.value=1;else user.value=2; }"#,
+        ),
+        (
+            "if_to_ternary",
+            "static class Other{static boolean flag;} void f(){ $0if(Other.flag)user.value=1;else user.value=2; }",
+        ),
+    ] {
+        let source = format!("{prefix}{body}}}");
+        assert!(assist(&fixture(&source), id).is_none(), "{id}: {source}");
+    }
+}
+
+#[test]
 fn assist_convert_to_enhanced_for_rejects_modified_collections() {
     for body in [
         // 体里给数组重新赋值
