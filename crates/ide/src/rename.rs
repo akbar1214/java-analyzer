@@ -22,7 +22,9 @@ use hir::{
     FieldId, LocalDef, MethodId, Modifiers, Name, Semantics, Ty,
 };
 use ide_db::{
-    overrides::{overridden_methods, same_ty, OverriddenMethod},
+    overrides::{
+        overridden_methods, overridden_methods_of, same_ty, OverriddenMethod, OverrideSource,
+    },
     search::{find_references_with_docs, refers_to},
     TextEdit,
 };
@@ -522,6 +524,97 @@ fn same_type_param_bounds(db: &dyn Db, sub: MethodId, overridden: &OverriddenMet
     })
 }
 
+/// Compare a declaration with its ancestors under a hypothetical new name,
+/// reusing the same generic substitution, accessibility and erasure rules as
+/// ordinary override discovery.
+fn overridden_with_name(db: &dyn Db, method: MethodId, name: &Name) -> Vec<OverriddenMethod> {
+    let sig = method_sig(db, method);
+    let root = hir::this_ty(db, method.class);
+    let is_anonymous = hir::class_header(db, method.class)
+        .is_some_and(|data| data.flags.contains(Modifiers::ANONYMOUS));
+    overridden_methods_of(
+        db,
+        &OverrideSource {
+            root: &root,
+            class: method.class,
+            root_is_self: true,
+            name,
+            params: &sig.params,
+            n_type_params: sig.n_type_params as usize,
+            method: Some(method),
+            is_anonymous,
+        },
+    )
+    .methods
+    .into_iter()
+    .filter(|parent| same_type_param_bounds(db, method, parent))
+    .collect()
+}
+
+/// Renaming an override family must not create new override or hiding
+/// relationships with declarations outside the family. Besides illegal final,
+/// visibility, return-type or static/instance conflicts, a newly legal override
+/// could change dispatch for an existing call that is not part of the rename.
+fn check_new_override_relationships(
+    db: &dyn Db,
+    family: &[MethodId],
+    old_name: &Name,
+    new_name: &str,
+) -> Result<(), String> {
+    let new_name = Name::new(new_name);
+    let family_set: FxHashSet<_> = family.iter().copied().collect();
+    let conflict = || {
+        base_db::tr!(
+            "重命名为 `{new_name}` 会产生新的方法覆写或隐藏关系",
+            "Renaming to `{new_name}` would introduce a new method override or hiding relationship"
+        )
+    };
+    // Renamed methods may start overriding an existing method in a supertype.
+    for &member in family {
+        if overridden_with_name(db, member, &new_name)
+            .iter()
+            .any(|parent| !family_set.contains(&parent.method))
+        {
+            return Err(conflict());
+        }
+    }
+    // Or an existing method in a subtype may start overriding a renamed
+    // method. Compare that subtype declaration with the family's old name in
+    // the current hierarchy: the resulting signature relation is the one it
+    // would have with the newly named declaration.
+    let arities: FxHashSet<_> = family
+        .iter()
+        .map(|&method| method_sig(db, method).params.len())
+        .collect();
+    let mut checked_classes = FxHashSet::default();
+    for &member in family {
+        for sub in all_subclasses(db, member.class) {
+            if !checked_classes.insert(sub) {
+                continue;
+            }
+            let Some(data) = class_data(db, sub) else {
+                continue;
+            };
+            for (idx, other) in data.methods_named(&new_name) {
+                let candidate = MethodId { class: sub, idx };
+                if other.is_constructor
+                    || !arities.contains(&other.params.len())
+                    || family_set.contains(&candidate)
+                {
+                    continue;
+                }
+                if overridden_with_name(db, candidate, old_name)
+                    .iter()
+                    .any(|parent| family_set.contains(&parent.method))
+                {
+                    return Err(conflict());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn check_conflicts(db: &dyn Db, def: &Definition, new_name: &str) -> Result<(), String> {
     match def {
         Definition::Local(local) => {
@@ -795,6 +888,7 @@ pub(crate) fn rename(
         Definition::Method(method) => {
             check_overridden_renameable(db, *method)?;
             let family = method_family(db, *method);
+            check_new_override_relationships(db, &family, &old_name, new_name)?;
             for member in &family {
                 let member_def = Definition::Method(*member);
                 check_renameable(db, &member_def).map_err(|_| {
