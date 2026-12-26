@@ -3225,6 +3225,37 @@ fn assist_implement_methods_and_add_override() {
 }
 
 #[test]
+fn field_from_parameter_requires_definite_initialization_and_visible_type() {
+    for source in [
+        "class C { C(int va$0lue){} C(){} }",
+        "class C { C(int va$0lue){ if(value < 0) return; } }",
+        "class C { <T> C(T va$0lue){} }",
+        "class P { int value=7; } class C extends P { C(int va$0lue){} int read(){return value;} }",
+        "class C { C(int va$0lue){ throw new IllegalStateException(); } }",
+        "class C { C(int va$0lue){ if(value<0) throw new IllegalStateException(); else throw new IllegalArgumentException(); } }",
+        "class C { C(int va$0lue){ while(true){} } }",
+        "class C { C(int va$0lue){ {throw new IllegalStateException();} } }",
+    ] {
+        let fx = fixture(source);
+        assert!(assist(&fx, "field_from_parameter").is_none(), "{source}");
+    }
+    let fx = fixture("class C { C(int va$0lue[]){} }");
+    let text = assist(&fx, "field_from_parameter").unwrap();
+    assert!(text.contains("private final int value[];"), "{text}");
+    assert!(text.contains("this.value = value;"), "{text}");
+    for source in [
+        "class C<T> { C(T va$0lue){} }",
+        "class C { <T> C(int va$0lue){} }",
+        "class C { C(int va$0lue){ Runnable r=()->{return;}; } }",
+        "class C { C(int va$0lue){ if(value<0) throw new IllegalStateException(); } }",
+        "class C { C(int va$0lue){ while(true){ if(value<0) break; value--; } } }",
+    ] {
+        let fx = fixture(source);
+        assert!(assist(&fx, "field_from_parameter").is_some(), "{source}");
+    }
+}
+
+#[test]
 fn assist_extract_variable() {
     let source = "class Main {\n    int f(int a, int b) {\n        return a * b + 1;\n    }\n}\n";
     let fx = fixture(source);
