@@ -1060,6 +1060,53 @@ pub(super) fn extract_constant(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
 // 删除未使用的形参
 // ---------------------------------------------------------------------------
 
+// Parameter removal intentionally drops the unused argument, and moving
+// parameters can reorder reads. An exception on a read (array bounds, null
+// receiver, unboxing, division, cast, etc.) is not itself a side effect.
+// Neither is the class initialization a static field or enum constant can
+// trigger. Reject writes, calls and the implicit `toString()` of a string
+// concatenation, without trying to prove that every read is total.
+fn has_argument_side_effects(sema: &Semantics<'_>, file: SourceFile, expr: &ast::Expr) -> bool {
+    expr.syntax().descendants().any(|node| {
+        if matches!(node.kind(), SyntaxKind::METHOD_CALL | SyntaxKind::NEW_EXPR)
+            || write_target(&node).is_some()
+        {
+            return true;
+        }
+        if let Some(binary) = ast::BinaryExpr::cast(node.clone()) {
+            if binary.op_kind() == Some(SyntaxKind::PLUS)
+                && matches!(
+                    sema.type_of_expr(file, &ast::Expr::BinaryExpr(binary.clone())),
+                    Some(Ty::Class(class, _)) if class.binary_name(sema.db) == "java/lang/String"
+                )
+            {
+                // String concatenation on an arbitrary object implicitly
+                // invokes its overridable toString(). Primitive values,
+                // String, null and the final primitive wrappers are safe.
+                return [binary.lhs(), binary.rhs()].into_iter().any(|operand| {
+                    let Some(ty) = operand.and_then(|expr| sema.type_of_expr(file, &expr)) else {
+                        return true;
+                    };
+                    !ty.is_primitive()
+                        && !matches!(&ty, Ty::Null | Ty::Array(_))
+                        && !matches!(&ty, Ty::Class(class, _) if class.binary_name(sema.db) == "java/lang/String")
+                        && ty.unboxed(sema.db).is_none()
+                });
+            }
+        }
+        false
+    })
+}
+
+// Fixed arity and varargs overloads can compete after a signature rewrite,
+// even if their declared parameter counts differ.
+fn overlaps_invocation_arity(new_arity: usize, varargs: bool, other: &hir::MethodData) -> bool {
+    let new_min = new_arity.saturating_sub(usize::from(varargs));
+    let other_arity = other.params.len();
+    let other_min = other_arity.saturating_sub(usize::from(other.is_varargs()));
+    (varargs || new_arity >= other_min) && (other.is_varargs() || other_arity >= new_min)
+}
+
 /// 光标在一个没被用到的形参上：从声明和所有调用处删掉它。
 /// 只处理不参与覆写的方法（`private` 或 `static`），否则要改整条覆写链。
 pub(super) fn remove_unused_parameter(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
@@ -1118,6 +1165,17 @@ pub(super) fn remove_unused_parameter(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>
     else {
         return;
     };
+    let new_arity = param_ranges.len() - 1;
+    // A same-named overload at the new arity can collide with the rewritten
+    // declaration or capture an existing call, including a varargs call.
+    if data.methods.iter().enumerate().any(|(i, other)| {
+        i != method.idx as usize
+            && !other.is_constructor
+            && other.name == method_data.name
+            && overlaps_invocation_arity(new_arity, method_data.is_varargs(), other)
+    }) {
+        return;
+    }
     let Some(decl_removal) = list_element_removal(&param_ranges, idx) else {
         return;
     };
@@ -1145,18 +1203,8 @@ pub(super) fn remove_unused_parameter(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>
         if args.len() != param_ranges.len() {
             return;
         }
-        // 被删掉的实参不能有副作用
-        let pure = args[idx].syntax().descendants().all(|n| {
-            !matches!(
-                n.kind(),
-                SyntaxKind::METHOD_CALL
-                    | SyntaxKind::NEW_EXPR
-                    | SyntaxKind::ASSIGN_EXPR
-                    | SyntaxKind::POSTFIX_EXPR
-                    | SyntaxKind::UNARY_EXPR
-            )
-        });
-        if !pure {
+        // Keep ordinary reads available even if they could throw.
+        if has_argument_side_effects(&ctx.sema, file, &args[idx]) {
             return;
         }
         let arg_ranges: Vec<TextRange> = args.iter().map(|a| a.syntax().text_range()).collect();
@@ -1854,13 +1902,20 @@ pub(super) fn move_parameter(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         return;
     };
     // 交换之后不能和同名、参数个数相同的重载混淆
-    let overloaded = class_data(db, method.class).is_some_and(|data| {
-        let this = &data.methods[method.idx as usize];
-        data.methods
-            .iter()
-            .filter(|m| m.name == this.name && m.params.len() == this.params.len())
-            .count()
-            > 1
+    let Some(data) = class_data(db, method.class) else {
+        return;
+    };
+    let Some(method_data) = data.methods.get(method.idx as usize) else {
+        return;
+    };
+    if method_data.params.len() != params.len() {
+        return;
+    }
+    let overloaded = data.methods.iter().enumerate().any(|(i, other)| {
+        i != method.idx as usize
+            && !other.is_constructor
+            && other.name == method_data.name
+            && overlaps_invocation_arity(params.len(), method_data.is_varargs(), other)
     });
     if overloaded {
         return;
@@ -1914,8 +1969,8 @@ pub(super) fn move_parameter(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
                 .unwrap_or_default();
             // 方法引用、实参个数对不上的调用：不能安全地改。交换会改变求值顺序，实参必须没有副作用
             if args.len() != params.len()
-                || !is_pure_argument(&args[first])
-                || !is_pure_argument(&args[second])
+                || has_argument_side_effects(&ctx.sema, file, &args[first])
+                || has_argument_side_effects(&ctx.sema, file, &args[second])
             {
                 ok = false;
                 break;

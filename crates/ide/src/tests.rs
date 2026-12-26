@@ -4194,6 +4194,82 @@ class Main { int f() { return Util.twice(1, 2) + Util.twice(3, 4); } }
 }
 
 #[test]
+fn remove_unused_parameter_preserves_argument_side_effects_and_overloads() {
+    for source in [
+        "class Main { private int f(int unused) { return 7; } int g(int x) { return f(x++); } }",
+        "class Main { private int f(int unused) { return 7; } int g(int x) { return f(--x); } }",
+        "class Main { private int f(int unused) { return 7; } int g(int x) { return f(x = 2); } }",
+        "class Main { int side() { return 3; } private int f(int unused) { return 7; } int g() { return f(side()); } }",
+        "class Main { private int f(Object unused) { return 7; } int g() { return f(new Object()); } }",
+        r#"class Main { private int f(String unused) { return 7; } int g(Object obj) { return f("v=" + obj); } }"#,
+        "class Main { private int f(int unused) { return 7; } private int f() { return 8; } int g() { return f(0); } }",
+        "class Main { private int f(int unused) { return 7; } private int f(String... values) { return 8; } int g() { return f(0); } }",
+    ] {
+        assert!(assist_on_selection(source, "unused", "remove_unused_parameter").is_none(), "{source}");
+    }
+    for source in [
+        "class Main { private int f(int unused) { return 7; } int g(int n) { return f(1 / n); } }",
+        "class Main { int value; private int f(int unused) { return 7; } int g(Main obj) { return f(obj.value); } }",
+        "class Main { private int f(int unused) { return 7; } int g(int[] a) { return f(a[0]); } }",
+        "class Main { private int f(int unused) { return 7; } int g(Integer boxed) { return f(boxed); } }",
+        "class Main { private int f(int unused) { return 7; } int g(Integer boxed) { return f(boxed + 1); } }",
+        "class Main { private int f(String unused) { return 7; } int g(Object obj) { return f((String) obj); } }",
+        "class Main { private int f(int unused) { return 7; } int g(int[] items) { return f(items.length); } }",
+        "class Main { private int f(int unused) { return 7; } int g(int a, int b) { return f(a / b); } }",
+        "class Main { private int f(int unused) { return 7; } int g(int a) { return f(-a); } }",
+        "class Main { private int f(boolean unused) { return 7; } int g(boolean x) { return f(!x); } }",
+        r#"class Main { private int f(String unused) { return 7; } int g(String x) { return f("v=" + x); } }"#,
+        "class Main { private int f(int unused) { return 7; } int g() { return f(1); } }",
+        "class Main { private int f(int unused) { return 7; } int g(int n) { return f(n); } }",
+        "class Main { private int f(int unused) { return 7; } int g(int n) { return f(n + 1); } }",
+        "class Main { private int f(String unused) { return 7; } int g(String s) { return f(s); } }",
+        "class Main { int value; private int f(int unused) { return 7; } int g() { return f(this.value); } }",
+        "class Main { static int value; private int f(int unused) { return 7; } int g() { return f(value); } }",
+        "class Main { private int f(int unused) { return 7; } int g(int n) { return f(n / 2); } }",
+        "class Main { private int f(int unused) { return 7; } int g(boolean flag) { return f(flag ? 1 : 2); } }",
+        "class Main { private int f(int unused) { return 7; } int g(long n) { return f((int) n); } }",
+        "class Main { private int f(Object unused) { return 7; } int g() { return f(1); } }",
+        "class Main { private int f(String unused) { return 7; } int g() { return f(null); } }",
+        "class Main { volatile int value; private int f(int unused) { return 7; } int g() { return f(value); } }",
+        "class Main { static class Other { static int value = 7; } private int f(int unused) { return 7; } int g() { return f(Other.value); } }",
+        "class Main { enum Mode { A } private int f(Mode unused) { return 7; } int g() { return f(Mode.A); } }",
+    ] {
+        assert!(assist_on_selection(source, "unused", "remove_unused_parameter").is_some(), "{source}");
+    }
+}
+
+#[test]
+fn move_parameter_preserves_argument_side_effects_and_overloads() {
+    for (source, first, second) in [
+        ("class Main { private int f(int first, int second) { return first + second; } int g(int x) { return f(x++, x); } }", "first", "second"),
+        ("class Main { private int f(int first, int second) { return first + second; } int g(int x) { return f(x, --x); } }", "first", "second"),
+        ("class Main { private int f(int first, int second) { return first + second; } int g(int x) { return f(x = 2, x); } }", "first", "second"),
+        ("class Main { int side() { return 1; } private int f(int first, int second) { return first + second; } int g() { return f(side(), side()); } }", "first", "second"),
+        (r#"class Main { private String f(String first, String second) { return first + second; } String g(Object x, Object y) { return f("v=" + x, "v=" + y); } }"#, "first", "second"),
+        ("class Main { private int f(int first, String second) { return 7; } private int f(Object... values) { return 8; } int g() { return f(1, \"x\") + f(\"x\", 1); } }", "first", "second"),
+    ] {
+        assert!(assist_on_selection(source, first, "move_parameter_right").is_none(), "{source}");
+        assert!(assist_on_selection(source, second, "move_parameter_left").is_none(), "{source}");
+    }
+    for source in [
+        "class Main { int value; private int f(int first, int second) { return first + second; } int g(int n, Main obj) { return f(1 / n, obj.value); } }",
+        "class Main { private int f(int first, int second) { return first + second; } int g(Integer boxed, int n) { return f(boxed, 1 / n); } }",
+        "class Main { private int f(int first, int second) { return first + second; } int g(int[] a, int n) { return f(a[0], 1 / n); } }",
+        "class Main { int value; private int f(int first, int second) { return first - second; } int g(Main user, int[] items) { return f(user.value, items.length); } }",
+        "class Main { private int f(int first, int second) { return first - second; } int g(int x, int y) { return f(-x, y / x); } }",
+        "class Main { private int f(int first, int second) { return first - second; } int g(int n) { return f(n + 1, 3); } }",
+        "class Main { private int f(int first, int second) { return first + second; } int g(int n) { return f(1 / n, 3); } }",
+        "class Main { private int f(int first, int second) { return first + second; } int g(Integer boxed) { return f(boxed, 3); } }",
+        "class Main { int a, b; private int f(int first, int second) { return first - second; } int g() { return f(this.a, this.b); } }",
+        "class Main { private int f(int first, int second) { return first - second; } int g(int n) { return f(n / 2, n + 1); } }",
+        "class Main { volatile int v; private int f(int first, int second) { return first + second; } int g(int x) { return f(v, x); } }",
+    ] {
+        assert!(assist_on_selection(source, "first", "move_parameter_right").is_some(), "{source}");
+        assert!(assist_on_selection(source, "second", "move_parameter_left").is_some(), "{source}");
+    }
+}
+
+#[test]
 fn assist_invert_if() {
     let fx = fixture(
         "class Main {\n    int f(int a) {\n        i$0f (a == 0) {\n            return 1;\n        } else {\n            return 2;\n        }\n    }\n}\n",
