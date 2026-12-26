@@ -1775,7 +1775,7 @@ pub(crate) fn assists(db: &dyn Db, range: FileRange) -> Vec<Assist> {
 
 /// 整个文件里不改变行为的修复一次应用（保存时的 `source.fixAll`）：多余的写法、可以简化的
 /// API 调用、不必要的装箱、可以用 `<>` 的类型实参。会改变行为的（比如给异常补上 `throw`、
-/// 把 int 运算改成 long）和需要斟酌的（`Map` API、try-with-resources）不在其中。
+/// 把 int 运算改成 long）和需要斟酌的（`Map` API、Stream API、try-with-resources）不在其中。
 /// 互相重叠的修复只取靠前的一个。没有可修的时为 `None`。
 pub(crate) fn fix_all(db: &dyn Db, file_id: base_db::FileId) -> Option<Assist> {
     use ide_diagnostics::DiagnosticCode as Code;
@@ -1785,6 +1785,11 @@ pub(crate) fn fix_all(db: &dyn Db, file_id: base_db::FileId) -> Option<Assist> {
         let excluded = matches!(
             fix.diagnostic.code,
             Code::MapApi
+                // Stream.findFirst/findAny can throw on a selected null;
+                // anyMatch/noneMatch need not. Collection.stream/forEach
+                // may also dispatch to different overrides. Keep these
+                // suggestions opt-in, not part of behavior-preserving cleanup.
+                | Code::StreamApiChain
                 | Code::TryWithResources
                 | Code::ThrowableNotThrown
                 | Code::IntMultiplicationToLong

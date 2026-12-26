@@ -25,6 +25,33 @@ class Main {
         System.out.println(any + " " + none + same + s);
     }
 
+    static String stringReceiver() {
+        throw new IllegalStateException();
+    }
+
+    static Collections sortReceiver() {
+        throw new IllegalStateException();
+    }
+
+    void unsafe(List<String> names, int[] ints, String[] array, int[][] nested) {
+        Stream<int[]> primitive = Arrays./*@primitive*/asList(ints).stream();
+        Stream<String[]> singleton = Arrays.<String[]>/*@singleton*/asList(array).stream();
+        long nestedCount = Arrays./*@nested*/asList(nested).stream().count();
+        String missing = "n=" + /*@nullValue*/String.valueOf(null);
+        String evaluated = "n=" + /*@stringReceiver*/stringReceiver().valueOf(1);
+        sortReceiver()./*@sortReceiver*/sort(names);
+    }
+
+    static class CustomList extends ArrayList<String> {
+        @Override public Stream<String> stream() {
+            return Stream.of("custom");
+        }
+    }
+
+    void custom(CustomList list) {
+        list./*@custom*/stream().forEach(System.out::println);
+    }
+
     void fine(List<String> names, String text, char[] chars, Stream<Integer> ints) {
         // 位置有用的 indexOf、字符参数、char[]、数值拼接、类型变化的 map：都不报
         int at = text.indexOf("x");
@@ -62,3 +89,11 @@ class Main {
 //? assist fix_redundancy idx ; has "if (text.contains(\"x\")) {"
 //? assist fix_redundancy idx2 ; has "if (!names.contains(\"a\")) {"
 //? assist fix_redundancy vo ; has "String s = \"n=\" + count;"
+//? noassist fix_redundancy primitive
+//? noassist fix_redundancy singleton
+//? diag stream-api-chain nested
+//? assist fix_redundancy nested ; has "long nestedCount = Arrays.stream(nested).count();"
+//? noassist fix_redundancy nullValue
+//? noassist fix_redundancy stringReceiver
+//? noassist fix_redundancy sortReceiver
+//? noassist fix_redundancy custom

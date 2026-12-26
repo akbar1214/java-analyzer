@@ -7229,6 +7229,35 @@ fn assist_extract_variable_replace_all_not_before_constructor_call() {
 }
 
 #[test]
+fn fix_all_does_not_change_stream_evaluation_or_drop_static_receiver_effects() {
+    let fx = fixture(
+        r#"
+import java.util.List;
+import java.util.stream.Stream;
+class Main {
+    static String receiver() { throw new RuntimeException(); }
+    void f(Stream<String> stream, List<String> names) {
+        boolean present = stream.filter(s -> s == null).findFirst().isPresent();
+        names.stream().forEach(s -> System.out.println(s));
+        String evaluated = "n=" + receiver().valueOf(1);
+        String safe = "n=" + String.valueOf(1);
+        System.out.println(evaluated + safe + present);
+    }
+}
+"#,
+    );
+    let fix = crate::assists::fix_all(&fx.db, fx.file().file_id).expect("safe valueOf edit");
+    let text = apply_change(&fx, &fix.change).remove(0).1;
+    assert!(
+        text.contains("stream.filter(s -> s == null).findFirst().isPresent()"),
+        "{text}"
+    );
+    assert!(text.contains("names.stream().forEach"), "{text}");
+    assert!(text.contains("receiver().valueOf(1)"), "{text}");
+    assert!(text.contains("String safe = \"n=\" + 1;"), "{text}");
+}
+
+#[test]
 fn fix_all_preserves_array_dimension_annotations_and_comments() {
     let fx = fixture(
         r#"
