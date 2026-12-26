@@ -21299,6 +21299,41 @@ class Main<T, U> {
     /// #596：原始接收者上只擦除实例字段。静态字段 `Box.names` 的类型仍是
     /// `List<String>`（JLS §4.8），实例字段 `value` 仍然擦成 `Object`。
     #[test]
+    fn raw_inherited_fields_use_erased_supertype_projection() {
+        let diags = check(
+            r#"
+class Main {
+    static class Parent<T> { T field; T[] array; static String name; }
+    static class Child<T> extends Parent<String> {}
+    static class Fixed extends Parent<String> {}
+    void bad(Child raw, Fixed fixed, Child<Integer> typed) {
+        String a = raw.field;
+        String[] b = raw.array;
+        String c = fixed.field;
+        String d = typed.field;
+        Object e = raw.field;
+        String f = Child.name;
+    }
+    static class Inherited extends Child {
+        String bad() { return field; }
+        String[] badArray() { return array; }
+    }
+}
+"#,
+        );
+        let mismatches: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            mismatches,
+            ["raw.field", "raw.array", "field", "array"],
+            "{diags:?}"
+        );
+    }
+
+    #[test]
     fn raw_receivers_do_not_erase_static_fields() {
         let fx = fixture(
             r#"
