@@ -809,79 +809,119 @@ pub(super) fn lambda_to_method_ref(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     ));
 }
 
-/// A bound method reference evaluates and null-checks its receiver immediately.
-/// A lambda would instead read/evaluate it on each invocation. Only receivers
-/// with a stable, definitely non-null value can be reused in the lambda body.
-fn stable_bound_receiver(ctx: &AssistCtx<'_>, receiver: &ast::Expr) -> bool {
-    fn non_null_value(expr: &ast::Expr) -> bool {
-        match expr {
-            ast::Expr::ThisExpr(_) | ast::Expr::SuperExpr(_) | ast::Expr::ClassLiteral(_) => true,
-            ast::Expr::Literal(lit) => matches!(
-                lit.kind(),
-                Some(SyntaxKind::STRING_LITERAL | SyntaxKind::TEXT_BLOCK)
-            ),
-            ast::Expr::ParenExpr(paren) => paren.expr().is_some_and(|expr| non_null_value(&expr)),
-            _ => false,
-        }
-    }
-    if non_null_value(receiver) {
-        return true;
-    }
-    if let ast::Expr::ParenExpr(paren) = receiver {
-        return paren
-            .expr()
-            .is_some_and(|expr| stable_bound_receiver(ctx, &expr));
-    }
-    let ast::Expr::NameExpr(name) = receiver else {
-        return false;
-    };
-    let Some(Definition::Local(local)) = name
-        .name_ref()
-        .and_then(|name| ctx.sema.classify_name_ref(ctx.file, &name))
-    else {
-        return false;
-    };
+/// A lambda may capture local variables only when they are final or
+/// effectively final. Unlike fields, even reassignment after this reference
+/// would make the resulting lambda fail to compile.
+fn capturable_receiver_local(ctx: &AssistCtx<'_>, local: hir::LocalDef) -> bool {
     let infer = hir::infer(ctx.db, local.body);
     let data = infer.local(local.id);
-    if data.kind != hir::LocalKind::Local {
-        return false;
-    }
-    let Some(declarator) = ctx
-        .root
-        .covering_element(data.decl_range)
-        .ancestors()
-        .find_map(ast::VariableDeclarator::cast)
-    else {
-        return false;
-    };
-    let Some(decl) = declarator
-        .syntax()
-        .parent()
-        .and_then(ast::LocalVarDecl::cast)
-    else {
-        return false;
-    };
-    if !declarator
-        .initializer()
-        .is_some_and(|init| matches!(init, ast::Expr::NewExpr(_)) || non_null_value(&init))
-    {
-        return false;
-    }
-    if decl.modifier_list().is_some_and(|mods| {
-        mods.keywords()
-            .any(|token| token.kind() == SyntaxKind::FINAL_KW)
-    }) {
+    if data.kind == hir::LocalKind::LocalClassField {
         return true;
     }
-    // With a non-null initializer, every later assignment would make the
-    // local non-effectively-final and would also change the snapshot.
+    if data.kind == hir::LocalKind::Local {
+        // An explicitly final blank local may have an initialization assignment.
+        let declared_final = ctx
+            .root
+            .covering_element(data.decl_range)
+            .ancestors()
+            .find_map(ast::VariableDeclarator::cast)
+            .and_then(|declarator| declarator.syntax().parent())
+            .and_then(ast::LocalVarDecl::cast)
+            .and_then(|decl| decl.modifier_list())
+            .is_some_and(|mods| {
+                mods.keywords()
+                    .any(|token| token.kind() == SyntaxKind::FINAL_KW)
+            });
+        if declared_final {
+            return true;
+        }
+    }
     let refs = ide_db::search::references_in_file(
         ctx.db,
         ctx.file,
         &Definition::Local(local),
         data.name.as_str(),
     );
-    !refs.is_empty() && refs.iter().all(|reference| !reference.kind.is_write())
+    !refs.is_empty()
+        && refs.iter().all(|reference| {
+            if reference.kind.is_write() {
+                return false;
+            }
+            // The reference search sees a parenthesized assignment target as
+            // a read. Check its outer expression as well.
+            let Some(mut expr) = ctx
+                .root
+                .covering_element(reference.range)
+                .ancestors()
+                .find(|node| node.kind() == SyntaxKind::NAME_EXPR)
+            else {
+                return true;
+            };
+            while let Some(parent) = expr.parent().filter(|p| p.kind() == SyntaxKind::PAREN_EXPR) {
+                expr = parent;
+            }
+            let Some(parent) = expr.parent() else {
+                return true;
+            };
+            if let Some(assign) = ast::AssignExpr::cast(parent.clone()) {
+                return assign.lhs().is_none_or(|lhs| lhs.syntax() != &expr);
+            }
+            !matches!(
+                parent.kind(),
+                SyntaxKind::UNARY_EXPR | SyntaxKind::POSTFIX_EXPR
+            ) || !parent
+                .children_with_tokens()
+                .filter_map(|it| it.into_token())
+                .any(|token| {
+                    matches!(
+                        token.kind(),
+                        SyntaxKind::PLUS_PLUS | SyntaxKind::MINUS_MINUS
+                    )
+                })
+        })
+}
+
+/// Follow the usual convenience-refactoring behavior for simple reads:
+/// names and field accesses remain available even though a bound reference
+/// originally null-checks and snapshots its receiver at creation time.
+/// Don't defer calls, construction, assignment or increment/decrement, and
+/// avoid producing a lambda that captures a non-effectively-final local.
+fn simple_bound_receiver(ctx: &AssistCtx<'_>, receiver: &ast::Expr) -> bool {
+    let simple =
+        |expr: Option<ast::Expr>| expr.is_some_and(|expr| simple_bound_receiver(ctx, &expr));
+    match receiver {
+        ast::Expr::ThisExpr(_)
+        | ast::Expr::SuperExpr(_)
+        | ast::Expr::ClassLiteral(_)
+        | ast::Expr::Literal(_) => true,
+        ast::Expr::NameExpr(name) => match name
+            .name_ref()
+            .and_then(|name| ctx.sema.classify_name_ref(ctx.file, &name))
+        {
+            Some(Definition::Local(local)) => capturable_receiver_local(ctx, local),
+            Some(Definition::Field(_) | Definition::Class(_) | Definition::Package(_)) => true,
+            _ => false,
+        },
+        ast::Expr::FieldAccess(field) => simple(field.receiver()),
+        ast::Expr::ParenExpr(paren) => simple(paren.expr()),
+        ast::Expr::ArrayAccess(array) => simple(array.array()) && simple(array.index()),
+        ast::Expr::CastExpr(cast) => simple(cast.expr()),
+        ast::Expr::UnaryExpr(unary) => {
+            unary.op_token().is_some_and(|token| {
+                !matches!(
+                    token.kind(),
+                    SyntaxKind::PLUS_PLUS | SyntaxKind::MINUS_MINUS
+                )
+            }) && simple(unary.operand())
+        }
+        ast::Expr::BinaryExpr(binary) => simple(binary.lhs()) && simple(binary.rhs()),
+        ast::Expr::ConditionalExpr(conditional) => {
+            simple(conditional.condition())
+                && simple(conditional.then_expr())
+                && simple(conditional.else_expr())
+        }
+        _ => false,
+    }
 }
 
 fn fresh_lambda_parameter(base: &str, names: &[String], occupied: &[String]) -> String {
@@ -1000,7 +1040,7 @@ pub(super) fn method_ref_to_lambda(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         if !receiver_is_type
             && !method_ref
                 .receiver_expr()
-                .is_some_and(|receiver| stable_bound_receiver(ctx, &receiver))
+                .is_some_and(|receiver| simple_bound_receiver(ctx, &receiver))
         {
             return;
         }

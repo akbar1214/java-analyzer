@@ -4807,7 +4807,10 @@ class C {
 }
 "#,
     ] {
-        assert!(assist(&fixture(source), "method_ref_to_lambda").is_none(), "{source}");
+        assert!(
+            assist(&fixture(source), "method_ref_to_lambda").is_none(),
+            "{source}"
+        );
     }
 }
 
