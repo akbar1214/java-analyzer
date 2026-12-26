@@ -527,6 +527,46 @@ mod tests {
     }
 
     #[test]
+    fn multiline_inline_tags_do_not_start_block_tags() {
+        let md = javadoc_to_markdown(
+            r#"/** Example:
+             * <pre>{@code
+             * @Override
+             * public String toString() { return "hi"; }
+             * @param notABlockTag
+             * }</pre>
+             * More explanation.
+             * @param real the real parameter
+             * @return a result
+             */"#,
+        );
+        assert!(md.contains("@Override"), "{md}");
+        assert!(
+            md.contains("public String toString() { return \"hi\"; }"),
+            "{md}"
+        );
+        assert!(md.contains("@param notABlockTag"), "{md}");
+        assert!(md.contains("More explanation."), "{md}");
+        assert!(md.contains("- `real` — the real parameter"), "{md}");
+        assert!(md.contains("a result"), "{md}");
+        assert!(!md.contains("- `notABlockTag`"), "{md}");
+    }
+
+    #[test]
+    fn nested_and_unclosed_inline_tags_preserve_block_tag_boundaries() {
+        let md = javadoc_to_markdown(
+            "/** Before {@literal {\n * @Deprecated\n * }} after.\n * @since 1\n */",
+        );
+        assert!(md.contains("@Deprecated"), "{md}");
+        assert!(md.contains("after."), "{md}");
+        assert!(md.contains("1"), "{md}");
+
+        // An incomplete tag while typing should not swallow real block tags.
+        let md = javadoc_to_markdown("/** Before {@code {\n * @param actual description\n */");
+        assert!(md.contains("- `actual` — description"), "{md}");
+    }
+
+    #[test]
     fn markdown_comment_keeps_markdown() {
         let md = javadoc_to_markdown(
             "/// Sums the *values*, see [List#size()] or [the list][java.util.List].\n\
