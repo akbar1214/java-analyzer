@@ -4810,6 +4810,154 @@ fn anonymous_to_lambda_rejects_implicit_this() {
 }
 
 #[test]
+fn method_ref_to_lambda_accepts_simple_bound_receivers() {
+    for (expression, expected) in [
+        ("field::g$0et", "() -> field.get()"),
+        ("this.field::g$0et", "() -> this.field.get()"),
+        ("nullable::g$0et", "() -> nullable.get()"),
+        ("nullable.field::g$0et", "() -> nullable.field.get()"),
+        ("(nullable)::g$0et", "() -> (nullable).get()"),
+        ("array[i]::g$0et", "() -> array[i].get()"),
+        ("this::g$0et", "() -> this.get()"),
+        ("super::g$0et", "() -> super.get()"),
+    ] {
+        let source = format!(
+            r#"
+interface F {{ int run(); }}
+class Base {{ int get() {{ return 1; }} }}
+class C extends Base {{
+    C field;
+    F f(C nullable, C[] array, int i) {{ return {expression}; }}
+}}
+"#
+        );
+        let text = assist(&fixture(&source), "method_ref_to_lambda")
+            .unwrap_or_else(|| panic!("missing assist for {expression}"));
+        assert!(text.contains(expected), "{expression}: {text}");
+    }
+
+    for declaration in [
+        "final C stable = new C();",
+        "C stable = new C();",
+        "C stable = make();",
+        "final C stable; stable = make();",
+    ] {
+        let source = format!(
+            r#"
+interface F {{ int run(); }}
+class C {{
+    int get() {{ return 1; }}
+    C make() {{ return new C(); }}
+    F f() {{ {declaration} return stable::g$0et; }}
+}}
+"#
+        );
+        let text = assist(&fixture(&source), "method_ref_to_lambda")
+            .unwrap_or_else(|| panic!("missing assist for {declaration}"));
+        assert!(text.contains("() -> stable.get()"), "{text}");
+    }
+}
+
+#[test]
+fn method_ref_to_lambda_rejects_effectful_receivers_and_mutable_local_captures() {
+    for expression in [
+        "make()::g$0et",
+        "make().field::g$0et",
+        "new C()::g$0et",
+        "new C().field::g$0et",
+        "(nullable = field)::g$0et",
+        "array[i++]::g$0et",
+        "array[nextIndex()]::g$0et",
+    ] {
+        let source = format!(
+            r#"
+interface F {{ int run(); }}
+class C {{
+    static C make() {{ return new C(); }}
+    static int nextIndex() {{ return 0; }}
+    C field;
+    int get() {{ return 1; }}
+    F f(C nullable, C[] array, int i) {{ return {expression}; }}
+}}
+"#
+        );
+        assert!(
+            assist(&fixture(&source), "method_ref_to_lambda").is_none(),
+            "{expression}"
+        );
+    }
+    for source in [
+        r#"
+interface F { int run(); }
+class C {
+    int get() { return 1; }
+    F f() { C stable = new C(); F result = stable::g$0et; stable = new C(); return result; }
+}
+"#,
+        r#"
+interface F { int run(); }
+class C {
+    C field;
+    int get() { return 1; }
+    F f(C stable) { F result = stable.field::g$0et; stable = new C(); return result; }
+}
+"#,
+        r#"
+interface F { int run(); }
+class C {
+    int get() { return 1; }
+    F f(C stable) { F result = stable::g$0et; (stable) = new C(); return result; }
+}
+"#,
+        r#"
+interface F { int run(); }
+class C {
+    int get() { return 1; }
+    F f(C[] array, int i) { F result = array[i]::g$0et; i++; return result; }
+}
+"#,
+    ] {
+        assert!(
+            assist(&fixture(source), "method_ref_to_lambda").is_none(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn method_ref_to_lambda_avoids_parameter_name_collisions() {
+    let source = r#"
+interface F { int run(int i); }
+class C {
+    static int twice(int n) { return n * 2; }
+    F f(int i) { return C::tw$0ice; }
+}
+"#;
+    let text = assist(&fixture(source), "method_ref_to_lambda").unwrap();
+    assert!(text.contains("i2 -> C.twice(i2)"), "{text}");
+    let source = r#"
+interface F { int run(C c); }
+class C {
+    int get() { return 1; }
+    F f(C c) { return C::g$0et; }
+}
+"#;
+    let text = assist(&fixture(source), "method_ref_to_lambda").unwrap();
+    assert!(text.contains("c2 -> c2.get()"), "{text}");
+}
+
+#[test]
+fn method_ref_to_lambda_avoids_java_keywords() {
+    let source = r#"
+interface F { int run(Class c); }
+class Class { int read() { return 6; } }
+class Main { F f() { return Class::re$0ad; } }
+"#;
+    let text = assist(&fixture(source), "method_ref_to_lambda").unwrap();
+    assert!(text.contains("arg -> arg.read()"), "{text}");
+}
+
+#[test]
 fn method_ref_to_lambda_keeps_array_dimensions() {
     let source =
         "interface F { String[][] make(int n); }\nclass Main { F f = String[][]::n$0ew; }\n";
