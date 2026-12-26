@@ -123,7 +123,7 @@ class Point {
 //? assist split_declaration split ; has "int count;\n        count = compute();"
 //? assist join_declaration join ; has "String label = \"x\" + base;" ; lacks "label;"
 //? assist flip_binary flip ; has "b > a && s.equals(t)"
-//? noassist flip_equals flipeq
+//? assist flip_equals flipeq ; has "t.equals(s)"
 //? assist flip_equals safeEquals ; has "t.equals(s)"
 //? assist flip_equals safeBoxedEquals ; has "b.equals(a)"
 //? assist ternary_to_if tern ; has "if (c) {\n            return 1;\n        } else {\n            return 2;\n        }"
