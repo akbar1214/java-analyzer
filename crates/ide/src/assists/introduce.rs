@@ -210,6 +210,120 @@ fn writable(ctx: &AssistCtx<'_>, ty: &Ty, node: &SyntaxNode) -> bool {
     }
 }
 
+// The original argument is evaluated before the later arguments, but the
+// introduced expression repeats it at the end of the argument list. A later
+// mutation can therefore change the copied value even when the used argument
+// itself contains no side effects.
+fn argument_is_stable(
+    ctx: &AssistCtx<'_>,
+    file: base_db::SourceFile,
+    arg: &ast::Expr,
+    later: &[ast::Expr],
+) -> bool {
+    if later.is_empty() {
+        return true;
+    }
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    enum Receiver {
+        Static,
+        This,
+        Local(hir::LocalDef),
+    }
+    fn unparenthesized(mut expr: ast::Expr) -> Option<ast::Expr> {
+        while let ast::Expr::ParenExpr(paren) = expr {
+            expr = paren.expr()?;
+        }
+        Some(expr)
+    }
+    fn field_key(
+        ctx: &AssistCtx<'_>,
+        file: base_db::SourceFile,
+        expr: ast::Expr,
+    ) -> Option<(hir::FieldId, Receiver)> {
+        let (name, receiver) = match unparenthesized(expr)? {
+            ast::Expr::NameExpr(name) => (name.name_ref()?, None),
+            ast::Expr::FieldAccess(field) => (field.name_ref()?, Some(field.receiver()?)),
+            _ => return None,
+        };
+        let Definition::Field(field) = ctx.sema.classify_name_ref(file, &name)? else {
+            return None;
+        };
+        let receiver = if hir::field_flags(ctx.db, field)?.is_static() {
+            Receiver::Static
+        } else if let Some(receiver) = receiver {
+            match unparenthesized(receiver)? {
+                ast::Expr::ThisExpr(this) if this.qualifier().is_none() => Receiver::This,
+                ast::Expr::SuperExpr(sup) if sup.qualifier().is_none() => Receiver::This,
+                ast::Expr::NameExpr(name) => {
+                    let Definition::Local(local) =
+                        ctx.sema.classify_name_ref(file, &name.name_ref()?)?
+                    else {
+                        return None;
+                    };
+                    Receiver::Local(local)
+                }
+                _ => return None,
+            }
+        } else {
+            Receiver::This
+        };
+        Some((field, receiver))
+    }
+
+    let mut reads_array = false;
+    let mut local_reads = rustc_hash::FxHashSet::default();
+    let mut field_reads = rustc_hash::FxHashSet::default();
+    for node in arg.syntax().descendants() {
+        reads_array |= node.kind() == SyntaxKind::ARRAY_ACCESS;
+        if let Some(name) = ast::NameRef::cast(node.clone()) {
+            if let Some(Definition::Local(local)) = ctx.sema.classify_name_ref(file, &name) {
+                local_reads.insert(local);
+            }
+        }
+        if let Some(field) = ast::Expr::cast(node).and_then(|expr| field_key(ctx, file, expr)) {
+            field_reads.insert(field);
+        }
+    }
+    // Only explicit writes in later arguments prove a conflict. An opaque
+    // call or allocation alone is not evidence that the earlier value changes.
+    for later_arg in later {
+        if later_arg.syntax().kind() == SyntaxKind::LAMBDA_EXPR {
+            continue;
+        }
+        for node in later_arg.syntax().descendants() {
+            let Some(target) = super::refactor::write_target(&node)
+                .flatten()
+                .and_then(unparenthesized)
+            else {
+                continue;
+            };
+            // A nested lambda/class body does not execute as an argument
+            // expression merely by being created.
+            if node
+                .ancestors()
+                .take_while(|n| n != later_arg.syntax())
+                .any(|n| matches!(n.kind(), SyntaxKind::LAMBDA_EXPR | SyntaxKind::CLASS_BODY))
+            {
+                continue;
+            }
+            if target.syntax().kind() == SyntaxKind::ARRAY_ACCESS && reads_array {
+                return false;
+            }
+            if let ast::Expr::NameExpr(name) = &target {
+                if name.name_ref().and_then(|name| ctx.sema.classify_name_ref(file, &name))
+                    .is_some_and(|def| matches!(def, Definition::Local(local) if local_reads.contains(&local)))
+                {
+                    return false;
+                }
+            }
+            if field_key(ctx, file, target).is_some_and(|field| field_reads.contains(&field)) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// 在 `(…)` 列表末尾追加一项。
 fn append_to_list(list: &SyntaxNode, has_items: bool, text: &str) -> Option<TextEdit> {
     let close = list
@@ -562,7 +676,7 @@ pub(super) fn introduce_parameter(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
                 continue;
             };
             let arg = &args[*index];
-            if !is_pure_argument(arg) {
+            if !is_pure_argument(arg) || !argument_is_stable(ctx, file, arg, &args[*index + 1..]) {
                 return;
             }
             let text = arg.syntax().text().to_string();
