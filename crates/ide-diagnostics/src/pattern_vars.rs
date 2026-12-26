@@ -142,6 +142,7 @@ fn check_if(
     }
     let ty_end = test.ty()?.syntax().text_range().end();
     out.push(RedundancyFix {
+        safe_for_bulk: true,
         diagnostic: Diagnostic {
             range: first.syntax().text_range(),
             message: base_db::tr!(

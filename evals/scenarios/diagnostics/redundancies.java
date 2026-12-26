@@ -18,7 +18,7 @@ class Main {
     String strings(String s, Object o, List<String> list, int n) {
         String t = s/*@t1*/.toString();
         int plain = "text"/*@t4*/.toString().length();
-        String known = new String("text")/*@t5*/.toString();
+        String known = new /*@s9*/String("text")/*@t5*/.toString();
         String converted = "object=" + new Object()/*@t6*/.toString();
         String constantTrap = "x"/*@t7*/.toString() + "y";
         int preserveComment = "a"/*@t8*/. /* keep */ toString().length();
@@ -62,6 +62,7 @@ class Main {
 //? diag redundant-string-constructor s5
 //? diag redundant-string-constructor s6
 //? diag redundant-string-constructor s7
+//? diag redundant-string-constructor s9
 //? diag only redundant-string-constructor
 //? assist fix_redundancy c1 ; has "private int[] counts;"
 //? assist fix_redundancy c2 ; has "String[] names() {"

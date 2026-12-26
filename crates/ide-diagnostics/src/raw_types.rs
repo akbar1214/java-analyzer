@@ -96,6 +96,7 @@ pub(crate) fn check(
     let name_range = class_ty.name_ref()?.syntax().text_range();
     let edits = diamond_fix(node).unwrap_or_default();
     out.push(RedundancyFix {
+        safe_for_bulk: true,
         diagnostic: Diagnostic {
             range: name_range,
             message: base_db::tr!(
