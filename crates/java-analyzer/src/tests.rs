@@ -448,6 +448,86 @@ fn wait_until_loaded(client: &mut Client, project: &TempProject) {
 }
 
 #[test]
+fn hover_preserves_resolved_workspace_javadoc_symbol_targets() {
+    let source = r#"
+/**
+ * {@code Widget} and {@link Widget}.
+ * See {@link #refresh() reload}, {@linkplain #refresh(int) with count}
+ * and {@link #refresh(String) wrong overload}.
+ * {@link #refresh ambiguous}.
+ * {@link #missing() missing}.
+ * {@link #Parent(int) inherited ctor} and {@link #Demo(int) fake ctor}.
+ * {@link #Demo() own ctor}.
+ * <pre>{@link Widget inside code}</pre>
+ * !{@link Widget not image}
+ */
+public class Demo extends Parent {
+    public Demo() { super(0); }
+    public void refresh() {}
+    public void refresh(int count) {}
+}
+/* 😀 */ class Widget {}
+class Parent { Parent(int n) {} public void Demo(int n) {} }
+"#;
+    let project = TempProject::new(&[("src space/Demo.java", source)]);
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("src space/Demo.java");
+    client.open(&url, source);
+    let hover = client.request_raw(
+        "textDocument/hover",
+        json!({
+            "textDocument": { "uri": url },
+            "position": position_of(source, "class Demo", 0, 6)
+        }),
+    );
+    assert_eq!(hover["contents"]["kind"], "markdown");
+    let markdown = hover["contents"]["value"].as_str().unwrap().to_owned();
+    client.shutdown();
+    let target = |needle, delta| {
+        let p = position_of(source, needle, 0, delta);
+        let mut uri = url.clone();
+        uri.set_fragment(Some(&format!(
+            "L{},{}",
+            p["line"].as_u64().unwrap() + 1,
+            p["character"].as_u64().unwrap() + 1
+        )));
+        uri
+    };
+    let widget = format!("[`Widget`](<{}>)", target("class Widget", 6));
+    assert!(
+        markdown.contains(&format!("`Widget` and {widget}.")),
+        "{markdown}"
+    );
+    assert_eq!(markdown.matches(&widget).count(), 1, "{markdown}");
+    assert!(
+        markdown.contains(&format!("[`reload`](<{}>)", target("void refresh()", 5))),
+        "{markdown}"
+    );
+    assert!(
+        markdown.contains(&format!(
+            "[`with count`](<{}>)",
+            target("void refresh(int", 5)
+        )),
+        "{markdown}"
+    );
+    assert!(
+        markdown.contains(&format!("[`own ctor`](<{}>)", target("Demo() {", 0))),
+        "{markdown}"
+    );
+    for label in [
+        "wrong overload",
+        "ambiguous",
+        "missing",
+        "inside code",
+        "not image",
+        "inherited ctor",
+        "fake ctor",
+    ] {
+        assert!(!markdown.contains(&format!("[`{label}`](")), "{markdown}");
+    }
+}
+
+#[test]
 fn full_session_with_manual_project() {
     let project = manual_project();
     let mut client = Client::start(&project.root, json!({}));

@@ -229,10 +229,28 @@ pub fn hover(snap: Snapshot, params: lsp::HoverParams) -> anyhow::Result<Option<
             range: Some(doc.range(range)),
         }));
     }
-    let Some(RangeInfo { range, info }) = snap.analysis.hover(position)? else {
+    let Some(RangeInfo { range, mut info }) = snap.analysis.hover(position)? else {
         return Ok(None);
     };
     let contents = if snap.config.markdown_hover {
+        if let Some(docs) = &mut info.docs {
+            for link in info.doc_links.iter().rev() {
+                let Some(mut uri) = snap.url(link.file_id).filter(|uri| uri.scheme() == "file")
+                else {
+                    continue;
+                };
+                let doc = snap.doc(link.file_id)?;
+                let position = doc.index.line_col(link.offset);
+                let col = doc.index.utf16_col(&doc.text, position);
+                uri.set_fragment(Some(&format!("L{},{}", position.line + 1, col + 1)));
+                let Some(label) = docs.get(link.label.clone()) else {
+                    continue;
+                };
+                let href = uri.as_str().replace('&', "&amp;");
+                let replacement = format!("[{label}](<{href}>)");
+                docs.replace_range(link.label.clone(), &replacement);
+            }
+        }
         lsp::HoverContents::Markup(lsp::MarkupContent {
             kind: lsp::MarkupKind::Markdown,
             value: info.to_markdown(),
