@@ -4176,6 +4176,30 @@ fn assist_inline_method() {
 }
 
 #[test]
+fn inline_method_preserves_eager_argument_evaluation() {
+    for (source, name) in [
+        ("class Main { private static int remove(int x) { return 7; } int g(int n) { return remove(1 / n); } }", "remove"),
+        ("class Main { private static int choose(boolean run, int x) { return run ? x : 7; } int g(int n) { return choose(false, 1 / n); } }", "choose"),
+        ("class Main { int value; private static int reorder(int a, int b) { return b + a; } int g(int n, Main obj) { return reorder(1 / n, obj.value); } }", "reorder"),
+        ("class Main { private int skip(int x) { return 7; } int g(Integer boxed) { return skip(boxed); } }", "skip"),
+        ("class Main { static int count; private static int change(int x) { return count++ + x; } int g() { return change(count); } }", "change"),
+        ("class Main { static int count; private static int change(int x) { return count++ + x; } int g(int n) { return change(1 / n); } }", "change"),
+        ("class Main { private synchronized int locked(int x) { return x + 1; } int g() { return locked(3); } }", "locked"),
+    ] {
+        assert!(assist_on_selection(source, name, "inline_method").is_none(), "{source}");
+    }
+    for (source, name) in [
+        ("class Main { private static int skip(int x) { return 7; } int g(int n) { return skip(n); } }", "skip"),
+        ("class Main { private static int choose(boolean b, int x) { return b ? x : 7; } int g(int n) { return choose(false, n); } }", "choose"),
+        ("class Main { private static int pass(int x) { return x + 1; } int g(int n) { return pass(1 / n); } }", "pass"),
+        ("class Main { private static int swap(int a, int b) { return b + a; } int g(int x, int y) { return swap(x, y); } }", "swap"),
+        ("class Main { static int other, value; private static int change(int x) { return other++ + x; } int g() { return change(value); } }", "change"),
+    ] {
+        assert!(assist_on_selection(source, name, "inline_method").is_some(), "{source}");
+    }
+}
+
+#[test]
 fn inline_method_qualifies_fields_shadowed_at_call_site() {
     let fx = fixture(
         "class InlineField {\n    static String name = \"field\";\n    private static String fet$0ch() { return name; }\n\n    public static void main(String[] args) {\n        String name = \"local\";\n        System.out.println(fetch());\n    }\n}\n",
