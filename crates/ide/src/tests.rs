@@ -3322,6 +3322,22 @@ fn assist_convert_to_enhanced_for_rejects_modified_collections() {
 }
 
 #[test]
+fn switch_arrow_keeps_inline_statement_spans_and_combined_null_default() {
+    let fx = fixture("class C { int f(int n){int x=0;sw$0itch(n){case 0: x=1; x+=2;break;default:x=4;}return x;} }");
+    let text = assist(&fx, "switch_to_arrow").unwrap();
+    assert!(text.contains("case 0 -> {\n    x=1; x+=2;"), "{text}");
+    assert_eq!(text.matches("switch(n)").count(), 1, "{text}");
+    let fx = fixture("class C { int f(int n){sw$0itch(n){case 0:return 1;default:return 2;}} }");
+    let text = assist(&fx, "switch_to_arrow").unwrap();
+    assert_eq!(text.matches("switch(n)").count(), 1, "{text}");
+    assert!(text.contains("case 0 -> {\n    return 1;"), "{text}");
+    assert!(text.contains("default -> {\n    return 2;"), "{text}");
+    let fx = fixture("class C { String f(String s){String r;sw$0itch(s){case \"x\":r=\"x\";break;case null, default:r=\"other\";}return r;} }");
+    let text = assist(&fx, "switch_to_arrow").unwrap();
+    assert!(text.contains("case null, default ->"), "{text}");
+}
+
+#[test]
 fn assist_extract_variable_keeps_evaluation_order() {
     let tail = "    static int count;\n    static int first() { count = 1; return 0; }\n    static int second() { return count; }\n    static void use(int a, int b) {}\n    static void use(String a, int b) {}\n}\n";
     // 前面的调用可能改写它读的状态 / 它改写了前面读的局部变量
