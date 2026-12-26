@@ -194,19 +194,13 @@ fn any_match(
         call.name_ref()?.syntax().text_range(),
         DiagnosticCode::StreamApiChain,
         base_db::tr!(
-            "可换成 `{replacement}()`（需确认 null 处理和求值顺序）",
-            "Can be replaced with `{replacement}()` (review null handling and evaluation order)"
+            "可以换成 `{replacement}()`",
+            "Can be replaced with `{replacement}()`"
         ),
         if replacement == "anyMatch" {
-            base_db::trs!(
-                "换成 `anyMatch()`（需确认行为）",
-                "Replace with `anyMatch()` (review behavior)"
-            )
+            base_db::trs!("换成 `anyMatch()`", "Replace with `anyMatch()`")
         } else {
-            base_db::trs!(
-                "换成 `noneMatch()`（需确认行为）",
-                "Replace with `noneMatch()` (review behavior)"
-            )
+            base_db::trs!("换成 `noneMatch()`", "Replace with `noneMatch()`")
         },
         vec![(range, format!(".{replacement}({})", text_of(&predicate)))],
     ));
@@ -246,11 +240,11 @@ fn stream_for_each(
         stream.name_ref()?.syntax().text_range(),
         DiagnosticCode::StreamApiChain,
         base_db::trs!(
-            "`stream().forEach()` 可写成 `forEach()`（需确认自定义实现的行为）",
-            "`stream().forEach()` can be simplified to `forEach()` (review custom implementation behavior)"
+            "`stream().forEach()` 可以直接写成 `forEach()`",
+            "`stream().forEach()` can be simplified to `forEach()`"
         )
         .to_owned(),
-        base_db::trs!("去掉 `stream()`（需确认行为）", "Remove `stream()` (review behavior)"),
+        base_db::trs!("去掉 `stream()`", "Remove `stream()`"),
         vec![(range, String::new())],
     ));
     Some(())
