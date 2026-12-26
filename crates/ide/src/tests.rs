@@ -3298,6 +3298,54 @@ fn assist_remove_redundant_else_rejects_name_clashes() {
 }
 
 #[test]
+fn conditional_rewrites_preserve_lhs_evaluation_and_numeric_conversion() {
+    let unsafe_cases = [
+        ("ternary_to_if", "class C { int f(){ int i=0; int[] a=new int[2]; a[i++]=i==1 $0? 10 : 20; return a[0]; } }"),
+        ("ternary_to_if", "class C { int f(){ int x=1; x+=x++==1 $0? 12 : 22; return x; } }"),
+        ("ternary_to_if", "class C { Object f(boolean b){ return b $0? 1 : 2.0; } }"),
+        ("if_to_ternary", "class C { int f(){ int i=0; int[] a=new int[2]; $0if(i==0)a[i++]=11;else a[i++]=21; return a[0]; } }"),
+        ("if_to_ternary", "class C { int f(){ int x=1; $0if(x++==1)x+=13;else x+=23; return x; } }"),
+        ("if_to_ternary", "class C { Object f(boolean b){ $0if(b)return 3;else return 4.0; } }"),
+        ("if_to_ternary", "class C { String x; void f(Object o){ $0if(o instanceof String x)x=\"a\";else x=\"b\"; } }"),
+    ];
+    for (id, source) in unsafe_cases {
+        assert!(assist(&fixture(source), id).is_none(), "{id}: {source}");
+    }
+    for (id, source) in [
+        (
+            "ternary_to_if",
+            "class C { int f(boolean b){ int x=0; x=b $0? 15 : 25; return x; } }",
+        ),
+        (
+            "if_to_ternary",
+            "class C { int f(boolean b){ int x=0; $0if(b)x=16;else x=26; return x; } }",
+        ),
+        (
+            "ternary_to_if",
+            r#"class C { String f(boolean b){ return b $0? "x" : null; } }"#,
+        ),
+        (
+            "if_to_ternary",
+            r#"class C { String f(boolean b){ $0if(b)return "x";else return null; } }"#,
+        ),
+        (
+            "ternary_to_if",
+            "class C { int f(boolean b){ int x=1; x+=b $0? 2 : 3; return x; } }",
+        ),
+        (
+            "if_to_ternary",
+            "class C { int f(boolean b){ int x=1; $0if(b)x+=2;else x+=3; return x; } }",
+        ),
+    ] {
+        assert!(assist(&fixture(source), id).is_some(), "{id}: {source}");
+    }
+    let fx = fixture(
+        "class C { int f(boolean b){ int a[] = b $0? new int[]{1} : new int[]{2}; return a[0]; } }",
+    );
+    assert!(assist(&fx, "ternary_to_if").unwrap().contains("int a[];"));
+}
+
+#[test]
 fn assist_convert_to_enhanced_for_rejects_modified_collections() {
     for body in [
         // 体里给数组重新赋值
