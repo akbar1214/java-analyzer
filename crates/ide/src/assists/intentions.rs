@@ -285,79 +285,114 @@ fn cannot_fail(ctx: &AssistCtx<'_>, expr: &ast::Expr) -> bool {
     })
 }
 
-/// Swapping equals receivers can change null behavior, overload resolution,
-/// and evaluation order. Restrict the rewrite to known final JDK value
-/// classes whose equals(Object) is symmetric on the same class.
-fn symmetric_equals_class(ctx: &AssistCtx<'_>, operand: &ast::Expr) -> Option<hir::ClassId> {
-    let Ty::Class(class, _) = ctx.sema.type_of_expr(ctx.file, operand)? else {
-        return None;
-    };
-    matches!(
-        class.binary_name(ctx.db).as_str(),
-        "java/lang/String"
-            | "java/lang/Boolean"
-            | "java/lang/Byte"
-            | "java/lang/Short"
-            | "java/lang/Integer"
-            | "java/lang/Long"
-            | "java/lang/Character"
-            | "java/lang/Float"
-            | "java/lang/Double"
-    )
-    .then_some(class)
+/// Only flip calls to the conventional instance `equals(Object)`, not an
+/// overload with a different declared parameter (even after substitution).
+fn is_object_equals(db: &dyn base_db::Db, method: hir::MethodId) -> bool {
+    let sig = hir::method_sig(db, method);
+    hir::method_flags(db, method).is_some_and(|flags| !flags.is_static())
+        && sig.n_type_params == 0
+        && !sig.varargs
+        && sig.ret == Ty::BOOLEAN
+        && matches!(sig.params.as_slice(), [Ty::Class(class, args)]
+            if args.is_empty() && class.binary_name(db) == "java/lang/Object")
 }
 
-/// A read of a stable, initialized local or a non-null literal has no
-/// observable operand evaluation.
-fn safe_equals_operand(ctx: &AssistCtx<'_>, operand: &ast::Expr) -> bool {
-    fn literal(expr: &ast::Expr) -> bool {
-        matches!(expr, ast::Expr::Literal(lit) if lit.kind().is_some_and(|kind| kind != SyntaxKind::NULL_KW))
-    }
-    if literal(operand) {
-        return true;
-    }
-    if let ast::Expr::ParenExpr(paren) = operand {
-        return paren
-            .expr()
-            .is_some_and(|expr| safe_equals_operand(ctx, &expr));
-    }
-    let ast::Expr::NameExpr(name) = operand else {
-        return false;
-    };
-    let Some(Definition::Local(local)) = name
-        .name_ref()
-        .and_then(|name| ctx.sema.classify_name_ref(ctx.file, &name))
-    else {
-        return false;
-    };
-    let infer = hir::infer(ctx.db, local.body);
-    let data = infer.local(local.id);
-    if data.kind != hir::LocalKind::Local {
+/// A flipped equals is allowed to change null behavior and evaluation order
+/// (that is often why a user requests it), but must still be a valid call to
+/// equals(Object). In particular, a bare super cannot become an argument.
+fn can_flip_equals(
+    ctx: &AssistCtx<'_>,
+    call: &ast::MethodCall,
+    receiver: &ast::Expr,
+    arg: &ast::Expr,
+) -> bool {
+    if call.type_arg_list().is_some() || matches!(receiver, ast::Expr::SuperExpr(_)) {
         return false;
     }
-    let Some(declarator) = ctx
-        .root
-        .covering_element(data.decl_range)
-        .ancestors()
-        .find_map(ast::VariableDeclarator::cast)
-    else {
-        return false;
-    };
-    // A completed new expression or non-null literal assigned directly to
-    // this local cannot be null. Do not assume that a call or another variable is.
-    if !declarator
-        .initializer()
-        .is_some_and(|init| literal(&init) || matches!(init, ast::Expr::NewExpr(_)))
+    // The former argument becomes a standalone receiver expression. The type
+    // inferred under the Object invocation target can hide a narrower type
+    // for a poly conditional/switch, or an anonymous class's own overload.
+    let mut flipped_receiver = arg.clone();
+    while let ast::Expr::ParenExpr(paren) = &flipped_receiver {
+        let Some(inner) = paren.expr() else {
+            return false;
+        };
+        flipped_receiver = inner;
+    }
+    if matches!(
+        &flipped_receiver,
+        ast::Expr::ConditionalExpr(_) | ast::Expr::SwitchExpr(_)
+    ) || matches!(&flipped_receiver, ast::Expr::NewExpr(new) if new.body().is_some())
     {
         return false;
     }
-    let refs = ide_db::search::references_in_file(
+    let (Some(receiver_ty), Some(arg_ty)) = (
+        ctx.sema.type_of_expr(ctx.file, receiver),
+        ctx.sema.type_of_expr(ctx.file, arg),
+    ) else {
+        return false;
+    };
+    let reference =
+        |ty: &Ty| ty.is_reference() && !ty.contains_unknown() && !matches!(ty, Ty::Null);
+    if !reference(&receiver_ty) || !reference(&arg_ty) {
+        return false;
+    }
+    let Some(body) = ctx.sema.body_of(ctx.file, call.syntax()) else {
+        return false;
+    };
+    let infer = ctx.sema.infer(body);
+    let Some(info) = call
+        .arg_list()
+        .and_then(|args| infer.call_info(args.syntax().text_range()))
+    else {
+        return false;
+    };
+    if !info.choice_certain || !info.chosen.is_some_and(|m| is_object_equals(ctx.db, m)) {
+        return false;
+    }
+    let platform = hir::Platform::of_file(ctx.db, ctx.file);
+    let candidates = hir::lookup_methods(ctx.db, platform, &arg_ty, "equals");
+    // The old receiver was typed without an invocation target. In the flipped
+    // call, a generic call, diamond creation, or conditional argument can be
+    // target-typed by an overload. Don't use its old type to prove that such a
+    // one-argument overload cannot win. With no competing overload, the
+    // expected Object type imposes no additional type constraint.
+    let competes = |candidate: &hir::MethodCandidate| {
+        let sig = hir::method_sig(ctx.db, candidate.id);
+        !is_object_equals(ctx.db, candidate.id)
+            && (sig.params.len() == 1 || (sig.varargs && sig.params.len() == 2))
+    };
+    if info.candidates.iter().any(competes) || candidates.iter().any(competes) {
+        return false;
+    }
+    let candidates: Vec<_> = candidates
+        .into_iter()
+        .filter(|candidate| {
+            hir::method_flags(ctx.db, candidate.id).is_some_and(|flags| {
+                hir::is_accessible_via(
+                    ctx.db,
+                    flags,
+                    candidate.id.class,
+                    Some(body.class()),
+                    &arg_ty,
+                )
+            })
+        })
+        .collect();
+    hir::resolve_call(
         ctx.db,
-        ctx.file,
-        &Definition::Local(local),
-        data.name.as_str(),
-    );
-    !refs.is_empty() && refs.iter().all(|reference| !reference.kind.is_write())
+        platform,
+        &candidates,
+        &[hir::Arg::Ty(receiver_ty)],
+        &[],
+        &[],
+    )
+    .is_some_and(|resolved| {
+        resolved.applicable
+            && resolved.ambiguous.is_none()
+            && !resolved.tentative
+            && is_object_equals(ctx.db, resolved.method)
+    })
 }
 
 /// 翻转比较：`a == b` → `b == a`，`a < b` → `b > a`；`a.equals(b)` → `b.equals(a)`。
@@ -430,15 +465,7 @@ pub(super) fn flip_binary(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let (Some(arg), None) = (args.next(), args.next()) else {
         return;
     };
-    // Arbitrary equals overloads and nullable or effectful operands cannot
-    // be swapped. Require the same known final JDK value class on both sides.
-    let Some(class) = symmetric_equals_class(ctx, &receiver) else {
-        return;
-    };
-    if symmetric_equals_class(ctx, &arg) != Some(class)
-        || !safe_equals_operand(ctx, &receiver)
-        || !safe_equals_operand(ctx, &arg)
-    {
+    if !can_flip_equals(ctx, &call, &receiver, &arg) {
         return;
     }
     let arg_text = match &arg {
