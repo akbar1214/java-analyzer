@@ -26,11 +26,31 @@ class Main {
         @LocalMarker /*@localOnly*/String value = "x";
         return value;
     }
+    String jdkLocalAnnotation() {
+        @SuppressWarnings("unchecked") /*@jdkLocal*/ArrayList<String> values = new ArrayList<String>();
+        values.add("x");
+        return values.get(0);
+    }
+    String qualifiedJdkLocalAnnotation() {
+        @java.lang.SuppressWarnings("unchecked") /*@jdkQualified*/ArrayList<String> values = new ArrayList<String>();
+        values.add("x");
+        return values.get(0);
+    }
     void nested() {
         /*@nested*/ArrayList<@TypeMarker String> values = new ArrayList<String>();
     }
 
 }
+class Shadowed {
+    @Target(ElementType.TYPE_USE) @interface SuppressWarnings { String value(); }
+    String notJdkAnnotation() {
+        @SuppressWarnings("unchecked") /*@shadowed*/String value = "x";
+        return value;
+    }
+}
+//? assist replace_type_with_var jdkLocal ; has "@SuppressWarnings(\"unchecked\") var values"
+//? assist replace_type_with_var jdkQualified ; has "@java.lang.SuppressWarnings(\"unchecked\") var values"
+//? noassist replace_type_with_var shadowed
 //? noassist replace_type_with_var spaced
 //? noassist replace_type_with_var commented
 //? assist replace_type_with_var plain ; has "var values = new ArrayList<String>();"
