@@ -576,6 +576,56 @@ mod tests {
     }
 
     #[test]
+    fn preformatted_inline_literals_are_not_markdown_or_html() {
+        let md = javadoc_to_markdown(
+            r#"/** Before.
+             * <pre>{@code
+             * List<String> names = List.of("one");
+             * if (names.size() < 2) {
+             *     System.out.println("&lt; </pre> ```");
+             * }
+             * }</pre>
+             * After {@code x}.
+             */"#,
+        );
+        assert_eq!(
+            md,
+            "Before.\n\n````java\nList<String> names = List.of(\"one\");\nif (names.size() < 2) {\n    System.out.println(\"&lt; </pre> ```\");\n}\n````\n\nAfter `x`."
+        );
+        let md = javadoc_to_markdown(
+            r#"/** <PRE class="example">{@literal
+             *    leading
+             *
+             *    trailing
+             * }</PRE>
+             */"#,
+        );
+        assert_eq!(md, "```java\n   leading\n\n   trailing\n```");
+        let md = javadoc_to_markdown("/** <pre>{@code    x  }</pre> */");
+        assert_eq!(md, "```java\n   x  \n```");
+    }
+
+    #[test]
+    fn preformatted_html_entities_and_fences_preserve_code() {
+        let md = javadoc_to_markdown(
+            r#"/** <pre><code>List&lt;String&gt; s = null;
+             * String ticks = "```";
+             * String literal = "&amp;lt;";</code></pre>
+             * <pre>raw &lt; {@code "&lt;"} &amp;lt;</pre>
+             */"#,
+        );
+        assert_eq!(
+            md,
+            "````java\nList<String> s = null;\nString ticks = \"```\";\nString literal = \"&lt;\";\n````\n\n```java\nraw < \"&lt;\" &lt;\n```"
+        );
+        // Markdown documentation is not interpreted as classic Javadoc HTML.
+        assert_eq!(
+            javadoc_to_markdown("/// <pre>{`x`}</pre>"),
+            "<pre>{`x`}</pre>"
+        );
+    }
+
+    #[test]
     fn link_with_label() {
         assert_eq!(render_link_target("Foo#bar(int, int) the bar"), "the bar");
         assert_eq!(render_link_target("#baz"), "baz");
