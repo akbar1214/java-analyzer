@@ -210,6 +210,82 @@ fn writable(ctx: &AssistCtx<'_>, ty: &Ty, node: &SyntaxNode) -> bool {
     }
 }
 
+// The original argument is evaluated before the later arguments, but the
+// introduced expression repeats it at the end of the argument list. A later
+// mutation can therefore change the copied value even when the used argument
+// itself contains no side effects.
+fn argument_is_stable(
+    ctx: &AssistCtx<'_>,
+    file: base_db::SourceFile,
+    arg: &ast::Expr,
+    later: &[ast::Expr],
+) -> bool {
+    if later.is_empty() {
+        return true;
+    }
+    let mut reads_mutable_state = false;
+    let mut local_reads = rustc_hash::FxHashSet::default();
+    let mut unresolved = false;
+    for node in arg.syntax().descendants() {
+        if node.kind() == SyntaxKind::ARRAY_ACCESS {
+            reads_mutable_state = true;
+        }
+        let Some(name) = ast::NameRef::cast(node) else {
+            continue;
+        };
+        match ctx.sema.classify_name_ref(file, &name) {
+            Some(Definition::Local(local)) => {
+                local_reads.insert(local);
+            }
+            Some(Definition::Field(field)) => {
+                reads_mutable_state |= !hir::field_flags(ctx.db, field)
+                    .is_some_and(|flags| flags.contains(hir::Modifiers::FINAL));
+            }
+            None => unresolved = true,
+            _ => {}
+        }
+    }
+    for node in later.iter().flat_map(|arg| arg.syntax().descendants()) {
+        // Opaque calls/allocations may mutate fields or array elements, but
+        // cannot directly reassign a caller's local variable.
+        if matches!(node.kind(), SyntaxKind::METHOD_CALL | SyntaxKind::NEW_EXPR)
+            && (reads_mutable_state || unresolved)
+        {
+            return false;
+        }
+        if let Some(mut target) = super::refactor::write_target(&node) {
+            while let Some(ast::Expr::ParenExpr(paren)) = &target {
+                target = paren.expr();
+            }
+            match target {
+                Some(ast::Expr::NameExpr(name)) => {
+                    let def = name
+                        .name_ref()
+                        .and_then(|name| ctx.sema.classify_name_ref(file, &name));
+                    match def {
+                        Some(Definition::Local(local)) => {
+                            if local_reads.contains(&local) || unresolved {
+                                return false;
+                            }
+                        }
+                        None if !local_reads.is_empty() || reads_mutable_state || unresolved => {
+                            return false;
+                        }
+                        _ if reads_mutable_state || unresolved => return false,
+                        _ => {}
+                    }
+                }
+                None if !local_reads.is_empty() || reads_mutable_state || unresolved => {
+                    return false
+                }
+                _ if reads_mutable_state || unresolved => return false,
+                _ => {}
+            }
+        }
+    }
+    true
+}
+
 /// 在 `(…)` 列表末尾追加一项。
 fn append_to_list(list: &SyntaxNode, has_items: bool, text: &str) -> Option<TextEdit> {
     let close = list
@@ -402,7 +478,7 @@ pub(super) fn introduce_parameter(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
                 continue;
             };
             let arg = &args[*index];
-            if !is_pure_argument(arg) {
+            if !is_pure_argument(arg) || !argument_is_stable(ctx, file, arg, &args[*index + 1..]) {
                 return;
             }
             let text = arg.syntax().text().to_string();
