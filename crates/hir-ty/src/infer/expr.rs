@@ -83,6 +83,97 @@ struct MethodRefChoice<'a> {
     inapplicable: bool,
 }
 
+// An explicit method-reference witness fixes the referenced member's own
+// type parameters, not those of its receiver. Non-generic and erased raw
+// members ignore the witness. Reject only a definite arity/bound violation.
+fn method_ref_witness_subst(
+    db: &dyn base_db::Db,
+    platform: hir_def::Platform,
+    candidate: &MethodCandidate,
+    explicit: &[Ty],
+) -> Option<Subst> {
+    let sig = method_sig(db, candidate.id);
+    let mut subst = Subst::empty();
+    if explicit.is_empty() || candidate.raw || sig.n_type_params == 0 {
+        return Some(subst);
+    }
+    if explicit.len() != sig.n_type_params as usize {
+        return None;
+    }
+    let owner = GenericOwner::Method(candidate.id);
+    for (idx, ty) in explicit.iter().enumerate() {
+        subst.insert(
+            TypeParamId {
+                owner,
+                idx: idx as u32,
+            },
+            ty.clone(),
+        );
+    }
+    fn certain(db: &dyn base_db::Db, ty: &Ty) -> bool {
+        match ty {
+            Ty::Class(class, args) => {
+                hierarchy_reliable(db, base_db::workspace(db), *class)
+                    && args.iter().all(|arg| certain(db, arg))
+            }
+            Ty::Array(element) => certain(db, element),
+            Ty::Primitive(_) | Ty::Wildcard(Wildcard::Unbounded) => true,
+            Ty::Wildcard(Wildcard::Extends(bound) | Wildcard::Super(bound)) => certain(db, bound),
+            Ty::Intersection(parts) => parts.iter().all(|part| certain(db, part)),
+            _ => false,
+        }
+    }
+    let invalid = explicit.iter().enumerate().any(|(idx, arg)| {
+        certain(db, arg)
+            && type_param_bounds(
+                db,
+                TypeParamId {
+                    owner,
+                    idx: idx as u32,
+                },
+            )
+            .iter()
+            .any(|bound| {
+                let bound = bound.subst(&candidate.subst).subst(&subst);
+                certain(db, &bound) && !is_subtype(db, platform, arg, &bound)
+            })
+    });
+    (!invalid).then_some(subst)
+}
+
+// If every declaration rejects the written witness itself, the
+// incompatibility is independent of the SAM's (possibly wildcard) shape.
+fn method_ref_witnesses_reject_all(
+    db: &dyn base_db::Db,
+    platform: hir_def::Platform,
+    candidates: &[MethodCandidate],
+    explicit: &[Ty],
+) -> bool {
+    !explicit.is_empty()
+        && !candidates.is_empty()
+        && candidates
+            .iter()
+            .all(|candidate| method_ref_witness_subst(db, platform, candidate, explicit).is_none())
+}
+
+fn method_ref_witness_formals(
+    db: &dyn base_db::Db,
+    platform: hir_def::Platform,
+    candidate: &MethodCandidate,
+    explicit: &[Ty],
+) -> Option<Vec<Ty>> {
+    let formals = candidate.param_tys(db, platform);
+    if explicit.is_empty() {
+        return Some(formals);
+    }
+    let subst = method_ref_witness_subst(db, platform, candidate, explicit)?;
+    if subst.is_empty() {
+        Some(formals)
+    } else {
+        Some(formals.iter().map(|formal| formal.subst(&subst)).collect())
+    }
+}
+
 /// 方法引用（`Foo::bar`、`Foo::new`）在同名候选里选中的那一个：函数类型的形参个数对得上、
 /// 各形参都能传进去的候选里最具体的；没有时退到形参个数对得上的，最后是第一个。
 /// 函数类型未知时取第一个。`takes_receiver`：候选把函数类型的第一个形参当接收者
@@ -118,7 +209,8 @@ fn method_ref_target<'a>(
     let shaped: Vec<(&MethodCandidate, Vec<Ty>)> = candidates
         .iter()
         .filter_map(|c| {
-            let formals = c.param_tys(db, platform);
+            let formals =
+                method_ref_witness_formals(db, platform, c, variable_arity.explicit_type_args)?;
             (formals.len() + usize::from(takes_receiver(c)) == params.len()).then_some((c, formals))
         })
         .collect();
@@ -384,10 +476,56 @@ fn method_ref_target<'a>(
         }
     }
     // 连宽松阶段都没有候选时才是确定不适用；可变参数候选留给下一阶段判断。
+    // For an explicit, settled witness the varargs element types are known
+    // as well. Prove that no expanded candidate can match before reporting
+    // an error (a merely ambiguous or incompletely inferred call stays quiet).
+    let definite = |ty: &Ty| !ty.contains_unknown() && !mentions_type_param(ty);
+    let explicit_varargs_rejected = !variable_arity.explicit_type_args.is_empty()
+        && !variable_arity.approximate_target
+        && !variable_arity.uncertain_members
+        && params.iter().all(definite)
+        && receiver.is_none_or(definite)
+        && candidates.iter().all(|candidate| {
+            if !method_sig(db, candidate.id).varargs {
+                return true;
+            }
+            let Some(mut formals) = method_ref_witness_formals(
+                db,
+                platform,
+                candidate,
+                variable_arity.explicit_type_args,
+            ) else {
+                return true;
+            };
+            if !formals.iter().all(definite) {
+                return false;
+            }
+            let Some(n) = params
+                .len()
+                .checked_sub(usize::from(takes_receiver(candidate)))
+            else {
+                return true;
+            };
+            let Some(Ty::Array(element)) = formals.pop() else {
+                return false;
+            };
+            if n < formals.len() {
+                return true;
+            }
+            formals.resize(n, (*element).clone());
+            !fits_search(
+                takes_receiver(candidate),
+                &loose,
+                candidate,
+                &formals,
+                params,
+            )
+        });
     let inapplicable = applicable.is_empty()
-        && !candidates
-            .iter()
-            .any(|candidate| method_sig(db, candidate.id).varargs);
+        && (explicit_varargs_rejected
+            || !candidates
+                .iter()
+                .any(|candidate| method_sig(db, candidate.id).varargs));
     MethodRefChoice {
         chosen: applicable
             .first()
@@ -496,7 +634,8 @@ fn variable_arity_target<'a>(
         .map(|(c, _)| c)
         .filter_map(|c| {
             let n = params.len().checked_sub(usize::from(takes_receiver(c)))?;
-            let mut formals = c.param_tys(db, platform);
+            let mut formals =
+                method_ref_witness_formals(db, platform, c, variable_arity.explicit_type_args)?;
             let Some(Ty::Array(element)) = formals.pop() else {
                 return None;
             };
@@ -539,7 +678,8 @@ fn variable_arity_target<'a>(
         let [(candidate, ..)] = found.as_slice() else {
             return None;
         };
-        if method_sig(db, candidate.id).n_type_params > 0
+        if !candidate.raw
+            && method_sig(db, candidate.id).n_type_params > 0
             && !explicit_type_args_within_bounds(db, platform, candidate, explicit)
         {
             return None;
@@ -8966,7 +9106,7 @@ impl InferCtx<'_> {
         fn_params: Option<&[Ty]>,
         explicit_type_args: &[Ty],
         approximate_target: bool,
-    ) -> (Option<MethodId>, bool) {
+    ) -> (Option<MethodId>, bool, bool) {
         let db = self.db;
         // `Foo<String>::new` 代换写出的类型实参，原始的 `Foo::new` 留给推断
         let subst = if receiver.type_args().is_empty() {
@@ -8975,6 +9115,8 @@ impl InferCtx<'_> {
             Subst::for_receiver(db, self.platform, receiver)
         };
         let candidates = constructors(db, class, &subst);
+        let witness_rejected =
+            method_ref_witnesses_reject_all(db, self.platform, &candidates, explicit_type_args);
         // 可变参数阶段不考虑访问不到的构造器（JLS 15.13.1）：否则会选中别的类的私有构造器。
         // 包外的 protected 构造器在匿名类里 javac 也会选，说不准
         let from_classes = self.access_sites();
@@ -9010,7 +9152,8 @@ impl InferCtx<'_> {
         );
         (
             choice.chosen.map(|chosen| chosen.id),
-            choice.inapplicable && choice.ambiguous.is_none(),
+            (choice.inapplicable && choice.ambiguous.is_none()) || witness_rejected,
+            witness_rejected,
         )
     }
 
@@ -9042,6 +9185,14 @@ impl InferCtx<'_> {
         } else {
             return Ty::Unknown;
         };
+
+        let known_functional_target = !explicit_type_args.is_empty()
+            && functional.is_some()
+            && target.is_some_and(|t| {
+                !t.contains_unknown()
+                    && t.as_class()
+                        .is_some_and(|class| self.hierarchy_is_reliable(class))
+            });
 
         if method_ref.is_constructor() {
             if !is_type {
@@ -9135,7 +9286,7 @@ impl InferCtx<'_> {
                         return receiver;
                     }
                 }
-                let (chosen, inapplicable) = self.constructor_ref_target(
+                let (chosen, inapplicable, witness_rejected) = self.constructor_ref_target(
                     &receiver,
                     *class,
                     fn_params.as_deref(),
@@ -9147,7 +9298,12 @@ impl InferCtx<'_> {
                         .resolutions
                         .insert(range, Resolution::Method(chosen));
                 }
-                if target_certain {
+                let witness_certain = witness_rejected
+                    && known_functional_target
+                    && self.hierarchy_is_reliable(*class)
+                    && !self.target_uncertain
+                    && !self.in_inferred_argument(method_ref.syntax());
+                if target_certain || witness_certain {
                     if inapplicable {
                         self.diagnostic(
                             range,
@@ -9327,7 +9483,12 @@ impl InferCtx<'_> {
                     && self.hierarchy_is_reliable(*class)
                     && !(is_type
                         && args.is_empty()
-                        && class_header(db, *class).is_some_and(|d| !d.type_params.is_empty()))
+                        && class_header(db, *class).is_some_and(|d| !d.type_params.is_empty())
+                        // Static members do not depend on the generic receiver's
+                        // class arguments. Explicit witnesses can be checked
+                        // exactly when the search contains only static methods.
+                        && (explicit_type_args.is_empty()
+                            || candidates.iter().any(|c| !method_flags(self, c.id).is_static())))
             }
             _ => false,
         };
@@ -9366,26 +9527,16 @@ impl InferCtx<'_> {
                 }
                 // 选中的候选在函数类型的形参上不适用（接收者类型对不上、形参个数或类型对不上，
                 // 或者写出的类型实参让它不适用）：javac 报 invalid method reference。
-                let inapplicable = if explicit_type_args.is_empty() {
-                    choice.inapplicable
-                } else if !involves_raw_bound(db, self.platform, &receiver, 0)
-                    && method_sig(db, candidate.id).n_type_params as usize
-                        == explicit_type_args.len()
-                {
-                    !self.explicit_method_ref_applicable(
-                        candidate,
-                        fn_params.as_deref().unwrap_or_default(),
-                        &receiver,
-                        is_type,
-                        &explicit_type_args,
-                    )
-                } else {
-                    // 选中的是不带类型参数的重载：显式类型实参留给别的候选，不在这里下结论
-                    false
-                };
+                let witness_rejected = method_ref_witnesses_reject_all(
+                    db,
+                    self.platform,
+                    &candidates,
+                    &explicit_type_args,
+                );
+                let inapplicable = choice.inapplicable || witness_rejected;
                 if inapplicable
                     && choice.ambiguous.is_none()
-                    && target_certain
+                    && (target_certain || (witness_rejected && known_functional_target))
                     && receiver_certain
                     && !self.in_local_class_with_this(&receiver)
                     && !self.target_uncertain
@@ -9444,7 +9595,18 @@ impl InferCtx<'_> {
                 // 泛型方法引用（`map(List::of)`）：被引用方法的类型参数由函数类型的形参推断，
                 // 和普通调用一样先按定长形式、再按可变参数展开合一，最后用返回类型对齐目标。
                 // 不推断时 `List::of` 的 `E` 只能擦成未知，`toList()` 就得到 `List<?>`。
-                let ret = if sig.n_type_params > 0 {
+                let explicit_subst = (!explicit_type_args.is_empty() && !candidate.raw)
+                    .then(|| {
+                        method_ref_witness_subst(db, self.platform, candidate, &explicit_type_args)
+                    })
+                    .flatten()
+                    .filter(|subst| !subst.is_empty());
+                let fixed_explicit = explicit_subst.is_some();
+                let ret = if let Some(subst) = explicit_subst {
+                    sig.ret.subst(&candidate.subst).subst(&subst)
+                } else if candidate.raw && !explicit_type_args.is_empty() {
+                    candidate.ret_ty(db, self.platform)
+                } else if sig.n_type_params > 0 {
                     let mut inference = Inference::new(vec![GenericOwner::Method(candidate.id)]);
                     if let Some((params, fn_ret)) = target.and_then(|t| self.functional_sig(t)) {
                         let takes_receiver =
@@ -9487,7 +9649,17 @@ impl InferCtx<'_> {
                 };
                 let ret = ret.erase_params_of(GenericOwner::Method(candidate.id));
                 if let Some(target) = target {
-                    self.check_method_ref_return(method_ref, target, &ret, candidate.id);
+                    self.check_method_ref_return(
+                        method_ref,
+                        target,
+                        &ret,
+                        candidate.id,
+                        fixed_explicit
+                            && target_certain
+                            && receiver_certain
+                            && !self.target_uncertain
+                            && !self.in_inferred_argument(method_ref.syntax()),
+                    );
                 }
                 ret
             }
@@ -9506,69 +9678,6 @@ impl InferCtx<'_> {
                 Ty::Class(class, _) => self.hierarchy_is_reliable(*class),
                 _ => false,
             }
-    }
-
-    /// 写了方法引用的类型实参时（`Foo::<Integer>m`），按它们代换后的形参检查适用性。
-    fn explicit_method_ref_applicable(
-        &self,
-        candidate: &MethodCandidate,
-        params: &[Ty],
-        receiver: &Ty,
-        is_type: bool,
-        explicit: &[Ty],
-    ) -> bool {
-        let sig = method_sig(self.db, candidate.id);
-        if sig.n_type_params as usize != explicit.len() {
-            return false;
-        }
-        let mut subst = candidate.subst.clone();
-        for (idx, ty) in explicit.iter().enumerate() {
-            subst.insert(
-                TypeParamId {
-                    owner: GenericOwner::Method(candidate.id),
-                    idx: idx as u32,
-                },
-                ty.clone(),
-            );
-        }
-        let takes_receiver = is_type && !method_flags(self, candidate.id).is_static();
-        let mut first = 0;
-        if takes_receiver {
-            let Some(actual) = params.first() else {
-                return false;
-            };
-            if !crate::subtype::is_assignable(self.db, self.platform, actual, receiver) {
-                return false;
-            }
-            first = 1;
-        }
-        let args = &params[first..];
-        let declared: Vec<Ty> = sig.params.iter().map(|p| p.subst(&subst)).collect();
-        if sig.varargs {
-            // 可变参数阶段：最后一个形参展开成元素类型
-            let fixed = declared.len().saturating_sub(1);
-            if args.len() < fixed {
-                return false;
-            }
-            let element = match declared.last() {
-                Some(Ty::Array(element)) => (**element).clone(),
-                Some(other) => other.clone(),
-                None => return false,
-            };
-            (0..args.len()).all(|idx| {
-                let formal = if idx < fixed {
-                    declared[idx].clone()
-                } else {
-                    element.clone()
-                };
-                crate::subtype::is_assignable(self.db, self.platform, &args[idx], &formal)
-            })
-        } else {
-            declared.len() == args.len()
-                && declared.iter().zip(args).all(|(formal, actual)| {
-                    crate::subtype::is_assignable(self.db, self.platform, actual, formal)
-                })
-        }
     }
 
     /// 方法引用的成员能不能从使用处访问（JLS 6.6、15.13.1）：和调用一样，`super::m` 不看
@@ -9604,8 +9713,9 @@ impl InferCtx<'_> {
         target: &Ty,
         produced: &Ty,
         method: MethodId,
+        fixed_explicit: bool,
     ) {
-        if method_sig(self.db, method).n_type_params != 0
+        if (method_sig(self.db, method).n_type_params != 0 && !fixed_explicit)
             || !crate::lower::method_flags(self.db, method).is_some_and(|flags| {
                 crate::members::is_accessible(self.db, flags, method.class, Some(self.class))
             })
