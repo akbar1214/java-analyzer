@@ -471,7 +471,18 @@ fn conditional_receiver_bindings(
             }
             may_throw |= dereference && !flags.is_static();
         }
-        Definition::Local(_) | Definition::Class(_) | Definition::Package(_) => {}
+        Definition::Local(local) => {
+            let inference = hir::infer(ctx.db, local.body);
+            if matches!(
+                inference.local(local.id).kind,
+                hir::LocalKind::LocalClassField | hir::LocalKind::LocalClassMethod
+            ) {
+                // These are not ordinary local slots, and do not expose the
+                // field modifiers needed to rule out a volatile read.
+                return None;
+            }
+        }
+        Definition::Class(_) | Definition::Package(_) => {}
         _ => return None,
     }
     bindings.push(def);
@@ -494,21 +505,30 @@ fn conditional_changes_receiver(ctx: &AssistCtx<'_>, condition: &ast::Expr) -> b
         {
             return true;
         }
-        if let Some(name) = ast::NameRef::cast(node.clone()) {
-            if let Some(Definition::Field(field)) =
-                ctx.sema.classify_name_ref(ctx.file, &name)
-            {
-                if hir::field_flags(ctx.db, field).is_some_and(|flags| {
-                    flags.is_static()
-                        && ctx
-                            .sema
-                            .body_of(ctx.file, name.syntax())
-                            .is_none_or(|body| body.class() != field.class)
-                }) && hir::field_constant(ctx.db, field).is_none()
-                {
-                    return true;
+        let synchronizes_or_initializes = ast::NameRef::cast(node.clone())
+            .and_then(|name| ctx.sema.classify_name_ref(ctx.file, &name))
+            .is_some_and(|def| match def {
+                Definition::Field(field) => hir::field_flags(ctx.db, field).is_some_and(|flags| {
+                    // A volatile acquire can publish a different field receiver.
+                    flags.contains(hir::Modifiers::VOLATILE)
+                        || (flags.is_static()
+                            && ctx
+                                .sema
+                                .body_of(ctx.file, &node)
+                                .is_none_or(|body| body.class() != field.class)
+                            && hir::field_constant(ctx.db, field).is_none())
+                }),
+                Definition::Local(local) => {
+                    let inference = hir::infer(ctx.db, local.body);
+                    matches!(
+                        inference.local(local.id).kind,
+                        hir::LocalKind::LocalClassField | hir::LocalKind::LocalClassMethod
+                    )
                 }
-            }
+                _ => false,
+            });
+        if synchronizes_or_initializes {
+            return true;
         }
         if let Some(binary) = ast::BinaryExpr::cast(node) {
             let is_string = |ty: &Ty| {
@@ -593,27 +613,20 @@ fn conditional_receiver_stable(
     // parameter. A direct local receiver is movable even across an effectful
     // condition, provided the condition never writes that same local.
     if let (ast::Expr::NameExpr(_), [Definition::Local(local)]) = (&receiver, bindings) {
-        let inference = hir::infer(ctx.db, local.body);
-        let data = inference.local(local.id);
-        if !matches!(
-            data.kind,
-            hir::LocalKind::LocalClassField | hir::LocalKind::LocalClassMethod
-        ) {
-            return !condition.syntax().descendants().any(|node| {
-                let Some(target) = super::refactor::write_target(&node) else {
-                    return false;
-                };
-                let Some(target) = target.and_then(unparenthesized) else {
-                    return true;
-                };
-                let ast::Expr::NameExpr(name) = target else {
-                    return false;
-                };
-                name.name_ref()
-                    .and_then(|name| ctx.sema.classify_name_ref(ctx.file, &name))
-                    .is_none_or(|def| def == Definition::Local(*local))
-            });
-        }
+        return !condition.syntax().descendants().any(|node| {
+            let Some(target) = super::refactor::write_target(&node) else {
+                return false;
+            };
+            let Some(target) = target.and_then(unparenthesized) else {
+                return true;
+            };
+            let ast::Expr::NameExpr(name) = target else {
+                return false;
+            };
+            name.name_ref()
+                .and_then(|name| ctx.sema.classify_name_ref(ctx.file, &name))
+                .is_none_or(|def| def == Definition::Local(*local))
+        });
     }
 
     if conditional_changes_receiver(ctx, condition) {
