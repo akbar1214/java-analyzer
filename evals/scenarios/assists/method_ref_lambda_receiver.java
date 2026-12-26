@@ -9,6 +9,10 @@ class RefConversion {
     static int twice(int n) { return n*2; }
     F dynamic() { return make()::/*@dynamic*/read; }
     F member() { return field::/*@member*/read; }
+    F nested(RefConversion receiver) { return receiver.field::/*@nested*/read; }
+    F literal() { return "hello"::/*@literal*/length; }
+    F indexed(RefConversion[] array, int i) { return array[i]::/*@indexed*/read; }
+    F indexedEffect(RefConversion[] array, int i) { return array[i++]::/*@indexedEffect*/read; }
     F nullable(RefConversion receiver) { return receiver::/*@nullable*/read; }
     F stable() { RefConversion receiver = new RefConversion(); return receiver::/*@stable*/read; }
     F changed() { RefConversion receiver = new RefConversion(); F f=receiver::/*@changed*/read; receiver=new RefConversion(); return f; }
@@ -17,8 +21,12 @@ class RefConversion {
     H keyword() { return Class::/*@keyword*/read; }
 }
 //? noassist method_ref_to_lambda dynamic
-//? noassist method_ref_to_lambda member
-//? noassist method_ref_to_lambda nullable
+//? assist method_ref_to_lambda member ; has "() -> field.read()"
+//? assist method_ref_to_lambda nullable ; has "() -> receiver.read()"
+//? assist method_ref_to_lambda nested ; has "() -> receiver.field.read()"
+//? assist method_ref_to_lambda literal ; has "() -> \"hello\".length()"
+//? assist method_ref_to_lambda indexed ; has "() -> array[i].read()"
+//? noassist method_ref_to_lambda indexedEffect
 //? noassist method_ref_to_lambda changed
 //? assist method_ref_to_lambda stable ; has "() -> receiver.read()"
 //? assist method_ref_to_lambda self ; has "() -> this.read()"

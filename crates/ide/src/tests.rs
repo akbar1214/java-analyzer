@@ -4700,22 +4700,74 @@ fn anonymous_to_lambda_rejects_implicit_this() {
 }
 
 #[test]
-fn method_ref_to_lambda_preserves_receiver_evaluation() {
+fn method_ref_to_lambda_accepts_simple_bound_receivers() {
+    for (expression, expected) in [
+        ("field::g$0et", "() -> field.get()"),
+        ("this.field::g$0et", "() -> this.field.get()"),
+        ("nullable::g$0et", "() -> nullable.get()"),
+        ("nullable.field::g$0et", "() -> nullable.field.get()"),
+        ("(nullable)::g$0et", "() -> (nullable).get()"),
+        ("array[i]::g$0et", "() -> array[i].get()"),
+        ("this::g$0et", "() -> this.get()"),
+        ("super::g$0et", "() -> super.get()"),
+    ] {
+        let source = format!(
+            r#"
+interface F {{ int run(); }}
+class Base {{ int get() {{ return 1; }} }}
+class C extends Base {{
+    C field;
+    F f(C nullable, C[] array, int i) {{ return {expression}; }}
+}}
+"#
+        );
+        let text = assist(&fixture(&source), "method_ref_to_lambda")
+            .unwrap_or_else(|| panic!("missing assist for {expression}"));
+        assert!(text.contains(expected), "{expression}: {text}");
+    }
+
+    for declaration in [
+        "final C stable = new C();",
+        "C stable = new C();",
+        "C stable = make();",
+        "final C stable; stable = make();",
+    ] {
+        let source = format!(
+            r#"
+interface F {{ int run(); }}
+class C {{
+    int get() {{ return 1; }}
+    C make() {{ return new C(); }}
+    F f() {{ {declaration} return stable::g$0et; }}
+}}
+"#
+        );
+        let text = assist(&fixture(&source), "method_ref_to_lambda")
+            .unwrap_or_else(|| panic!("missing assist for {declaration}"));
+        assert!(text.contains("() -> stable.get()"), "{text}");
+    }
+}
+
+#[test]
+fn method_ref_to_lambda_rejects_effectful_receivers_and_mutable_local_captures() {
     for expression in [
         "make()::g$0et",
-        "field::g$0et",
-        "nullable::g$0et",
+        "make().field::g$0et",
         "new C()::g$0et",
-        "this.field::g$0et",
+        "new C().field::g$0et",
+        "(nullable = field)::g$0et",
+        "array[i++]::g$0et",
+        "array[nextIndex()]::g$0et",
     ] {
         let source = format!(
             r#"
 interface F {{ int run(); }}
 class C {{
     static C make() {{ return new C(); }}
+    static int nextIndex() {{ return 0; }}
     C field;
     int get() {{ return 1; }}
-    F f(C nullable) {{ return {expression}; }}
+    F f(C nullable, C[] array, int i) {{ return {expression}; }}
 }}
 "#
         );
@@ -4724,38 +4776,39 @@ class C {{
             "{expression}"
         );
     }
-    let source = r#"
-interface F { int run(); }
-class C {
-    int get() { return 1; }
-    F f() { return this::g$0et; }
-}
-"#;
-    assert!(assist(&fixture(source), "method_ref_to_lambda")
-        .unwrap()
-        .contains("() -> this.get()"));
-    let source = r#"
-interface F { int run(); }
-class C {
-    int get() { return 1; }
-    F f() { final C stable = new C(); return stable::g$0et; }
-}
-"#;
-    assert!(assist(&fixture(source), "method_ref_to_lambda")
-        .unwrap()
-        .contains("() -> stable.get()"));
-    let effectively_final = source.replace("final C stable", "C stable");
-    assert!(assist(&fixture(&effectively_final), "method_ref_to_lambda")
-        .unwrap()
-        .contains("() -> stable.get()"));
-    let reassigned = r#"
+    for source in [
+        r#"
 interface F { int run(); }
 class C {
     int get() { return 1; }
     F f() { C stable = new C(); F result = stable::g$0et; stable = new C(); return result; }
 }
-"#;
-    assert!(assist(&fixture(reassigned), "method_ref_to_lambda").is_none());
+"#,
+        r#"
+interface F { int run(); }
+class C {
+    C field;
+    int get() { return 1; }
+    F f(C stable) { F result = stable.field::g$0et; stable = new C(); return result; }
+}
+"#,
+        r#"
+interface F { int run(); }
+class C {
+    int get() { return 1; }
+    F f(C stable) { F result = stable::g$0et; (stable) = new C(); return result; }
+}
+"#,
+        r#"
+interface F { int run(); }
+class C {
+    int get() { return 1; }
+    F f(C[] array, int i) { F result = array[i]::g$0et; i++; return result; }
+}
+"#,
+    ] {
+        assert!(assist(&fixture(source), "method_ref_to_lambda").is_none(), "{source}");
+    }
 }
 
 #[test]
