@@ -3346,6 +3346,74 @@ fn split_join_declaration_distinguish_constant_and_runtime_reads() {
 }
 
 #[test]
+fn split_join_declaration_constant_evaluator_matches_local_and_field_values() {
+    use syntax::ast::{self, AstNode};
+    let fx = fixture(
+        r#"class C {
+            static final int K=2;
+            static final C USER=new C();
+            final int constant=1;
+            static final int READ=USER.constant;
+            void f(C user, int count) {
+                final byte a=1;
+                final int b=a+K;
+                final int local=b+1;
+                final int qualified=C.K+1;
+                final int parameter=count;
+                final int instance=user.constant;
+                final int indirect=READ;
+                final int runtime=parameter+1;
+                final String prefix="a";
+                final String string=prefix+"b";
+            }
+        }"#,
+    );
+    let file = fx.file().source;
+    let sema = hir::Semantics::new(&fx.db);
+    let root = sema.parse(file);
+    for (name, expected) in [
+        ("local", Some(hir::Constant::Int(4))),
+        ("qualified", Some(hir::Constant::Int(3))),
+        ("parameter", None),
+        ("instance", None),
+        ("indirect", None),
+        ("runtime", None),
+        ("string", Some(hir::Constant::Str("ab".into()))),
+    ] {
+        let expr = root
+            .syntax()
+            .descendants()
+            .filter_map(ast::VariableDeclarator::cast)
+            .find(|decl| decl.name().is_some_and(|n| n.text() == name))
+            .unwrap()
+            .initializer()
+            .unwrap();
+        let body = sema.body_of(file, expr.syntax()).unwrap();
+        assert_eq!(
+            hir::expr_constant_with_locals(&fx.db, &sema.infer(body), expr.syntax()),
+            expected,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn split_join_declaration_repeated_constants_have_bounded_work() {
+    // The value evaluator does not decode hex floating-point literals, so
+    // the structural proof must not visit 2^30 occurrences of d0.
+    let declarations = (1..=30)
+        .map(|i| format!("final double d{i}=d{}+d{};", i - 1, i - 1))
+        .collect::<String>();
+    for (id, separator) in [("split_declaration", "="), ("join_declaration", ";x=")] {
+        let prefix = format!("class C {{ double f(int count){{final double d0=0x1.0p0;{declarations}final double x$0{separator}");
+        let constant = format!("{prefix}d30;return x;}} }}");
+        assert!(assist(&fixture(&constant), id).is_none(), "{id}");
+        let runtime = format!("{prefix}d30+count;return x;}} }}");
+        assert!(assist(&fixture(&runtime), id).is_some(), "{id}");
+    }
+}
+
+#[test]
 fn assist_flip_binary_requires_operands_that_can_swap() {
     let wrap = |body: &str| {
         format!(

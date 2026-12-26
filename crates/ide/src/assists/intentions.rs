@@ -143,34 +143,6 @@ pub(super) fn add_braces(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
 
 /// A final primitive/String initialized with a constant expression is a
 /// constant variable; splitting/joining the assignment changes that status.
-/// Be conservative about name/field references whose constants may not resolve.
-fn possible_constant_expression(expr: &ast::Expr) -> bool {
-    match expr {
-        ast::Expr::Literal(lit) => lit.kind().is_some_and(|kind| kind != SyntaxKind::NULL_KW),
-        ast::Expr::NameExpr(_) | ast::Expr::FieldAccess(_) => true,
-        ast::Expr::ParenExpr(paren) => paren
-            .expr()
-            .is_some_and(|expr| possible_constant_expression(&expr)),
-        ast::Expr::UnaryExpr(unary) => {
-            unary.op_token().is_some_and(|op| {
-                !matches!(op.kind(), SyntaxKind::PLUS_PLUS | SyntaxKind::MINUS_MINUS)
-            }) && unary
-                .operand()
-                .is_some_and(|expr| possible_constant_expression(&expr))
-        }
-        ast::Expr::BinaryExpr(binary) => [binary.lhs(), binary.rhs()]
-            .into_iter()
-            .all(|expr| expr.is_some_and(|expr| possible_constant_expression(&expr))),
-        ast::Expr::ConditionalExpr(cond) => [cond.condition(), cond.then_expr(), cond.else_expr()]
-            .into_iter()
-            .all(|expr| expr.is_some_and(|expr| possible_constant_expression(&expr))),
-        ast::Expr::CastExpr(cast) => cast
-            .expr()
-            .is_some_and(|expr| possible_constant_expression(&expr)),
-        _ => false,
-    }
-}
-
 fn changes_constant_variable(
     ctx: &AssistCtx<'_>,
     decl: &ast::LocalVarDecl,
@@ -181,19 +153,25 @@ fn changes_constant_variable(
         || !decl
             .modifier_list()
             .is_some_and(|mods| mods.has(SyntaxKind::FINAL_KW))
-        || !possible_constant_expression(value)
     {
         return false;
     }
     let Some(ty) = decl.ty() else {
-        return true;
+        return false;
     };
     let ty = ctx.sema.resolve_type(ctx.file, &ty);
-    ty.contains_unknown()
+    if !(ty.contains_unknown()
         || ty.is_primitive()
         || ty
             .as_class()
-            .is_some_and(|class| class.binary_name(ctx.db) == "java/lang/String")
+            .is_some_and(|class| class.binary_name(ctx.db) == "java/lang/String"))
+    {
+        return false;
+    }
+    let Some(body) = ctx.sema.body_of(ctx.file, value.syntax()) else {
+        return false;
+    };
+    hir::expr_may_be_constant_with_locals(ctx.db, &ctx.sema.infer(body), value.syntax())
 }
 
 fn declaration_edit_start(ctx: &AssistCtx<'_>, start: TextSize, delimiter: TextSize) -> TextSize {
