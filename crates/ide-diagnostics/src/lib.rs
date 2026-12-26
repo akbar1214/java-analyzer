@@ -3242,6 +3242,30 @@ class Capture {
         assert_eq!(diags.len(), errors.len(), "{diags:?}");
     }
 
+    #[test]
+    fn static_capture_does_not_confuse_compact_constructor_parameters() {
+        let diags = without_unused(check(
+            r#"
+record Compact(int value) {
+    Compact {
+        if (value < 0) throw new RuntimeException();
+        class Nested {
+            static int bad() { return value; }
+            int ok() { return value; }
+        }
+    }
+}
+"#,
+        ));
+        let errors: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::StaticContext)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(errors, ["value"], "{diags:?}");
+        assert_eq!(diags.len(), errors.len(), "{diags:?}");
+    }
+
     /// 静态上下文里的 `Outer.this` 还是走原有的 `static-context` 诊断（javac：non-static
     /// variable this cannot be referenced from a static context），不再叠加"不是外层类"。
     #[test]
