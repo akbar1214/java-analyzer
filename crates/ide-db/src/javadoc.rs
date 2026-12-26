@@ -122,8 +122,32 @@ fn inline_tag_end(after: &str) -> Option<usize> {
     None
 }
 
+/// Emit a CommonMark code span with a delimiter longer than every run of
+/// backticks in the source. Spaces separate a delimiter from a literal tick
+/// at either edge; the Markdown renderer removes this padding.
+fn push_code_span(out: &mut String, content: &str) {
+    if !content.contains('`') {
+        out.push('`');
+        out.push_str(content);
+        out.push('`');
+        return;
+    }
+    let longest = content.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let delimiter = "`".repeat(longest + 1);
+    let padded = content.starts_with('`') || content.ends_with('`');
+    out.push_str(&delimiter);
+    if padded {
+        out.push(' ');
+    }
+    out.push_str(content);
+    if padded {
+        out.push(' ');
+    }
+    out.push_str(&delimiter);
+}
+
 /// 把 `{@tag ...}` 形式的行内标签换成 Markdown。
-fn render_inline_tags(text: &str, inherit_doc: &str) -> String {
+fn render_inline_tags(text: &str, inherit_doc: &str, legacy_html: bool) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find("{@") {
@@ -140,9 +164,18 @@ fn render_inline_tags(text: &str, inherit_doc: &str) -> String {
         };
         match tag {
             "code" | "literal" => {
-                out.push('`');
-                out.push_str(content);
-                out.push('`');
+                if legacy_html && content.contains(['&', '<', '>']) {
+                    // The legacy comment goes through render_html afterwards.
+                    // Protect the literal content from tag stripping and entity
+                    // decoding; render_html decodes these escapes exactly once.
+                    let escaped = content
+                        .replace('&', "&amp;")
+                        .replace('<', "&lt;")
+                        .replace('>', "&gt;");
+                    push_code_span(&mut out, &escaped);
+                } else {
+                    push_code_span(&mut out, content);
+                }
             }
             "link" | "linkplain" | "value" => {
                 out.push('`');
@@ -188,7 +221,10 @@ fn render_markdown_prose(prose: &str, text: &str, inherit_doc: &str) -> String {
             b'{' => match rest.strip_prefix("{@").and_then(inline_tag_end) {
                 Some(end) => {
                     let len = end + "{@}".len();
-                    (Some(render_inline_tags(&rest[..len], inherit_doc)), len)
+                    (
+                        Some(render_inline_tags(&rest[..len], inherit_doc, false)),
+                        len,
+                    )
                 }
                 None => (None, 1),
             },
@@ -450,7 +486,7 @@ fn javadoc_parts(raw: &str, inherit_doc: &str) -> (bool, String, String) {
         let rendered = if is_markdown {
             render_markdown(text, inherit_doc)
         } else {
-            render_html(&render_inline_tags(text, inherit_doc))
+            render_html(&render_inline_tags(text, inherit_doc, true))
         };
         rendered.trim().to_owned()
     };
@@ -547,6 +583,31 @@ mod tests {
             md.contains("- `IndexOutOfBoundsException` — if out of range"),
             "{md}"
         );
+    }
+
+    #[test]
+    fn inline_code_keeps_generic_types_and_literal_html() {
+        assert_eq!(
+            javadoc_to_markdown("/** Use {@code List<String>} or {@code Map<K,V>}. */"),
+            "Use `List<String>` or `Map<K,V>`."
+        );
+        assert_eq!(
+            javadoc_to_markdown("/** Literal {@literal <b>text</b>} and {@code &lt;}. */"),
+            "Literal `<b>text</b>` and `&lt;`."
+        );
+        assert_eq!(
+            javadoc_to_markdown("/** <b>Bold</b>, <code>&lt;b&gt;</code> and {@code <b>}. */"),
+            "**Bold**, `<b>` and `<b>`."
+        );
+    }
+
+    #[test]
+    fn inline_code_uses_a_delimiter_longer_than_embedded_backticks() {
+        assert_eq!(
+            javadoc_to_markdown("/** {@code a`b} and {@code `edge`}. */"),
+            "``a`b`` and `` `edge` ``."
+        );
+        assert_eq!(javadoc_to_markdown("/// {@code a`b}"), "``a`b``");
     }
 
     #[test]
