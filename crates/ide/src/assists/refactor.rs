@@ -1438,6 +1438,206 @@ fn needs_cast(actual: &Ty, declared: &Ty, as_argument: bool) -> bool {
     }
 }
 
+// Inline Method substitutes values for parameters, but caller argument
+// evaluation (including unboxing) is eager and ordered before the body.
+// Recognize visible exceptional evaluation without guessing about calls.
+fn inline_argument_may_throw(ctx: &AssistCtx<'_>, arg: &ast::Expr, declared: &Ty) -> bool {
+    if declared.is_primitive()
+        && ctx
+            .sema
+            .type_of_expr(ctx.file, arg)
+            .is_some_and(|ty| ty.is_reference())
+    {
+        return true;
+    }
+    arg.syntax().descendants().any(|node| {
+        let Some(expr) = ast::Expr::cast(node) else {
+            return false;
+        };
+        match expr {
+            ast::Expr::ArrayAccess(_) => true,
+            ast::Expr::FieldAccess(field) => {
+                let Some(receiver) = field.receiver() else {
+                    return false;
+                };
+                !matches!(receiver, ast::Expr::ThisExpr(_) | ast::Expr::SuperExpr(_))
+                    && field
+                        .name_ref()
+                        .and_then(|name| ctx.sema.classify_name_ref(ctx.file, &name))
+                        .is_some_and(|def| match def {
+                            Definition::Field(field) => hir::field_flags(ctx.db, field)
+                                .is_some_and(|flags| !flags.is_static()),
+                            _ => false,
+                        })
+            }
+            ast::Expr::BinaryExpr(binary) => {
+                let (Some(lhs), Some(rhs), Some(op)) =
+                    (binary.lhs(), binary.rhs(), binary.op_kind())
+                else {
+                    return false;
+                };
+                let (Some(left), Some(right)) = (
+                    ctx.sema.type_of_expr(ctx.file, &lhs),
+                    ctx.sema.type_of_expr(ctx.file, &rhs),
+                ) else {
+                    return false;
+                };
+                // Primitive arithmetic/comparison with a boxed operand can
+                // throw while unboxing. Reference equality does not unbox.
+                if ctx
+                    .sema
+                    .type_of_expr(ctx.file, &ast::Expr::BinaryExpr(binary.clone()))
+                    .is_some_and(|ty| ty.is_primitive())
+                    && (left.is_reference() || right.is_reference())
+                    && !(matches!(op, SyntaxKind::EQ_EQ | SyntaxKind::NEQ)
+                        && left.is_reference()
+                        && right.is_reference())
+                    && !left.contains_unknown()
+                    && !right.contains_unknown()
+                {
+                    return true;
+                }
+                if !matches!(op, SyntaxKind::SLASH | SyntaxKind::PERCENT)
+                    || matches!(
+                        left,
+                        Ty::Primitive(PrimitiveType::Float | PrimitiveType::Double)
+                    )
+                    || matches!(
+                        right,
+                        Ty::Primitive(PrimitiveType::Float | PrimitiveType::Double)
+                    )
+                {
+                    return false;
+                }
+                !ctx.sema
+                    .body_of(ctx.file, rhs.syntax())
+                    .and_then(|body| {
+                        hir::expr_constant(ctx.db, &ctx.sema.infer(body), rhs.syntax())
+                    })
+                    .is_some_and(|constant| match constant {
+                        hir::Constant::Int(n) => n != 0,
+                        hir::Constant::Long(n) => n != 0,
+                        hir::Constant::Char(n) => n != 0,
+                        _ => false,
+                    })
+            }
+            ast::Expr::CastExpr(cast) => {
+                let Some(inner) = cast.expr() else {
+                    return false;
+                };
+                let (Some(actual), Some(target)) = (
+                    ctx.sema.type_of_expr(ctx.file, &inner),
+                    ctx.sema.type_of_expr(ctx.file, &ast::Expr::CastExpr(cast)),
+                ) else {
+                    return false;
+                };
+                !actual.contains_unknown()
+                    && !target.contains_unknown()
+                    && actual.is_reference()
+                    && !matches!(actual, Ty::Null)
+                    && (target.is_primitive()
+                        || !hir::is_subtype(ctx.db, ctx.platform(), &actual, &target))
+            }
+            _ => false,
+        }
+    })
+}
+
+// Static fields and an implicit/explicit current-instance field are definite
+// shared storage between the call and the body. Arbitrary object aliases are
+// deliberately not guessed.
+fn inline_same_receiver_field(ctx: &AssistCtx<'_>, mut expr: ast::Expr) -> Option<hir::FieldId> {
+    while let ast::Expr::ParenExpr(paren) = expr {
+        expr = paren.expr()?;
+    }
+    let (name, receiver) = match expr {
+        ast::Expr::NameExpr(name) => (name.name_ref()?, None),
+        ast::Expr::FieldAccess(field) => (field.name_ref()?, Some(field.receiver()?)),
+        _ => return None,
+    };
+    let Definition::Field(field) = ctx.sema.classify_name_ref(ctx.file, &name)? else {
+        return None;
+    };
+    (hir::field_flags(ctx.db, field)?.is_static()
+        || receiver.is_none_or(|receiver| {
+            matches!(receiver, ast::Expr::ThisExpr(_) | ast::Expr::SuperExpr(_))
+        }))
+    .then_some(field)
+}
+
+fn inline_preserves_eager_arguments(
+    ctx: &AssistCtx<'_>,
+    result: &ast::Expr,
+    args: &[ast::Expr],
+    uses: &[Vec<(TextRange, bool)>],
+    types: &[(Ty, Option<String>)],
+) -> bool {
+    let base = result.syntax().text_range().start();
+    let may_throw: Vec<_> = args
+        .iter()
+        .zip(types)
+        .map(|(arg, (ty, _))| inline_argument_may_throw(ctx, arg, ty))
+        .collect();
+    let first: Vec<_> = uses
+        .iter()
+        .map(|uses| uses.iter().map(|(range, _)| range.start()).min())
+        .collect();
+    for (index, (arg, uses)) in args.iter().zip(uses).enumerate() {
+        if may_throw[index] {
+            // An unused or entirely conditional/deferred parameter would
+            // lose the original eager exceptional evaluation.
+            let guaranteed = uses.iter().any(|(range, _)| {
+                let absolute = TextRange::new(base + range.start(), base + range.end());
+                result
+                    .syntax()
+                    .covering_element(absolute)
+                    .ancestors()
+                    .find(|node| node.kind() == SyntaxKind::NAME_EXPR)
+                    .is_some_and(|node| super::hoistable(&node, result.syntax()))
+            });
+            if !guaranteed {
+                return false;
+            }
+            let Some(first_use) = first[index] else {
+                return false;
+            };
+            if (index + 1..args.len()).any(|later| {
+                may_throw[later] && first[later].is_some_and(|later_use| later_use < first_use)
+            }) {
+                return false;
+            }
+            if result.syntax().descendants().any(|node| {
+                node.text_range().end() <= base + first_use
+                    && write_target(&node).is_some()
+                    && super::hoistable(&node, result.syntax())
+            }) {
+                return false;
+            }
+        }
+        let reads: rustc_hash::FxHashSet<_> = arg
+            .syntax()
+            .descendants()
+            .filter_map(ast::Expr::cast)
+            .filter_map(|expr| inline_same_receiver_field(ctx, expr))
+            .collect();
+        if reads.is_empty() {
+            continue;
+        }
+        if let Some(last_use) = uses.iter().map(|(range, _)| range.start()).max() {
+            if result.syntax().descendants().any(|node| {
+                node.text_range().end() <= base + last_use
+                    && write_target(&node)
+                        .flatten()
+                        .and_then(|target| inline_same_receiver_field(ctx, target))
+                        .is_some_and(|field| reads.contains(&field))
+            }) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// 把只有一条语句的方法内联到所有调用处，并删除方法。
 ///
 /// 只处理能确定安全的情形：方法不可被覆写（`private` / `static` / `final`）、不递归，
@@ -1469,7 +1669,10 @@ pub(super) fn inline_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         || method_data.flags.visibility() == hir::Visibility::Private
         || method_data.flags.contains(hir::Modifiers::FINAL)
         || data.flags.contains(hir::Modifiers::FINAL);
-    if method_data.is_constructor || !fixed {
+    if method_data.is_constructor
+        || !fixed
+        || method_data.flags.contains(hir::Modifiers::SYNCHRONIZED)
+    {
         return;
     }
 
@@ -1657,7 +1860,10 @@ pub(super) fn inline_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             .arg_list()
             .map(|l| l.args().collect())
             .unwrap_or_default();
-        if args.len() != params.len() || !args.iter().all(is_pure_argument) {
+        if args.len() != params.len()
+            || !args.iter().all(is_pure_argument)
+            || !inline_preserves_eager_arguments(ctx, &result, &args, &param_uses, &param_types)
+        {
             return;
         }
         // 实参里的名字不能被方法体里的 lambda 形参之类的声明捕获：
