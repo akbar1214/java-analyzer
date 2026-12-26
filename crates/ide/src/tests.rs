@@ -3245,6 +3245,41 @@ fn assist_extract_variable() {
 }
 
 #[test]
+fn split_join_declaration_keep_dimensions_and_constant_status() {
+    let fx = fixture("class C { int f(){int a$0[]=new int[]{1};return a[0];} }");
+    let text = assist(&fx, "split_declaration").unwrap();
+    assert!(
+        text.contains("int a[];") && text.contains("a = new int[]{1};"),
+        "{text}"
+    );
+    let fx = fixture("class C { int f(){int a$0[];a=new int[]{2};return a[0];} }");
+    let text = assist(&fx, "join_declaration").unwrap();
+    assert!(text.contains("int a[] = new int[]{2};"), "{text}");
+    for (id, source) in [
+        ("split_declaration", r#"class C { boolean f(){final String s$0="a";return (s+"b")=="ab";} }"#),
+        ("join_declaration", r#"class C { boolean f(){final String s$0;s="a";return (s+"b")=="ab";} }"#),
+        ("split_declaration", "class C { int f(int n){final int x$0=1;switch(n){case x:return 1;default:return 0;}} }"),
+        ("split_declaration", "class C { static final int K=1;int f(){final int x$0=K+1;return x;} }"),
+        ("join_declaration", "class C { static final int K=1;int f(){final int x$0;x=K+1;return x;} }"),
+        ("join_declaration", "class C { int f(){int x$0; /* retain this */ x=1;return x;} }"),
+    ] {
+        assert!(assist(&fixture(source), id).is_none(), "{id}: {source}");
+    }
+    for (id, source) in [
+        (
+            "split_declaration",
+            "class C { int compute(){return 1;}int f(){final int x$0=compute();return x;} }",
+        ),
+        (
+            "join_declaration",
+            "class C { int compute(){return 1;}int f(){final int x$0;x=compute();return x;} }",
+        ),
+    ] {
+        assert!(assist(&fixture(source), id).is_some(), "{id}: {source}");
+    }
+}
+
+#[test]
 fn assist_flip_binary_requires_operands_that_can_swap() {
     let wrap = |body: &str| {
         format!(
