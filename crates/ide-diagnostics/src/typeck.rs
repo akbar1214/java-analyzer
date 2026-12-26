@@ -1674,6 +1674,24 @@ fn static_capture_barrier(
         if ancestor.text_range().contains_range(declaration) {
             return barrier;
         }
+        // Compact constructors have implicit parameter declarations in the
+        // record header. Their lexical scope is the constructor rather than
+        // the enclosing record's (possibly implicitly static) class body.
+        if let Some(ctor) = ast::ConstructorDecl::cast(ancestor.clone()) {
+            if ctor.param_list().is_none()
+                && ctor
+                    .syntax()
+                    .parent()
+                    .and_then(|body| body.parent())
+                    .and_then(ast::RecordDecl::cast)
+                    .and_then(|record| ast::TypeDecl::RecordDecl(record).record_components())
+                    .is_some_and(|components| {
+                        components.syntax().text_range().contains_range(declaration)
+                    })
+            {
+                return barrier;
+            }
+        }
         match ancestor.kind() {
             SyntaxKind::METHOD_DECL | SyntaxKind::FIELD_DECL => {
                 barrier |= has_static_modifier(&ancestor);
@@ -1774,7 +1792,7 @@ fn static_context(
             }
             _ => false,
         };
-        if !unqualified {
+        if !unqualified || may_be_enum_label(result, &name) {
             continue;
         }
         if let Some(Resolution::Local(id)) = result.resolution(name.text_range()) {
@@ -1815,9 +1833,6 @@ fn static_context(
             continue;
         };
         if flags.is_static() || (what == base_db::trs!("字段", "field") && owner.is_interface()) {
-            continue;
-        }
-        if may_be_enum_label(result, &name) {
             continue;
         }
         if instance_available(db, sema, file, &name, declaring, false) != Some(false) {
