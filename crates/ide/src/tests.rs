@@ -7420,3 +7420,26 @@ class Main {
         assert!(text.contains(expected), "missing {expected} in {text}");
     }
 }
+
+#[test]
+fn switch_expression_preserves_assignment_target_evaluation_and_binding() {
+    let unsafe_receivers = [
+        "class C { C box; int value; int select(){box=new C();return 0;} void f(){sw$0itch(select()){case 0: box.value=1;break;default:box.value=2;}} }",
+        "class C { String target; void f(Object obj){sw$0itch(obj){case String target:target=\"local\";break;default:target=\"field\";}} }",
+        "class C { void f(Object obj){sw$0itch(obj){case String target:target=\"local\";break;default:throw new IllegalStateException();}} }",
+    ];
+    for source in unsafe_receivers {
+        let fx = fixture(source);
+        assert!(assist(&fx, "switch_to_expression").is_none(), "{source}");
+    }
+    let safe = [
+        "class C { int f(int n){int r;sw$0itch(n){case 0:r=1;break;default:r=2;}return r;} }",
+        "class C { int field; void f(int n){sw$0itch(n){case 0:this.field=1;break;default:this.field=2;}} }",
+        "class C { int field; void f(int n){sw$0itch(n){case 0:field=1;break;default:field=2;}} }",
+        "class C { int f(int n){sw$0itch(n){case 0:return 1;default:return 2;}} }",
+    ];
+    for source in safe {
+        let fx = fixture(source);
+        assert!(assist(&fx, "switch_to_expression").is_some(), "{source}");
+    }
+}
