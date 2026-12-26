@@ -31,8 +31,8 @@ class BlockThrow {
 class MayFinish {
     MayFinish(int /*@mayFinish*/value) { if(value<0) throw new IllegalStateException(); }
 }
-//? noassist field_from_parameter multiple
-//? noassist field_from_parameter early
+//? assist field_from_parameter multiple ; has "private int value;" ; has "this.value = value;"
+//? assist field_from_parameter early ; has "private int value;" ; has "this.value = value;"
 //? noassist field_from_parameter generic
 //? noassist field_from_parameter inherited
 //? assist field_from_parameter array ; has "private final int value[];" ; has "this.value = value;"
