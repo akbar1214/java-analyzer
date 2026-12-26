@@ -92,7 +92,7 @@ pub fn lookup_field(
     receiver: &Ty,
     name: &str,
 ) -> Option<FieldCandidate> {
-    for ty in all_super_tys(
+    for ty in crate::subtype::member_super_tys(
         db,
         platform,
         &Subst::capture_receiver(db, platform, receiver),
@@ -185,9 +185,17 @@ pub fn inherited_field(
             continue;
         }
         let same_path = same_path && same_package(db, *current, class);
-        let subst = Subst::for_class(db, platform, *current, args);
-        for sup in crate::lower::class_supertypes(db, *current).iter() {
-            queue.push_back((sup.subst(&subst), same_path));
+        // The superclass of a raw generic receiver is erased even if its
+        // declaration fixes a concrete argument, e.g. Raw<T> extends Box<String>.
+        if raw_receiver(db, *current, args) {
+            for sup in crate::lower::class_supertypes(db, *current).iter() {
+                queue.push_back((sup.erasure(db, platform), same_path));
+            }
+        } else {
+            let subst = Subst::for_class(db, platform, *current, args);
+            for sup in crate::lower::class_supertypes(db, *current).iter() {
+                queue.push_back((sup.subst(&subst), same_path));
+            }
         }
     }
     match found.len() {
@@ -616,7 +624,7 @@ pub fn all_fields_matching(
 ) -> Vec<FieldCandidate> {
     let mut res: Vec<FieldCandidate> = Vec::new();
     let mut seen: Vec<Name> = Vec::new();
-    for ty in all_super_tys(
+    for ty in crate::subtype::member_super_tys(
         db,
         platform,
         &Subst::capture_receiver(db, platform, receiver),
