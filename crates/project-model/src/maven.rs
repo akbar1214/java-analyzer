@@ -6727,6 +6727,79 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // A POM dependency contributes its transitives, not the reactor module's Java sources.
+    #[test]
+    fn reactor_pom_dependencies_only_contribute_transitives() {
+        let dir = temp_dir("reactor-pom-type");
+        let repo = dir.join("repo");
+        install(&repo, "helper", "");
+        let core_pom = dir.join("core/pom.xml");
+        write(&core_pom, &pom("g", "core", &dep("helper", "")));
+        let app_pom = dir.join("app/pom.xml");
+        let pom_dep = dep("core", "<type>pom</type>");
+        for (extra, expected) in [
+            ("".to_owned(), vec![]),
+            (dep("core", ""), vec![false]),
+            (dep("core", "<type>test-jar</type>"), vec![true]),
+        ] {
+            write(&app_pom, &pom("g", "app", &(pom_dep.clone() + &extra)));
+            let mut resolver = resolver(repo.clone());
+            resolver.index_reactor(&[core_pom.clone(), app_pom.clone()]);
+            let eff = resolver.effective(&app_pom, 0).unwrap();
+            let deps = resolver.resolve_dependencies(&eff);
+            let modules: Vec<_> = deps
+                .iter()
+                .filter_map(|dep| match dep {
+                    ResolvedDep::Module { pom, test_jar, .. } if pom == &core_pom => {
+                        Some(*test_jar)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(modules, expected, "extra={extra}");
+            assert_eq!(deps.iter().filter(|dep| matches!(dep,
+                ResolvedDep::Library { name, scope: Scope::Compile, .. } if name == "g:helper:1"
+            )).count(), 1, "extra={extra}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn maven_cli_pom_reactor_dependencies_do_not_add_module_sources() {
+        let dir = temp_dir("listed-reactor-pom-type");
+        let repo = dir.join("repo");
+        install(&repo, "helper", "");
+        let root = reactor(&dir, &dep("absent", ""));
+        let app_pom = dir.join("app/pom.xml");
+        let core_pom = dir.join("core/pom.xml");
+        let helper = repo.join("g/helper/1/helper-1.jar");
+        let mut poms = Vec::new();
+        collect_reactor(&root, &mut poms);
+        write(
+            &app_pom,
+            &pom(
+                "g",
+                "app",
+                &(dep("core", "<type>pom</type>") + &dep("absent", "")),
+            ),
+        );
+        let listing = format!(
+            "   g:core:pom:1:compile:{}\n   g:helper:jar:1:compile:{}\n",
+            core_pom.display(),
+            helper.display()
+        );
+        let mut lists = DependencyLists::default();
+        lists.insert(dir.join("app"), parse_dependency_list(&listing));
+        let (import, _) = import_once(&poms, &repo, Some(&lists));
+        let app = import.modules.iter().find(|m| m.name == "app").unwrap();
+        assert_eq!(app.dependencies.len(), 1, "{:?}", app.dependencies);
+        assert!(
+            matches!(app.dependencies[0].target, DependencyTarget::Library(id)
+            if import.libraries[id.0 as usize].jar == helper)
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn reactor_test_jar_dependency() {
         let dir = temp_dir("testjar");
