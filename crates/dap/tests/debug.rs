@@ -4725,11 +4725,23 @@ class Sub extends Main {
     );
     client.request("configurationDone", json!({}));
     client.wait_event("terminated");
+    if force_crlf {
+        assert!(
+            client.output.contains("500 600 7 5\r\n"),
+            "{:?}",
+            client.output
+        );
+    }
+    // JVM stdout uses native line endings; require complete value lines
+    // rather than a substring ending in LF.
+    for expected in ["500 600 7 5", "11 2 3 calls 2", "own is 9", "sub is 2"] {
+        assert!(
+            client.output.lines().any(|line| line == expected),
+            "{expected}: {:?}",
+            client.output
+        );
+    }
     for expected in [
-        "500 600 7 5\n",
-        "11 2 3 calls 2\n",
-        "own is 9\n",
-        "sub is 2\n",
         "Cannot assign a value to the final field `FIXED`",
         "Assignment is not supported",
         "ArrayIndexOutOfBoundsException",
