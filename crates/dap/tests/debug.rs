@@ -4644,8 +4644,21 @@ fn logpoint_assignments_all_apply() {
 /// 同名字段写的是代码里看得见的那个，final 字段不能写。
 #[test]
 fn logpoint_assignments_follow_java_rules() {
+    check_logpoint_assignments(false);
+}
+
+#[test]
+fn logpoint_assignments_follow_java_rules_with_crlf_stdout() {
+    check_logpoint_assignments(true);
+}
+
+fn check_logpoint_assignments(force_crlf: bool) {
     let jdk = require_jdk!();
-    let dir = temp_dir("logpoint-assign-rules");
+    let dir = temp_dir(if force_crlf {
+        "logpoint-assign-rules-crlf"
+    } else {
+        "logpoint-assign-rules"
+    });
     let source = dir.join("src/demo/Main.java");
     let text = r#"package demo;
 
@@ -4679,6 +4692,19 @@ class Sub extends Main {
     int own = 2;
 }
 "#;
+    // Exercise Windows-style JVM stdout on every host, while keeping the
+    // native line endings in the original integration test.
+    let crlf_text;
+    let text = if force_crlf {
+        crlf_text = text.replace("System.out.println(", "emit(").replace(
+            "public class Main {",
+            r#"public class Main {
+    static void emit(String message) { System.out.print(message + "\r\n"); }"#,
+        );
+        crlf_text.as_str()
+    } else {
+        text
+    };
     write(&source, text);
     let out = dir.join("out");
     javac(&jdk, &out, &[&source]);
