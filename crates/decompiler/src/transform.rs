@@ -422,6 +422,80 @@ fn finally_and_sync(block: &mut Vec<Stmt>) {
 // ---------------------------------------------------------------------------
 // 三元表达式、数组初始化、临时变量内联
 
+/// Before a recovered constructor call, stack values from earlier
+/// arguments can be forwarded by identical temporary-local copies in
+/// both conditional arms. Such copies are nonthrowing and invisible to
+/// Java code. Hoist only identical stack-temp aliases when the condition
+/// cannot observe their destination or change their source, then combine
+/// the final equal-target assignments into a conditional expression.
+/// Never move a field read, invocation, or user-variable assignment.
+pub(crate) fn fold_ctor_argument_aliases(block: &mut Vec<Stmt>, vars: &Vars) {
+    let Some(call) = block.iter().position(|stmt| {
+        matches!(
+            stmt,
+            Stmt::Expr(Expr::Invoke { target: Some(target), name, .. })
+                if **target == Expr::This && name == "<init>"
+        )
+    }) else {
+        return;
+    };
+    // Work backwards so replacing an if with its prefix copies and one
+    // expression does not invalidate indices of earlier conditions.
+    for i in (0..call).rev() {
+        let Stmt::If { cond, then, els } = &block[i] else {
+            continue;
+        };
+        if then.len() != els.len() || then.len() < 2 {
+            continue;
+        }
+        let prefix_len = then.len() - 1;
+        let (Stmt::Expr(Expr::Assign(l1, a)), Stmt::Expr(Expr::Assign(l2, b))) =
+            (&then[prefix_len], &els[prefix_len])
+        else {
+            continue;
+        };
+        let (Expr::Var(v1), Expr::Var(v2)) = (&**l1, &**l2) else {
+            continue;
+        };
+        if v1 != v2 || !vars.get(*v1).stack_temp {
+            continue;
+        }
+        let mut counts = FxHashMap::default();
+        count_expr(cond, &mut counts, false);
+        let safe_copy = |left: &Stmt, right: &Stmt| {
+            let Stmt::Expr(Expr::Assign(lhs, rhs)) = left else {
+                return false;
+            };
+            let (Expr::Var(to), Expr::Var(from)) = (&**lhs, &**rhs) else {
+                return false;
+            };
+            let destination = counts.get(to).copied().unwrap_or_default();
+            let source = counts.get(from).copied().unwrap_or_default();
+            left == right
+                && to != from
+                && vars.get(*to).stack_temp
+                && vars.get(*from).stack_temp
+                && destination.uses == 0
+                && destination.defs == 0
+                && destination.deferred == 0
+                && source.defs == 0
+        };
+        if !then[..prefix_len]
+            .iter()
+            .zip(&els[..prefix_len])
+            .all(|(left, right)| safe_copy(left, right))
+        {
+            continue;
+        }
+        let mut replacement = then[..prefix_len].to_vec();
+        replacement.push(Stmt::Expr(Expr::Assign(
+            Box::new(Expr::Var(*v1)),
+            Box::new(Expr::Cond(Box::new(cond.clone()), a.clone(), b.clone())),
+        )));
+        block.splice(i..=i, replacement);
+    }
+}
+
 fn ternaries(block: &mut Vec<Stmt>, vars: &Vars) -> bool {
     let mut changed = false;
     each_block_deep(block, &mut |b| {
