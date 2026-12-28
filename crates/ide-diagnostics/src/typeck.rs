@@ -8278,15 +8278,46 @@ fn constructor_prologue(
     node: &SyntaxNode,
     result: &InferenceResult,
     out: &mut Vec<Diagnostic>,
+    has_new_expr: bool,
 ) {
     let platform = hir::Platform::of_file(db, file);
-    // 序言本身是 JDK 25 的语法；更低的语言级别由 language_level 报
-    if crate::language_level::language_level(db, file).is_some_and(|level| level < 25) {
+    // Flexible constructor bodies require Java 25, but a direct constructor
+    // invocation has always forbidden capturing the instance under construction.
+    let flexible = crate::language_level::language_level(db, file).is_none_or(|level| level >= 25);
+    if !flexible && !has_new_expr {
         return;
     }
     let Some(block) = ast::ConstructorDecl::cast(node.clone()).and_then(|ctor| ctor.body()) else {
         return;
     };
+    let mut statements = block.statements();
+    let mut prologue = Vec::new();
+    let call = loop {
+        let Some(stmt) = statements.next() else {
+            return;
+        };
+        if let ast::Stmt::ExprStmt(expr) = &stmt {
+            if let Some(ast::Expr::ExplicitConstructorCall(call)) = expr.expr() {
+                break call;
+            }
+        }
+        // On older language levels, only a first-statement explicit
+        // invocation is legal; other placements belong to the feature check.
+        if !flexible {
+            return;
+        }
+        prologue.push(stmt);
+    };
+    let args = call.arg_list();
+    if !flexible
+        && !args.as_ref().is_some_and(|args| {
+            args.syntax()
+                .descendants()
+                .any(|n| n.kind() == SyntaxKind::NEW_EXPR)
+        })
+    {
+        return;
+    }
     let Some(method) = member_method_id(sema, file, node) else {
         return;
     };
@@ -8295,14 +8326,7 @@ fn constructor_prologue(
     if lombok_involved(db, class) || !hierarchy_is_resolved(db, class) {
         return;
     }
-    let statements: Vec<ast::Stmt> = block.statements().collect();
-    let Some(idx) = statements.iter().position(|stmt| {
-        matches!(stmt, ast::Stmt::ExprStmt(it)
-            if matches!(it.expr(), Some(ast::Expr::ExplicitConstructorCall(_))))
-    }) else {
-        return;
-    };
-    for stmt in &statements[..idx] {
+    for stmt in &prologue {
         walk_prologue(
             db,
             platform,
@@ -8315,23 +8339,76 @@ fn constructor_prologue(
         );
     }
     // 显式调用的实参也在序言里：`super(f)` 读字段同样非法，`super((f = 1))` 可以赋值
-    let Some(ast::Stmt::ExprStmt(call_stmt)) = statements.get(idx) else {
+    if let Some(args) = args {
+        if flexible {
+            walk_prologue(
+                db,
+                platform,
+                class,
+                result,
+                out,
+                args.syntax(),
+                false,
+                false,
+            );
+        } else {
+            // The rest of the flexible-body rules are language-level specific.
+            for node in args.syntax().descendants() {
+                if node.kind() == SyntaxKind::NEW_EXPR
+                    && !node
+                        .ancestors()
+                        .skip(1)
+                        .take_while(|n| n != args.syntax())
+                        .any(|n| n.kind() == SyntaxKind::CLASS_BODY)
+                {
+                    check_prologue_inner_creation(db, class, result, out, &node);
+                }
+            }
+        }
+    }
+}
+
+/// Unqualified creation of a known non-static member class of the class being
+/// constructed needs its enclosing instance. Restrict the proof to direct
+/// member classes and complete ordinary creations; local classes, inherited
+/// members and creations inside a nested class body need additional context.
+fn check_prologue_inner_creation(
+    db: &dyn Db,
+    class: ClassId,
+    result: &InferenceResult,
+    out: &mut Vec<Diagnostic>,
+    node: &SyntaxNode,
+) {
+    let Some(new) = ast::NewExpr::cast(node.clone()) else {
         return;
     };
-    let Some(ast::Expr::ExplicitConstructorCall(call)) = call_stmt.expr() else {
+    if new.qualifier().is_some() || new.body().is_some() {
+        return;
+    }
+    let Some(args) = new.arg_list() else {
         return;
     };
-    if let Some(args) = call.arg_list() {
-        walk_prologue(
-            db,
-            platform,
-            class,
-            result,
-            out,
-            args.syntax(),
-            false,
-            false,
-        );
+    if !args
+        .syntax()
+        .children_with_tokens()
+        .any(|n| n.kind() == SyntaxKind::R_PAREN)
+    {
+        return;
+    }
+    let Some(Ty::Class(inner, _)) = result.type_of(node.text_range()) else {
+        return;
+    };
+    let Some(data) = class_header(db, *inner) else {
+        return;
+    };
+    if data.flags.is_static()
+        || data.flags.contains(Modifiers::LOCAL_CLASS)
+        || hir::outer_class(db, *inner) != Some(class)
+    {
+        return;
+    }
+    if let Some(ty) = new.ty() {
+        report_prologue_reference(ty.syntax().text_range(), "this", out);
     }
 }
 
@@ -8501,6 +8578,16 @@ fn walk_prologue(
                     args.syntax(),
                     in_lambda,
                     in_class,
+                );
+            }
+        }
+        SyntaxKind::NEW_EXPR => {
+            if !in_class {
+                check_prologue_inner_creation(db, class, result, out, node);
+            }
+            for child in node.children() {
+                walk_prologue(
+                    db, platform, class, result, out, &child, in_lambda, in_class,
                 );
             }
         }
@@ -12031,7 +12118,9 @@ fn body_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         }
         if ast::ConstructorDecl::can_cast(node.kind()) {
             constructor_invocations(db, body, &node, &result, out);
-            constructor_prologue(db, sema, file, &node, &result, out);
+            if features.explicit_ctor {
+                constructor_prologue(db, sema, file, &node, &result, out, features.new_expr);
+            }
         }
         if features.constructor || features.this_expr {
             crate::constructor_rules::constructor_rules(db, file, &node, out);
