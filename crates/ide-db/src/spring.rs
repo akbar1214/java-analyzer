@@ -1360,6 +1360,37 @@ app:
     }
 
     #[test]
+    fn yaml_flow_mapping_at_document_or_block_root() {
+        for text in [
+            "{server: {port: 8080}}",
+            "server:
+  {port: 8080}
+",
+        ] {
+            let got = collect(text, true);
+            assert_eq!(
+                got,
+                [(
+                    "server.port".to_owned(),
+                    "8080".to_owned(),
+                    "port".to_owned()
+                )]
+            );
+        }
+    }
+
+    #[test]
+    fn yaml_flow_mapping_implicit_boolean_and_null_spellings() {
+        let text = "probe: {yes-key: yes, no-key: no, on-key: On, off-key: OFF, true-key: True, mixed-true: tRuE, mixed-null: NuLl, null-key: Null, quoted: 'yes', empty: }";
+        let got = collect(text, true);
+        let values: Vec<&str> = got.iter().map(|(_, value, _)| value.as_str()).collect();
+        assert_eq!(
+            values,
+            ["true", "false", "true", "false", "true", "tRuE", "NuLl", "", "yes", ""]
+        );
+    }
+
+    #[test]
     fn yaml_flow_mapping_does_not_publish_partial_or_unsupported_entries() {
         for value in [
             "{first: ok, broken",
