@@ -2206,31 +2206,50 @@ impl<'a> Refactoring<'a> {
         for file in self.search_files() {
             db.unwind_if_revision_cancelled();
             let text: &str = file.text(db);
-            if !text.contains(name.as_str()) {
+            let escaped_names = !self.added_checked_exceptions.is_empty() && text.contains("\\u");
+            if !escaped_names && !text.contains(name.as_str()) {
                 continue;
             }
             let root = base_db::parse(db, file).syntax_node();
             self.rewrite_doc_references(file, &root);
-            for (offset, _) in text.match_indices(name.as_str()) {
-                let Some(token) = root
-                    .token_at_offset(TextSize::from(offset as u32))
-                    .right_biased()
-                else {
-                    continue;
-                };
-                if token.kind() != SyntaxKind::IDENT || token.text() != name {
-                    continue;
+            if escaped_names {
+                // Java translates Unicode escapes before lexing. The raw
+                // name prefilter would otherwise miss a semantic invocation.
+                for name_ref in root.descendants().filter_map(ast::NameRef::cast) {
+                    if name_ref.text() != name {
+                        continue;
+                    }
+                    let Some(parent) = name_ref.syntax().parent() else {
+                        continue;
+                    };
+                    if self.new.is_ctor {
+                        self.constructor_usage(file, &name_ref, &parent)?;
+                    } else {
+                        self.method_usage(file, &name_ref, &parent)?;
+                    }
                 }
-                let Some(name_ref) = token.parent().and_then(ast::NameRef::cast) else {
-                    continue;
-                };
-                let Some(parent) = name_ref.syntax().parent() else {
-                    continue;
-                };
-                if self.new.is_ctor {
-                    self.constructor_usage(file, &name_ref, &parent)?;
-                } else {
-                    self.method_usage(file, &name_ref, &parent)?;
+            } else {
+                for (offset, _) in text.match_indices(name.as_str()) {
+                    let Some(token) = root
+                        .token_at_offset(TextSize::from(offset as u32))
+                        .right_biased()
+                    else {
+                        continue;
+                    };
+                    if token.kind() != SyntaxKind::IDENT || token.text() != name {
+                        continue;
+                    }
+                    let Some(name_ref) = token.parent().and_then(ast::NameRef::cast) else {
+                        continue;
+                    };
+                    let Some(parent) = name_ref.syntax().parent() else {
+                        continue;
+                    };
+                    if self.new.is_ctor {
+                        self.constructor_usage(file, &name_ref, &parent)?;
+                    } else {
+                        self.method_usage(file, &name_ref, &parent)?;
+                    }
                 }
             }
             if self.new.is_ctor {
