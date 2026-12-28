@@ -2638,6 +2638,14 @@ fn hierarchy_result(
     snap: &Snapshot,
     result: Result<ide::HierarchyEdit, Vec<String>>,
 ) -> anyhow::Result<lsp_ext::HierarchyResult> {
+    hierarchy_result_with_delete(snap, result, None)
+}
+
+fn hierarchy_result_with_delete(
+    snap: &Snapshot,
+    result: Result<ide::HierarchyEdit, Vec<String>>,
+    delete: Option<(FileId, i32)>,
+) -> anyhow::Result<lsp_ext::HierarchyResult> {
     match result {
         Ok((change, warnings)) if !change.is_empty() => {
             let mut problems = Vec::new();
@@ -2658,7 +2666,9 @@ fn hierarchy_result(
                 });
             }
             Ok(lsp_ext::HierarchyResult {
-                edit: Some(proto::workspace_edit(snap, &change)?),
+                edit: Some(proto::workspace_edit_with_optional_delete(
+                    snap, &change, delete,
+                )?),
                 problems,
             })
         }
@@ -2819,9 +2829,133 @@ pub fn move_edit(
         lsp_ext::MoveKind::InstanceMethod => ide::MoveKind::InstanceMethod,
     };
     let result = snap.analysis.move_edit(position, &choice, expected_kind)?;
-    hierarchy_result(&snap, result).map(|result| lsp_ext::MoveResult {
+    let delete = if expected_kind == ide::MoveKind::Type && choice.kind == "class" {
+        result.as_ref().ok().and_then(|(change, warnings)| {
+            if warnings.is_empty() {
+                empty_move_source(&snap, change, position.file_id)
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+    hierarchy_result_with_delete(&snap, result, delete).map(|result| lsp_ext::MoveResult {
         edit: result.edit,
         problems: result.problems,
+    })
+}
+
+/// Only delete a source we can prove is a saved, versioned regular file,
+/// whose sole top-level type was moved away. Retain the ordinary text move
+/// as fallback for dirty/unversioned/closed files and anything meaningful
+/// left behind. No direct filesystem deletion is performed.
+fn empty_move_source(
+    snap: &Snapshot,
+    change: &ide::SourceChange,
+    file: FileId,
+) -> Option<(FileId, i32)> {
+    let (source, version) = snap.move_delete_source?;
+    if file != source || snap.excluded || !snap.config.delete_file_ops {
+        return None;
+    }
+    let uri = snap.url(file)?;
+    let path = proto::url_to_path(&uri).ok()?;
+    if !path.extension().is_some_and(|ext| ext == "java")
+        || path
+            .file_name()
+            .is_some_and(|name| name == "package-info.java" || name == "module-info.java")
+        || !std::fs::symlink_metadata(&path).ok()?.is_file()
+        || path.ancestors().any(|ancestor| {
+            !std::fs::symlink_metadata(ancestor)
+                .is_ok_and(|metadata| !metadata.file_type().is_symlink())
+        })
+    {
+        return None;
+    }
+    let doc = snap.doc(file).ok()?;
+    if std::fs::read(path).ok()?.as_slice() != doc.text.as_bytes() {
+        return None;
+    }
+    let (_, edits) = change.edits.iter().find(|(edited, _)| *edited == file)?;
+    source_is_empty_after_move(&doc.text, edits).then_some((file, version))
+}
+
+fn source_is_empty_after_move(text: &str, edits: &[ide::TextEdit]) -> bool {
+    use syntax::{ast, AstNode, NodeOrToken, SyntaxKind};
+    let original = ast::CompilationUnit::parse(text);
+    if !original.errors().is_empty() {
+        return false;
+    }
+    let original_tree = original.tree();
+    let mut types = original_tree.type_decls();
+    let Some(sole) = types.next() else {
+        return false;
+    };
+    if types.next().is_some()
+        || original_tree.syntax().children().any(|node| {
+            node != *sole.syntax()
+                && !matches!(
+                    node.kind(),
+                    SyntaxKind::PACKAGE_DECL | SyntaxKind::IMPORT_DECL
+                )
+        })
+        || original_tree
+            .syntax()
+            .children()
+            .filter(|node| node.kind() == SyntaxKind::PACKAGE_DECL)
+            .count()
+            > 1
+    {
+        return false;
+    }
+    // Be conservative with any comment not inside the moved declaration,
+    // even if the move's declaration edit also removes it.
+    if original_tree
+        .syntax()
+        .descendants_with_tokens()
+        .any(|element| {
+            element.into_token().is_some_and(|token| {
+                token.kind().is_comment()
+                    && !sole
+                        .syntax()
+                        .text_range()
+                        .contains_range(token.text_range())
+            })
+        })
+    {
+        return false;
+    }
+    let mut remaining = text.to_owned();
+    let mut boundary = text.len();
+    for edit in edits.iter().rev() {
+        let start = usize::from(edit.range.start());
+        let end = usize::from(edit.range.end());
+        if end > boundary || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+            return false;
+        }
+        remaining.replace_range(start..end, &edit.new_text);
+        boundary = start;
+    }
+    let residual = ast::CompilationUnit::parse(&remaining);
+    if !residual.errors().is_empty() {
+        return false;
+    }
+    let tree = residual.tree();
+    if tree.package().and_then(|pkg| pkg.modifier_list()).is_some() {
+        return false;
+    }
+    let root = tree.syntax();
+    root.children_with_tokens().all(|child| match child {
+        NodeOrToken::Node(node) => matches!(
+            node.kind(),
+            SyntaxKind::PACKAGE_DECL | SyntaxKind::IMPORT_DECL
+        ),
+        NodeOrToken::Token(token) => token.kind() == SyntaxKind::WHITESPACE,
+    }) && !root.descendants_with_tokens().any(|element| {
+        element
+            .into_token()
+            .is_some_and(|token| token.kind().is_comment())
     })
 }
 
