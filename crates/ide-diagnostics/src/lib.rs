@@ -23267,6 +23267,41 @@ void main() { }
     }
 
     #[test]
+    fn compact_source_implicit_enclosing_name_conflicts() {
+        let cases = [
+            ("void main() {} class Main {}", 25, 1),
+            ("void main() {} interface Main {}", 25, 1),
+            ("void main() { record Main(int n) {} }", 25, 1),
+            ("void main() {} class Outer { class Main {} }", 25, 1),
+            ("void main() {} class Main { class Main {} }", 25, 2),
+            ("void main() { class Main {} }", 21, 0),
+            ("package p; void main() {} class Main {}", 25, 0),
+            ("void main() { class Main {", 25, 0),
+            ("class Main {}", 25, 0),
+            (
+                "class Other { void f() { class Main {} } } class Main {}",
+                25,
+                0,
+            ),
+            (
+                "void main() { { class Other {} } { class Other {} } }",
+                25,
+                0,
+            ),
+            ("void main() { int Main = 0; }", 25, 0),
+        ];
+        for (source, level, expected) in cases {
+            let diags = check_fixture(test_fixture::fixture_with_level(source, level));
+            let conflicts: Vec<_> = diags
+                .iter()
+                .filter(|(code, _)| *code == DiagnosticCode::DuplicateClass)
+                .map(|(_, text)| text.as_str())
+                .collect();
+            assert_eq!(conflicts, vec!["Main"; expected], "{source}: {diags:?}");
+        }
+    }
+
+    #[test]
     fn compact_source_member_type_duplicates() {
         let duplicates = check_fixture(test_fixture::fixture_with_level(
             r#"
