@@ -40,14 +40,24 @@ fn position(fx: &test_fixture::Fixture) -> crate::FilePosition {
 
 fn invert(fixture_text: &str, new_name: &str) -> Vec<(String, String)> {
     let fx = fixture(fixture_text);
-    let change = crate::assists::invert_boolean_edit(&fx.db, position(&fx), new_name)
-        .unwrap_or_else(|problems| panic!("unexpected problems: {problems:?}"));
+    let change = crate::assists::invert_boolean_edit(
+        &fx.db,
+        crate::WindowScope::All,
+        position(&fx),
+        new_name,
+    )
+    .unwrap_or_else(|problems| panic!("unexpected problems: {problems:?}"));
     apply(&fx, &change)
 }
 
 fn problems(fixture_text: &str, new_name: &str) -> Vec<String> {
     let fx = fixture(fixture_text);
-    match crate::assists::invert_boolean_edit(&fx.db, position(&fx), new_name) {
+    match crate::assists::invert_boolean_edit(
+        &fx.db,
+        crate::WindowScope::All,
+        position(&fx),
+        new_name,
+    ) {
         Ok(change) => panic!("expected problems, got {change:?}"),
         Err(problems) => problems
             .into_iter()
@@ -67,7 +77,8 @@ class A {
 }
 "#,
     );
-    let info = crate::assists::invert_boolean_info(&fx.db, position(&fx)).unwrap();
+    let info = crate::assists::invert_boolean_info(&fx.db, crate::WindowScope::All, position(&fx))
+        .unwrap();
     assert_eq!(info.kind, InvertBooleanKind::Field);
     assert_eq!(info.name, "enabled");
     assert_eq!(info.suggested_name, "notEnabled");
@@ -80,7 +91,8 @@ class A {
 }
 "#,
     );
-    let info = crate::assists::invert_boolean_info(&fx.db, position(&fx)).unwrap();
+    let info = crate::assists::invert_boolean_info(&fx.db, crate::WindowScope::All, position(&fx))
+        .unwrap();
     assert_eq!(info.kind, InvertBooleanKind::Method);
     assert_eq!(info.suggested_name, "isNotReady");
 }
@@ -94,7 +106,10 @@ class A {
 }
 "#,
     );
-    assert!(crate::assists::invert_boolean_info(&fx.db, position(&fx)).is_none());
+    assert!(
+        crate::assists::invert_boolean_info(&fx.db, crate::WindowScope::All, position(&fx))
+            .is_none()
+    );
 }
 
 #[test]
@@ -107,7 +122,8 @@ class A {
 }
 "#,
     );
-    let info = crate::assists::invert_boolean_info(&fx.db, position(&fx)).unwrap();
+    let info = crate::assists::invert_boolean_info(&fx.db, crate::WindowScope::All, position(&fx))
+        .unwrap();
     assert_eq!(info.problems.len(), 1, "{:?}", info.problems);
     assert!(info.problems[0].message.contains("&="));
 }

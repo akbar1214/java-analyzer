@@ -578,7 +578,7 @@ fn can_change_throws(ctx: &AssistCtx<'_>, method: &SyntaxNode) -> bool {
     // pure rethrow if their existing throws already covers it.
     data.flags.visibility() == Visibility::Private
         && !data.is_constructor
-        && find_references(ctx.db, &Definition::Method(id)).is_empty()
+        && find_references(ctx.db, ctx.window, &Definition::Method(id)).is_empty()
 }
 
 fn enclosing_method(node: &SyntaxNode) -> Option<ast::MethodDecl> {

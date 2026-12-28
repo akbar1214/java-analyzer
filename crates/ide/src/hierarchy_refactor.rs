@@ -10,7 +10,7 @@
 //! in the subclass. Push down copies the chosen members into the direct source subclasses and
 //! removes them from the base; a method can keep an abstract declaration in the base.
 
-use base_db::{Db, SourceFile};
+use base_db::{Db, SourceFile, WindowScope};
 use hir::{
     class_data, direct_supers, source_subclasses, ClassId, ClassKind, Definition, Semantics,
 };
@@ -317,9 +317,9 @@ fn class_targets(db: &dyn Db, class: ClassId) -> Vec<HierarchyTarget> {
     targets
 }
 
-fn subclass_targets(db: &dyn Db, class: ClassId) -> Vec<HierarchyTarget> {
+fn subclass_targets(db: &dyn Db, window: WindowScope, class: ClassId) -> Vec<HierarchyTarget> {
     let mut targets = Vec::new();
-    for sub in source_subclasses(db, class) {
+    for sub in source_subclasses(db, window, class) {
         if !direct_supers(db, sub).contains(&class) {
             continue;
         }
@@ -332,7 +332,12 @@ fn subclass_targets(db: &dyn Db, class: ClassId) -> Vec<HierarchyTarget> {
     targets
 }
 
-fn info_for(db: &dyn Db, position: FilePosition, push_down: bool) -> Option<HierarchyInfo> {
+fn info_for(
+    db: &dyn Db,
+    window: WindowScope,
+    position: FilePosition,
+    push_down: bool,
+) -> Option<HierarchyInfo> {
     let class = class_at(db, position)?;
     let body = class.decl.body()?;
     let sema = Semantics::new(db);
@@ -352,7 +357,7 @@ fn info_for(db: &dyn Db, position: FilePosition, push_down: bool) -> Option<Hier
         })
         .collect();
     let targets = if push_down {
-        subclass_targets(db, class.class)
+        subclass_targets(db, window, class.class)
     } else {
         class_targets(db, class.class)
     };
@@ -369,12 +374,20 @@ fn info_for(db: &dyn Db, position: FilePosition, push_down: bool) -> Option<Hier
     })
 }
 
-pub(crate) fn pull_up_info(db: &dyn Db, position: FilePosition) -> Option<HierarchyInfo> {
-    info_for(db, position, false)
+pub(crate) fn pull_up_info(
+    db: &dyn Db,
+    window: WindowScope,
+    position: FilePosition,
+) -> Option<HierarchyInfo> {
+    info_for(db, window, position, false)
 }
 
-pub(crate) fn push_down_info(db: &dyn Db, position: FilePosition) -> Option<HierarchyInfo> {
-    info_for(db, position, true)
+pub(crate) fn push_down_info(
+    db: &dyn Db,
+    window: WindowScope,
+    position: FilePosition,
+) -> Option<HierarchyInfo> {
+    info_for(db, window, position, true)
 }
 
 // ---------------------------------------------------------------------------
@@ -1138,6 +1151,7 @@ fn abstract_class_edit(db: &dyn Db, source: &ClassAt) -> Result<Option<TextEdit>
 
 pub(crate) fn push_down_edit(
     db: &dyn Db,
+    window: WindowScope,
     position: FilePosition,
     choices: &[HierarchyChoice],
 ) -> Result<HierarchyEdit, Vec<String>> {
@@ -1149,7 +1163,7 @@ pub(crate) fn push_down_edit(
             "Pushing members down from an interface is not supported"
         )));
     }
-    let targets = subclass_targets(db, source.class);
+    let targets = subclass_targets(db, window, source.class);
     if targets.is_empty() {
         return Err(fail(base_db::trs!(
             "这个类没有源码中的直接子类",
@@ -1237,7 +1251,7 @@ pub(crate) fn push_down_edit(
     let target_classes: Vec<ClassId> = targets
         .iter()
         .filter_map(|target| {
-            hir::source_subclasses(db, source.class)
+            hir::source_subclasses(db, window, source.class)
                 .into_iter()
                 .find(|class| target_id(db, *class) == target.id)
         })
@@ -1308,7 +1322,7 @@ pub(crate) fn push_down_edit(
             edits.add(source.file, db, edit);
         }
     }
-    let warnings = uses_left_behind(db, &source, &target_classes, &prepared);
+    let warnings = uses_left_behind(db, window, &source, &target_classes, &prepared);
     Ok((edits.finish(), warnings))
 }
 
@@ -1316,6 +1330,7 @@ pub(crate) fn push_down_edit(
 /// no longer compile, such as calls through a variable typed as the base or uses left in the base.
 fn uses_left_behind(
     db: &dyn Db,
+    window: WindowScope,
     source: &ClassAt,
     targets: &[ClassId],
     prepared: &[Prepared],
@@ -1345,7 +1360,8 @@ fn uses_left_behind(
             file_id: source_file,
             offset: name.start(),
         };
-        let refs = crate::references::find_all_refs(db, position, false).unwrap_or_default();
+        let refs =
+            crate::references::find_all_refs(db, window, position, false).unwrap_or_default();
         for item in refs {
             if item.file_id == source_file && moved.iter().any(|r| r.contains_range(item.range)) {
                 continue;

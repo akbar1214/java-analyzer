@@ -78,7 +78,7 @@ class Use { int get(Counter c) { return c.value; } }
             crate::navigation::definition_at(db, counter, syntax::TextSize::from(offset as u32))
                 .unwrap();
         let text = use_file.text(db);
-        ide_db::search::find_references(db, &def)
+        ide_db::search::find_references(db, crate::WindowScope::All, &def)
             .into_iter()
             .map(|reference| text[reference.range].to_owned())
             .collect::<Vec<_>>()
@@ -1855,7 +1855,9 @@ fn subtypes_after_an_edit_do_not_look_up_every_class() {
     let subclasses = |host: &AnalysisHost| {
         let db = host.raw_database();
         let base = hir::ClassId::primary(db, hir::Platform::of_workspace(db), "p/Base");
-        ide_db::record_query_events(db, || hir::source_subclasses(db, base).len())
+        ide_db::record_query_events(db, || {
+            hir::source_subclasses(db, crate::WindowScope::All, base).len()
+        })
     };
     assert_eq!(subclasses(&host).0, 200);
     set_file(&mut host, 0, "/p/C0.java", &text(0, 1));

@@ -17,8 +17,20 @@ pub struct LibraryId(pub u32);
 pub enum SourceRootKind {
     Main,
     Test,
-    /// 注解处理器等生成的代码
+    /// 注解处理器等生成的主代码。
     Generated,
+    /// 注解处理器等生成的测试代码。
+    GeneratedTest,
+}
+
+impl SourceRootKind {
+    pub fn is_test(self) -> bool {
+        matches!(self, Self::Test | Self::GeneratedTest)
+    }
+
+    pub fn is_generated(self) -> bool {
+        matches!(self, Self::Generated | Self::GeneratedTest)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -162,6 +174,16 @@ fn pattern_matches(pattern: &str, path: &[&str]) -> bool {
     )
 }
 
+/// 见 [`ModuleData::replaced_jars`]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ReplacedJar {
+    pub jar: Dependency,
+    /// 工作区里的是另一个版本
+    pub other_version: bool,
+    /// 打开了依赖它的模块的每个编辑器窗口都打开着的模块，同一个模块的各项相同；只有一个窗口时为 `None`
+    pub window: Option<Arc<[ModuleId]>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ModuleData {
     pub name: String,
@@ -180,9 +202,9 @@ pub struct ModuleData {
     /// 编译时开启了预览特性（`--enable-preview`）
     pub preview: bool,
     pub dependencies: Vec<Dependency>,
-    /// 构建时用的 jar，在 `dependencies` 里换成了工作区里同坐标、不同版本的模块。
+    /// 构建时用的 jar，在 `dependencies` 里换成了工作区里同坐标的模块（两边的版本都要知道）。
     /// 类型按那个模块的源码解析；这里只用来避免把它没有、jar 里有的类报成不存在
-    pub replaced_jars: Vec<Dependency>,
+    pub replaced_jars: Vec<ReplacedJar>,
     /// The jars of the build class path that `dependencies` holds as the module whose build directory
     /// they are in, or not at all. Only for the classes in them that no module compiles, such as a
     /// relocated library, and only where nothing else has the name. An entry may repeat
@@ -193,6 +215,9 @@ pub struct ModuleData {
     /// 源文件编码（Maven 的 `project.build.sourceEncoding`、Gradle 的
     /// `compileJava.options.encoding`），按构建文件里写的原样给出；没有设置时为 `None`
     pub encoding: Option<String>,
+    /// Explicit assumed Spring profiles for this application; None means unknown.
+    /// A configured empty list uses the standard Spring default profile.
+    pub spring_active_profiles: Option<Vec<String>>,
     /// `dependencies` 已经是按构建工具规则解析出的完整传递闭包（Maven 导入：版本仲裁、
     /// exclusion、optional 都处理过，经由依赖模块到达的库和模块也在里面）。这时拼运行时
     /// 类路径不能再展开依赖模块自己的依赖，否则会带进被排除的和 optional 的依赖。

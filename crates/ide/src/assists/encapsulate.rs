@@ -195,7 +195,7 @@ pub(super) fn encapsulate_field(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     // 类外的引用全部改成调用访问器
     let class_range = decl.syntax().text_range();
     let mut edits: Vec<(FileId, TextEdit)> = Vec::new();
-    for reference in find_references(ctx.db, &Definition::Field(field)) {
+    for reference in find_references(ctx.db, ctx.window, &Definition::Field(field)) {
         if reference.file_id == ctx.file_id && class_range.contains_range(reference.range) {
             continue;
         }

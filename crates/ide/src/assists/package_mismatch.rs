@@ -64,23 +64,6 @@ pub(super) fn fix_package_mismatch(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     }
     let expected = directory_package(&relative);
 
-    let edit = if expected.is_empty() {
-        // 移到默认包：删掉声明和它后面的空行
-        let end = usize::from(package.syntax().text_range().end());
-        let blank = ctx.text[end..].len() - ctx.text[end..].trim_start().len();
-        TextEdit::replace(
-            TextRange::new(
-                package.syntax().text_range().start(),
-                TextSize::from((end + blank) as u32),
-            ),
-            String::new(),
-        )
-    } else {
-        let Some(name) = package.name() else {
-            return;
-        };
-        TextEdit::replace(name.syntax().text_range(), expected.clone())
-    };
     let label = if expected.is_empty() {
         base_db::trs!("删除包声明", "Remove package declaration").to_owned()
     } else {
@@ -89,9 +72,209 @@ pub(super) fn fix_package_mismatch(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             "Change package to `{expected}`"
         )
     };
-    out.push(ctx.assist("change_package", label, AssistKind::QuickFix, vec![edit]));
+    if let Some(change) = checked_package_change(ctx, &cu, &expected) {
+        out.push(Assist {
+            id: "change_package",
+            label,
+            kind: AssistKind::QuickFix,
+            change,
+        });
+    }
 
+    // Moving the file does not change Java package membership. Keep this alternative
+    // even if the declaration change fails the checked package-move preflight.
     move_file_to_package(ctx, &cu, out);
+}
+
+/// Change package membership, without moving the physical file, using the same
+/// import/reference rewrite and access checks as the Move dialog.
+fn checked_package_change(
+    ctx: &AssistCtx<'_>,
+    cu: &ast::CompilationUnit,
+    expected: &str,
+) -> Option<SourceChange> {
+    let prefix = expected.replace('.', "/");
+    let collision = cu.type_decls().filter_map(|decl| decl.name()).any(|name| {
+        let binary = if prefix.is_empty() {
+            name.text().to_string()
+        } else {
+            format!("{prefix}/{}", name.text())
+        };
+        hir::lookup_class_from(ctx.db, Some(ctx.file), &binary).is_some()
+    });
+    if collision || !preserves_module_packages(ctx, cu, expected) {
+        return None;
+    }
+    let mut change = move_to_package_checked(ctx.db, ctx.window, ctx.file_id, expected).ok()?;
+    remove_vanished_package_wildcards(ctx, cu, &mut change)?;
+    (!change.edits.is_empty()).then_some(change)
+}
+
+/// Moving the last class out of an exported/opened package can invalidate
+/// module-info.java. A named module also cannot contain unnamed-package classes.
+/// Check the source descriptor in this exact compilation context; don't rewrite
+/// module API declarations as an incidental part of a directory quick fix.
+fn preserves_module_packages(
+    ctx: &AssistCtx<'_>,
+    cu: &ast::CompilationUnit,
+    expected: &str,
+) -> bool {
+    if !hir::has_source_modules(ctx.db) || cu.type_decls().next().is_none() {
+        return true;
+    }
+    let Some(entry) = base_db::file_entry(ctx.db, ctx.file_id) else {
+        return true;
+    };
+    if !matches!(
+        entry.kind,
+        base_db::FileKind::Workspace {
+            module: Some(_),
+            ..
+        }
+    ) {
+        return true;
+    }
+    let graph = hir::module_graph(ctx.db, ctx.platform());
+    let mut descriptors = graph
+        .iter()
+        .filter(|info| {
+            info.source
+                .and_then(|file| base_db::file_entry(ctx.db, file.file_id(ctx.db)))
+                .is_some_and(|descriptor| descriptor.kind == entry.kind)
+        })
+        .peekable();
+    if descriptors.peek().is_none() {
+        return true;
+    }
+    if expected.is_empty() {
+        return false;
+    }
+    let Some(package) = cu
+        .package()
+        .and_then(|decl| decl.name())
+        .map(|name| name.segments().join("/"))
+    else {
+        return false;
+    };
+    if !descriptors.any(|info| {
+        info.exports
+            .iter()
+            .chain(&info.opens)
+            .any(|(name, _)| name.as_str() == package)
+    }) {
+        return true;
+    }
+    // Only a class remaining in this module and source-set context establishes
+    // the package for its descriptor. A dependency with the same package name
+    // does not make an empty export in this module valid.
+    hir::package_classes(ctx.db, ctx.platform(), &package)
+        .into_iter()
+        .filter(|name| name.as_str() != "package-info")
+        .any(|name| {
+            let binary = format!("{package}/{name}");
+            hir::lookup_class_from(ctx.db, Some(ctx.file), &binary)
+                .and_then(|class| hir::class_decl_file(ctx.db, class))
+                .filter(|file| *file != ctx.file)
+                .and_then(|file| base_db::file_entry(ctx.db, file.file_id(ctx.db)))
+                .is_some_and(|remaining| remaining.kind == entry.kind)
+        })
+}
+
+/// If the last class leaves its package, an ordinary wildcard import is no longer
+/// legal. Package references include imports with no uses of the moved type, so
+/// they must be checked as well as the files edited by the Move refactoring.
+fn remove_vanished_package_wildcards(
+    ctx: &AssistCtx<'_>,
+    cu: &ast::CompilationUnit,
+    change: &mut SourceChange,
+) -> Option<()> {
+    if cu.type_decls().next().is_none() {
+        return Some(());
+    }
+    let package = cu.package()?.name()?.segments().join("/");
+    let references = ide_db::search::find_references(
+        ctx.db,
+        ctx.window,
+        &hir::Definition::Package(package.as_str().into()),
+    );
+    let mut removals = Vec::new();
+    for reference in references {
+        let file = base_db::source_file(ctx.db, reference.file_id)?;
+        let root = base_db::parse(ctx.db, file).syntax_node();
+        let Some(import) = root
+            .covering_element(reference.range)
+            .ancestors()
+            .find_map(ast::ImportDecl::cast)
+        else {
+            continue;
+        };
+        if import.is_static()
+            || !import.is_on_demand()
+            || !import
+                .name()
+                .is_some_and(|name| name.segments().join("/") == package)
+        {
+            continue;
+        }
+        let platform = hir::Platform::of_file(ctx.db, file);
+        let mut uncertain = false;
+        let survives = hir::package_classes(ctx.db, platform, &package)
+            .into_iter()
+            .any(|name| {
+                let binary = format!("{package}/{name}");
+                let Some(class) = hir::lookup_class_from(ctx.db, Some(file), &binary) else {
+                    return false;
+                };
+                if hir::class_decl_file(ctx.db, class) != Some(ctx.file) {
+                    return true;
+                }
+                // If another copy exists we cannot tell from the currently
+                // selected source type alone what would remain after this move.
+                uncertain |= hir::has_copies(ctx.db, platform, &binary);
+                false
+            });
+        if survives {
+            continue;
+        }
+        if uncertain {
+            return None;
+        }
+        removals.push((reference.file_id, import.syntax().text_range()));
+    }
+    removals.sort_by_key(|(file, range)| (*file, range.start(), range.end()));
+    removals.dedup();
+    for (file, range) in removals {
+        let index = if let Some(index) = change.edits.iter().position(|(id, _)| *id == file) {
+            index
+        } else {
+            change.edits.push((file, Vec::new()));
+            change.edits.len() - 1
+        };
+        let edits = &mut change.edits[index].1;
+        let mut replacement = String::new();
+        let mut overlap = false;
+        edits.retain(|edit| {
+            if edit.range.is_empty() && range.contains_inclusive(edit.range.start()) {
+                // The explicit import added by Move may have been inserted at
+                // this wildcard's boundary. Replace the wildcard with it rather
+                // than emitting separate overlapping edits.
+                replacement.push_str(&edit.new_text);
+                return false;
+            }
+            overlap |= edit
+                .range
+                .intersect(range)
+                .is_some_and(|intersection| !intersection.is_empty());
+            true
+        });
+        if overlap {
+            return None;
+        }
+        edits.push(TextEdit::replace(range, replacement));
+        edits.sort_by_key(|edit| (edit.range.start(), edit.range.end()));
+    }
+    change.edits.sort_by_key(|(file, _)| *file);
+    Some(())
 }
 
 /// 把文件移到包声明对应的目录：`WorkspaceEdit` 里的 `RenameFile`。
@@ -269,14 +452,7 @@ fn checked_add_package(
             return None;
         }
     }
-    let mut change = move_to_package_checked(ctx.db, ctx.file_id, package).ok()?;
-    if change
-        .edits
-        .iter()
-        .any(|(file, _)| !ctx.window.has_file(ctx.db, *file))
-    {
-        return None;
-    }
+    let mut change = move_to_package_checked(ctx.db, ctx.window, ctx.file_id, package).ok()?;
     let (_, edits) = change
         .edits
         .iter_mut()

@@ -587,7 +587,7 @@ pub(super) fn change_parameter_type(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) 
         return;
     }
     // 其它调用处这个位置的实参都能传给新类型
-    for reference in ide_db::search::find_references(db, &Definition::Method(method)) {
+    for reference in ide_db::search::find_references(db, ctx.window, &Definition::Method(method)) {
         let Some(other_file) = base_db::source_file(db, reference.file_id) else {
             return;
         };
@@ -702,7 +702,7 @@ fn add_parameter(
     }
     // 其它调用处在同样的位置补上默认值
     let default = default_value(&ty);
-    for reference in ide_db::search::find_references(db, &Definition::Method(method)) {
+    for reference in ide_db::search::find_references(db, ctx.window, &Definition::Method(method)) {
         let file = base_db::source_file(db, reference.file_id)?;
         let root = base_db::parse(db, file).syntax_node();
         let other = root

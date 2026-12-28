@@ -81,12 +81,15 @@ const INVOKE_NONVIRTUAL: i32 = 0x02;
 /// 类的状态位：已准备好（方法、字段可以查询）
 pub const CLASS_STATUS_PREPARED: i32 = 2;
 const ACC_PUBLIC: i32 = 0x0001;
+const ACC_PRIVATE: i32 = 0x0002;
+const ACC_PROTECTED: i32 = 0x0004;
 const ACC_STATIC: i32 = 0x0008;
 const ACC_FINAL: i32 = 0x0010;
 const ACC_BRIDGE: i32 = 0x0040;
 const ACC_VARARGS: i32 = 0x0080;
 const ACC_NATIVE: i32 = 0x0100;
 const ACC_INTERFACE: i32 = 0x0200;
+const ACC_ABSTRACT: i32 = 0x0400;
 const ACC_SYNTHETIC: i32 = 0x1000;
 /// JDWP 用高 4 位表示通过 `Synthetic` 属性标记的合成成员（早于 `ACC_SYNTHETIC` 的类文件）
 const MODBITS_SYNTHETIC: i32 = 0xF000_0000u32 as i32;
@@ -106,6 +109,10 @@ impl MethodInfo {
 
     pub fn is_static(&self) -> bool {
         self.modifiers & ACC_STATIC != 0
+    }
+
+    pub fn is_abstract(&self) -> bool {
+        self.modifiers & ACC_ABSTRACT != 0
     }
 
     /// 编译器为泛型擦除生成的桥接方法
@@ -165,6 +172,14 @@ pub struct FieldInfo {
 }
 
 impl FieldInfo {
+    pub fn is_private(&self) -> bool {
+        self.modifiers & ACC_PRIVATE != 0
+    }
+
+    pub fn is_package_private(&self) -> bool {
+        self.modifiers & (ACC_PUBLIC | ACC_PRIVATE | ACC_PROTECTED) == 0
+    }
+
     pub fn is_static(&self) -> bool {
         self.modifiers & ACC_STATIC != 0
     }
@@ -228,6 +243,7 @@ pub struct ClassInfo {
     pub superclass: Option<Option<u64>>,
     pub interfaces: Option<Rc<Vec<u64>>>,
     pub modifiers: Option<i32>,
+    pub class_loader: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1044,10 +1060,26 @@ impl Vm {
 
     /// 加载这个类的类加载器；启动类加载器为 0。
     pub fn class_loader(&self, class: u64) -> anyhow::Result<u64> {
+        // A reference type's loader never changes and type IDs are not
+        // reused. Avoid a JDWP round trip for every displayed map entry.
+        if let Some(loader) = self
+            .classes
+            .borrow()
+            .get(&class)
+            .and_then(|c| c.class_loader)
+        {
+            return Ok(loader);
+        }
         let mut w = self.writer();
         w.ref_type(class);
         let data = self.send(cmd::RT_CLASS_LOADER, w.finish())?;
-        Reader::new(&data, self.sizes).object()
+        let loader = Reader::new(&data, self.sizes).object()?;
+        self.classes
+            .borrow_mut()
+            .entry(class)
+            .or_default()
+            .class_loader = Some(loader);
+        Ok(loader)
     }
 
     pub(crate) fn array_leaves_known_initialized(&self, arrays: &[u64]) -> bool {

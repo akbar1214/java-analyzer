@@ -1717,6 +1717,7 @@ class Main {}
             encoding: None,
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
+            spring_active_profiles: None,
             transitive_dependencies: false,
         }],
         ..ProjectGraph::default()
@@ -5305,4 +5306,143 @@ fn lone_override_annotation_lists_generated_methods() {
         "{:?}",
         labels(&items)
     );
+}
+
+#[test]
+fn spring_collection_element_keys_use_source_bindable_setters_and_records() {
+    // Spring Boot Binder accepts public setters (even setter-only properties)
+    // and unannotated record components, not arbitrary private fields.
+    let fx = fixture(
+        r#"
+//- /app/Settings.java
+package app;
+import java.util.List;
+import java.util.Map;
+@ConfigurationProperties(prefix = "app")
+public class Settings {
+    List<Endpoint> users;
+    Map<String, Endpoint> sites;
+    Map<Integer, Endpoint> numbered;
+    List<R> records;
+    List<Aliased> aliased;
+    List<Endpoint> unbound;
+    List<ConstructorSelected> alternate;
+    List<? extends Endpoint> wildcards;
+    Map<String, String> labels;
+    public void setUsers(List<Endpoint> v) { users = v; }
+    public void setSites(Map<String, Endpoint> v) { sites = v; }
+    public void setNumbered(Map<Integer, Endpoint> v) { numbered = v; }
+    public void setRecords(List<R> v) { records = v; }
+    public void setAliased(List<Aliased> v) { aliased = v; }
+    public void setAlternate(List<ConstructorSelected> v) { alternate = v; }
+    public void setWildcards(List<? extends Endpoint> v) { wildcards = v; }
+    public void setLabels(Map<String, String> v) { labels = v; }
+    public static class Endpoint {
+        private String hidden;
+        public void setHost(String v) { hidden = v; }
+        public void setTimeout(int v) {}
+        public void setOnly(boolean v) {}
+        private void setPrivateValue(String v) {}
+        public static void setStaticValue(String v) {}
+        public void setAmbiguous(String v) {}
+        public void setAmbiguous(int v) {}
+        public String getReadOnly() { return ""; }
+    }
+    public static class ConstructorSelected {
+        public ConstructorSelected() {}
+        public ConstructorSelected(int parameter) {}
+        public void setHost(String host) {}
+    }
+    public record R(String host, int timeout) {}
+    public record Aliased(@Name("external") String internal, int timeout) {}
+}
+@interface Name { String value(); }
+@interface ConfigurationProperties { String prefix(); }
+"#,
+    );
+    let platform = hir::Platform::of_file(&fx.db, fx.file().source);
+    let complete = |name: &str, marked: &str| {
+        let offset = marked.find("$0").unwrap();
+        let text = marked.replace("$0", "");
+        let resource = base_db::ResourceFile {
+            file_id: base_db::FileId(1000),
+            name: name.into(),
+            dir: "/app".into(),
+            module: None,
+            text: std::sync::Arc::from(text),
+        };
+        crate::config_file_completions(
+            &fx.db,
+            platform,
+            &resource,
+            syntax::TextSize::from(offset as u32),
+            &CompletionConfig::default(),
+        )
+        .items
+    };
+    let yaml = complete(
+        "application.yml",
+        "app:\n  users:\n    - host: alpha\n      $0\n",
+    );
+    assert!(labels(&yaml).contains(&"timeout"));
+    assert!(labels(&yaml).contains(&"only"));
+    for invalid in [
+        "host",
+        "hidden",
+        "private-value",
+        "static-value",
+        "ambiguous",
+        "read-only",
+    ] {
+        assert!(!labels(&yaml).contains(&invalid), "{invalid}");
+    }
+    assert_eq!(find(&yaml, "timeout").insert_text, "timeout: ");
+    let yaml_map = complete(
+        "application.yml",
+        "app:\n  sites:\n    us-east:\n      timeout: 10\n      $0\n",
+    );
+    assert!(labels(&yaml_map).contains(&"host"));
+    assert!(!labels(&yaml_map).contains(&"timeout"));
+    let record = complete(
+        "application.yml",
+        "app:\n  records:\n    - host: alpha\n      $0\n",
+    );
+    assert!(labels(&record).contains(&"timeout"));
+    let alias = complete(
+        "application.yml",
+        "app:\n  aliased:\n    - external: alpha\n      $0\n",
+    );
+    assert!(labels(&alias).contains(&"timeout"));
+    assert!(!labels(&alias).contains(&"internal"));
+    let props = complete("application.properties", "app.users[12].ti$0");
+    assert_eq!(
+        find(&props, "app.users[12].timeout").insert_text,
+        "app.users[12].timeout="
+    );
+    let existing_separator = complete("application.properties", "app.users[12].ti$0=10");
+    assert_eq!(
+        find(&existing_separator, "app.users[12].timeout").insert_text,
+        "app.users[12].timeout"
+    );
+    let distinct_map_key = complete(
+        "application.yml",
+        "app:\n  sites:\n    a-b:\n      host: alpha\n    ab:\n      $0\n",
+    );
+    assert!(labels(&distinct_map_key).contains(&"host"));
+    let bracket = complete("application.properties", "app.sites[example.com].ho$0");
+    assert!(labels(&bracket).contains(&"app.sites[example.com].host"));
+    for (prefix, invalid) in [
+        ("app.sites.example.com.ho$0", "app.sites.example.com.host"),
+        ("app.numbered.7.ho$0", "app.numbered.7.host"),
+        ("app.labels.tenant.ho$0", "app.labels.tenant.host"),
+        ("app.unbound[0].ho$0", "app.unbound[0].host"),
+        ("app.alternate[0].ho$0", "app.alternate[0].host"),
+        ("app.wildcards[0].ho$0", "app.wildcards[0].host"),
+        ("app.users[no].ho$0", "app.users[no].host"),
+    ] {
+        assert!(
+            !labels(&complete("application.properties", prefix)).contains(&invalid),
+            "{prefix}"
+        );
+    }
 }
