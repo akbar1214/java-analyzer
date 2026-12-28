@@ -2242,6 +2242,59 @@ class Holder { void m() { @RestController class Local implements a.Shared { publ
     }
 
     #[test]
+    fn same_name_endpoint_import_edits_rebind_without_shape_changes() {
+        use base_db::salsa::Setter;
+        let mut fx = test_fixture::fixture(
+            r#"
+//- /a/Shared.java
+package a;
+@RequestMapping("/a") public interface Shared { @GetMapping("/value") String value(); }
+//- /b/Shared.java
+package b;
+@RequestMapping("/b") public interface Shared { @GetMapping("/value") String value(); }
+//- /c/Controller.java
+package c;
+import a.Shared;
+@RestController class Controller implements Shared { public String value() { return ""; } }
+//- /c/Client.java
+package c;
+import a.Shared;
+@FeignClient("svc") interface Client extends Shared {}
+"#,
+        );
+        let controller = fx.file_by_path("/c/Controller.java").source;
+        let client = fx.file_by_path("/c/Client.java").source;
+        assert_eq!(
+            routes(&fx),
+            vec![("GET /a/value".to_owned(), Some("Controller".to_owned()))]
+        );
+        assert!(super::workspace_endpoints(&fx.db)
+            .iter()
+            .any(|e| e.is_client() && e.route() == "GET /a/value"));
+        for source in [controller, client] {
+            let before = file_shapes(&fx.db, source, Scan::Workspace);
+            let text = source
+                .text(&fx.db)
+                .replace("import a.Shared;", "import b.Shared;");
+            source.set_text(&mut fx.db).to(Arc::from(text));
+            // Names, declaration ranges, and syntax-only fallback flags are
+            // identical. The Java type resolution dependency must invalidate.
+            assert_eq!(before, file_shapes(&fx.db, source, Scan::Workspace));
+        }
+        let found = super::workspace_endpoints(&fx.db);
+        assert_eq!(
+            routes(&fx),
+            vec![("GET /b/value".to_owned(), Some("Controller".to_owned()))]
+        );
+        let client_routes: Vec<_> = found
+            .iter()
+            .filter(|e| e.is_client())
+            .map(Endpoint::route)
+            .collect();
+        assert_eq!(client_routes, ["GET /b/value"]);
+    }
+
+    #[test]
     fn incomplete_contract_fallback_is_unique_and_never_overrides_qualified_imports() {
         let fx = test_fixture::fixture(
             r#"
