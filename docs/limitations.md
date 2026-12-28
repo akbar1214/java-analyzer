@@ -177,7 +177,8 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   for jars in a Maven repository or the Gradle cache — parameters show as `arg0`, `arg1`, … and the
   class opens as a decompiled stub; about 0.4% of JDK method bodies cannot be decompiled.
 - **Debugger**: does not build the project; evaluation does not support lambdas or anonymous classes,
-  assigns only to variables declared in the same code fragment, invokes methods only on threads
+  code fragments support partially sized arrays but assign only to their own declared variables
+  (not array elements or fields). Evaluation invokes methods only on threads
   stopped by a breakpoint, step or exception, and aborts calls and code fragments after 5 seconds
   (a call stuck in native code or in an empty loop may not be abortable). Hot swap is triggered manually and, as in the JVM, cannot add or
   remove methods and fields. Collections show their fields rather than a logical view; function

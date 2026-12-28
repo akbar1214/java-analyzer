@@ -5433,7 +5433,10 @@ fn partially_sized_arrays_in_fragments() {
     assert!(error.contains("IllegalStateException"), "{error}");
     assert_eq!(client.evaluate(frame, "calls"), "1");
     assert_eq!(
-        client.evaluate(frame, "int[][][] a = new int[touch()][touch()][]; a[0].length"),
+        client.evaluate(
+            frame,
+            "int[][][] a = new int[touch()][touch()][]; a[0].length"
+        ),
         "3"
     );
     assert_eq!(client.evaluate(frame, "calls"), "3");
