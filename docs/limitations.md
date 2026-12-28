@@ -81,9 +81,13 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
     not allow; the import then has to be removed by hand.
   Extract interface only creates the new interface in the class's own package. Change signature
   refuses method references that no longer fit and explicit type arguments when the method stays
-  generic but its type parameter count changes; adding a checked exception updates the
-  declarations but not the callers. A subclass with no declared constructor cannot receive the
-  new arguments for its implicit `super()` and is reported as a problem.
+  generic but its type parameter count changes. In dialog-driven Change Signature, a
+  newly added checked exception must already be handled at the resolved source usages,
+  including constructor calls and method references; otherwise the refactoring reports
+  a conflict. It does not automatically propagate checked exceptions to caller
+  declarations or wrap calls, and cannot validate usages outside the indexed workspace.
+  A subclass with no declared constructor cannot receive the new arguments for its
+  implicit `super()` and is reported as a problem.
   Invert boolean only covers primitive `boolean` locals, method parameters, fields and methods
   (not `Boolean`, lambda, catch or pattern variables). It refuses compound assignments,
   assignments used as a value, method references, record components, fields with Lombok

@@ -13,7 +13,8 @@ pub use arrays::array_misuse;
 pub use boxing::unnecessary_boxing_fixes;
 pub use diamond::redundant_diamond_ranges;
 pub use exceptions::{
-    redundant_throws, thrown_exceptions, unhandled_exceptions, RedundantThrows, UnhandledException,
+    checked_exception_type, hypothetical_exception_is_handled, redundant_throws, thrown_exceptions,
+    unhandled_exceptions, RedundantThrows, UnhandledException,
 };
 pub use field_local::{fields_to_locals, FieldToLocal};
 pub use language_level::language_level;
