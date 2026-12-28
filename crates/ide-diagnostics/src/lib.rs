@@ -14577,6 +14577,45 @@ class Main extends Base {
     }
 
     #[test]
+    fn constructor_arguments_nested_anonymous_inner_classes() {
+        let source = r#"
+class Base {
+    Base(Object x) {}
+    class ParentInner {}
+}
+class Main extends Base {
+    class Inner {}
+    static class Nested {}
+    Main() { super(new Object() { Object x = new Inner(); }); }
+    Main(int x) { super(new Object() { Object f() { return new Inner(); }}); }
+    Main(char x) { super(new Object() {{ Object y = new Inner(); }}); }
+    Main(long x) { super(new Object() { Object y = new ParentInner(); }); }
+    Main(boolean x) { super(new Object() { class Own {} Object y = new Own(); }); }
+    Main(float x) { super(new Base(null) { Object y = new ParentInner(); }); }
+    Main(Main other) { super(new Object() { Object y = other.new Inner(); }); }
+    Main(short x) { super(new Object() { Object y = new Nested(); }); }
+}
+class Enclosing {
+    class Other {}
+    class Child extends Base {
+        Child() { super(new Object() { Object y = new Other(); }); }
+    }
+}
+"#;
+        let diags = check_fixture(test_fixture::fixture_with_level(source, 21));
+        let found: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::ConstructorPrologue)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            found,
+            ["Inner", "Inner", "Inner", "ParentInner"],
+            "{diags:?}"
+        );
+    }
+
+    #[test]
     fn constructor_arguments_inherited_and_anonymous_inner_classes() {
         let source = r#"
 class Parent {
