@@ -40,6 +40,8 @@ public @interface ConfigurationProperties {
     String value() default "";
     String prefix() default "";
 }
+//- /src/main/resources/META-INF/spring-configuration-metadata.json
+{"properties": [{"name": "app.sites.us-east.explicit", "type": "java.lang.String"}]}
 //- /src/main/resources/application.yml
 app:
   users:
@@ -76,7 +78,7 @@ app.users[5].typo=still-open
 //? complete list has "timeout" "only"
 //? complete list lacks "host" "read-only" "hidden" "private-value" "ambiguous" "static-value"
 //? insert list timeout ~ "timeout: " plain
-//? complete map has "host" "only"
+//? complete map has "host" "only" "explicit"
 //? complete map lacks "timeout" "read-only" "hidden" "ambiguous"
 //? complete record has "timeout"
 //? complete record lacks "host"
