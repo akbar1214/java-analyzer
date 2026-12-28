@@ -4945,6 +4945,86 @@ fn assist_extract_field_keeps_local_dependent_evaluation_at_the_original_site() 
 }
 
 #[test]
+fn assist_extract_field_preserves_boolean_flow_scope_and_definite_assignment() {
+    let escaping = "class Main { boolean f(boolean enabled, Object o) { return enabled && o instanceof String s && s.length() > 0; } }";
+    assert!(assist_on_selection(escaping, "o instanceof String s", "extract_field").is_none());
+
+    let conditional_write = "class Main { boolean f(boolean enabled, int n) { boolean a; if (enabled && (n > 0 && (a = true))) return a; return false; } }";
+    assert!(
+        assist_on_selection(conditional_write, "n > 0 && (a = true)", "extract_field").is_none()
+    );
+
+    let internal_pattern = "class Main { boolean f(boolean enabled, Object o) { return enabled && (o instanceof String s && s.length() > 0); } }";
+    let edited = assist_on_selection(
+        internal_pattern,
+        "o instanceof String s && s.length() > 0",
+        "extract_field",
+    )
+    .unwrap();
+    assert!(
+        edited.contains("(this.extracted = o instanceof String s && s.length() > 0)"),
+        "{edited}"
+    );
+
+    let initialized = "class Main { boolean f(boolean enabled, int n) { boolean a = false; if (enabled && (n > 0 && (a = true))) return a; return false; } }";
+    let edited = assist_on_selection(initialized, "n > 0 && (a = true)", "extract_field").unwrap();
+    assert!(
+        edited.contains("(this.extracted = n > 0 && (a = true))"),
+        "{edited}"
+    );
+
+    let poly_switch = "class Main { Object take(int x, Object o) { return o; } Object f(int n) { return take(n, switch (n) { case 0 -> 1; default -> 2L; }); } }";
+    // A switch is not independently proven target-free by the assist; do not
+    // guess a new assignment target from the inferred merged branch type.
+    assert!(assist_on_selection(
+        poly_switch,
+        "switch (n) { case 0 -> 1; default -> 2L; }",
+        "extract_field"
+    )
+    .is_none());
+
+    let standalone_switch = "class Main { long f(long lhs, int n) { return lhs + switch (n) { case 0 -> 1; default -> 2L; }; } }";
+    let edited = assist_on_selection(
+        standalone_switch,
+        "switch (n) { case 0 -> 1; default -> 2L; }",
+        "extract_field",
+    )
+    .unwrap();
+    assert!(edited.contains("(this.extracted = switch (n)"), "{edited}");
+
+    let numeric = "class Main { int f(boolean b, int n) { return n + (b ? n : 2); } }";
+    let edited = assist_on_selection(numeric, "b ? n : 2", "extract_field").unwrap();
+    assert!(edited.contains("(this.extracted = b ? n : 2)"), "{edited}");
+}
+
+#[test]
+fn assist_extract_field_does_not_hide_existing_field_bindings() {
+    let source = "class Parent { int extracted3 = 7; }\nclass Main extends Parent {\n    int extracted = 1;\n    int f(int extracted2, int n) { return n * 2; }\n    int other() { return extracted3; }\n}\n";
+    let edited = assist_on_selection(source, "n * 2", "extract_field").unwrap();
+    assert!(edited.contains("this.extracted4 = n * 2;"), "{edited}");
+    assert!(edited.contains("return extracted4;"), "{edited}");
+    assert!(!edited.contains("private int extracted3;"), "{edited}");
+
+    // Whole statement: the original action already qualifies the assignment,
+    // so an otherwise unused parameter does not reserve the field's name.
+    let source = "class Parent { int extracted3 = 7; }\nclass Main extends Parent {\n    int extracted = 1;\n    int getExtracted(int n) { return n * 2; }\n    void f(int extracted2, int n) { getExtracted(n); }\n    int other() { return extracted3; }\n}\n";
+    let edited = assist_on_selection(source, "getExtracted(n)", "extract_field").unwrap();
+    assert!(
+        edited.contains("this.extracted2 = getExtracted(n);"),
+        "{edited}"
+    );
+
+    // The unqualified static assignment must avoid the parameter, inherited
+    // field, and an outer field referenced from another method of the class.
+    let source = "class Parent { static int extracted3 = 7; }\nclass Outer {\n    static int extracted4 = 8;\n    static class Main extends Parent {\n        static int extracted = 1;\n        static int f(int extracted2, int n) { return n++ + n * 2; }\n        static int other() { return extracted3 + extracted4; }\n    }\n}\n";
+    let edited = assist_on_selection(source, "n * 2", "extract_field").unwrap();
+    assert!(
+        edited.contains("return n++ + (extracted5 = n * 2);"),
+        "{edited}"
+    );
+}
+
+#[test]
 fn assist_extract_field_replace_all_occurrences() {
     let source = "class Main {\n    int f() {\n        return size() + size();\n    }\n    int size() { return 1; }\n}\n";
     let text = assist_on_selection_nth(source, "size()", "extract_field", 1).unwrap();
