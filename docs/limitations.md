@@ -9,7 +9,11 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   `unchecked` warnings skip `var`, diamonds, inferred generic calls, lambda parameters, generic
   array creation and varargs declarations. Module visibility is checked for imports (including
   `import module`) and type references in main sources of modules with a `module-info.java`, not
-  against automatic modules; a method reference's target interface is not checked, only a
+  against automatic-module packages. A required automatic module known as a compile dependency
+  no longer disables definite ordinary named-module checks (workspace source, JDK and proven
+  readable binary descriptor origins); automatic-module readability, package ownership, and
+  module-import checks remain conservative without explicit module-path information.
+  A method reference's target interface is not checked, only a
   lambda's. Blank `final`
   fields read inside lambdas and local / anonymous classes are not checked. Supertype kinds in
   `extends` / `implements` are checked (a class in `implements`, a class in an interface's
