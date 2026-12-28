@@ -105,7 +105,8 @@ fn checked_package_change(
     if collision {
         return None;
     }
-    let change = move_to_package_checked(ctx.db, ctx.file_id, expected).ok()?;
+    let mut change = move_to_package_checked(ctx.db, ctx.file_id, expected).ok()?;
+    remove_vanished_package_wildcards(ctx, cu, &mut change)?;
     // A shared daemon may see references in other windows. A partial rename would
     // leave them broken; withhold the action instead of exposing their edits.
     if change.edits.is_empty()
@@ -117,6 +118,99 @@ fn checked_package_change(
         return None;
     }
     Some(change)
+}
+
+/// If the last class leaves its package, an ordinary wildcard import is no longer
+/// legal. Package references include imports with no uses of the moved type, so
+/// they must be checked as well as the files edited by the Move refactoring.
+fn remove_vanished_package_wildcards(
+    ctx: &AssistCtx<'_>,
+    cu: &ast::CompilationUnit,
+    change: &mut SourceChange,
+) -> Option<()> {
+    if cu.type_decls().next().is_none() {
+        return Some(());
+    }
+    let package = cu.package()?.name()?.segments().join("/");
+    let references =
+        ide_db::search::find_references(ctx.db, &hir::Definition::Package(package.as_str().into()));
+    let mut removals = Vec::new();
+    for reference in references {
+        let file = base_db::source_file(ctx.db, reference.file_id)?;
+        let root = base_db::parse(ctx.db, file).syntax_node();
+        let Some(import) = root
+            .covering_element(reference.range)
+            .ancestors()
+            .find_map(ast::ImportDecl::cast)
+        else {
+            continue;
+        };
+        if import.is_static()
+            || !import.is_on_demand()
+            || !import
+                .name()
+                .is_some_and(|name| name.segments().join("/") == package)
+        {
+            continue;
+        }
+        let platform = hir::Platform::of_file(ctx.db, file);
+        let mut uncertain = false;
+        let survives = hir::package_classes(ctx.db, platform, &package)
+            .into_iter()
+            .any(|name| {
+                let binary = format!("{package}/{name}");
+                let Some(class) = hir::lookup_class_from(ctx.db, Some(file), &binary) else {
+                    return false;
+                };
+                if hir::class_decl_file(ctx.db, class) != Some(ctx.file) {
+                    return true;
+                }
+                // If another copy exists we cannot tell from the currently
+                // selected source type alone what would remain after this move.
+                uncertain |= hir::has_copies(ctx.db, platform, &binary);
+                false
+            });
+        if survives {
+            continue;
+        }
+        if uncertain {
+            return None;
+        }
+        removals.push((reference.file_id, import.syntax().text_range()));
+    }
+    removals.sort_by_key(|(file, range)| (*file, range.start(), range.end()));
+    removals.dedup();
+    for (file, range) in removals {
+        let edits = if let Some((_, edits)) = change.edits.iter_mut().find(|(id, _)| *id == file) {
+            edits
+        } else {
+            change.edits.push((file, Vec::new()));
+            &mut change.edits.last_mut()?.1
+        };
+        let mut replacement = String::new();
+        let mut overlap = false;
+        edits.retain(|edit| {
+            if edit.range.is_empty() && range.contains_inclusive(edit.range.start()) {
+                // The explicit import added by Move may have been inserted at
+                // this wildcard's boundary. Replace the wildcard with it rather
+                // than emitting separate overlapping edits.
+                replacement.push_str(&edit.new_text);
+                return false;
+            }
+            overlap |= edit
+                .range
+                .intersect(range)
+                .is_some_and(|intersection| !intersection.is_empty());
+            true
+        });
+        if overlap {
+            return None;
+        }
+        edits.push(TextEdit::replace(range, replacement));
+        edits.sort_by_key(|edit| (edit.range.start(), edit.range.end()));
+    }
+    change.edits.sort_by_key(|(file, _)| *file);
+    Some(())
 }
 
 /// 把文件移到包声明对应的目录：`WorkspaceEdit` 里的 `RenameFile`。
