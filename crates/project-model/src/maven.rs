@@ -7890,6 +7890,59 @@ mod tests {
         assert_eq!(import("", "", skip, &borrow_main), [main, test]);
         assert_eq!(import("", "", "<packaging>pom</packaging>", ""), ["", ""]);
 
+        // A plugin-level sources-only configuration is shared by executions
+        // which have no configuration of their own. Maven applies it in the
+        // declaring module and in an inheriting module, before the appropriate
+        // compilation phase.
+        let plugin_config = |config: &str, executions: &str| {
+            format!("<plugin><groupId>org.codehaus.mojo</groupId><artifactId>build-helper-maven-plugin</artifactId>\
+                     {config}<executions>{executions}</executions></plugin>")
+        };
+        let sources = "<configuration><sources><source>${project.basedir}/../shared/java</source></sources></configuration>";
+        let goal = |name: &str, head: &str| {
+            format!(
+                "<execution><id>{name}</id>{head}<goals><goal>{name}</goal></goals></execution>"
+            )
+        };
+        let plugin_main = plugin_config(sources, &goal("add-source", ""));
+        let plugin_test = plugin_config(sources, &goal("add-test-source", ""));
+        assert_eq!(import("", "", "", &plugin_main), [&*borrowed, test]);
+        assert_eq!(import(&plugin_main, "", "", ""), [&*borrowed, test]);
+        assert_eq!(import("", "", "", &plugin_test), [main, &*test_borrowed]);
+        assert_eq!(import(&plugin_test, "", "", ""), [main, &*test_borrowed]);
+        let both = plugin_config(
+            sources,
+            &(goal("add-source", "") + &goal("add-test-source", "")),
+        );
+        assert_eq!(import("", "", "", &both), [&*borrowed, &*test_borrowed]);
+
+        // Do not guess configuration merging, skip properties, late lifecycle
+        // phases or the activation of a managed-only plugin.
+        for plugins in [
+            plugin_config(
+                &sources.replace(
+                    "</configuration>",
+                    "<skipAddSource>true</skipAddSource></configuration>",
+                ),
+                &goal("add-source", ""),
+            ),
+            plugin_config(
+                &sources.replace("<sources>", "<sources combine.children=\"append\">"),
+                &goal("add-source", ""),
+            ),
+            plugin_config(sources, &execution("add-source", "", "add-source", "")),
+            plugin_config(sources, &goal("add-source", &phase("process-classes"))),
+            plugin_config(sources, &goal("add-source", &phase("none"))),
+            plugin_config(sources, &goal("add-source", "<inherited>false</inherited>")),
+            plugin_main.replace("org.codehaus.mojo", "other.group"),
+        ] {
+            assert_eq!(import("", "", "", &plugins), [main, test], "{plugins}");
+        }
+        assert_eq!(import("", &plugin_main, "", ""), [main, test]);
+        assert_eq!(import(&plugin_main, "", "", &helper("")), [main, test]);
+        assert_eq!(import(&plugin_main, "", "", &borrow_main), [main, test]);
+        assert_eq!(import("", "", skip, &plugin_main), [main, test]);
+
         // 编译其中的哪些文件
         let head = "<properties><skipped>demo/skip/**</skipped></properties>";
         let excludes = config("<excludes><exclude>${skipped}</exclude></excludes>");
