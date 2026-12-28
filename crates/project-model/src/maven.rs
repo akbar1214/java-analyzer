@@ -11283,7 +11283,8 @@ The following files have been resolved:\n\
             "1",
             r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>[1.1,2.0)</version><classifier>tests</classifier></dependency></dependencies>"#,
         );
-        let cases: &[(&str, &str, &[(&str, Scope)])] = &[
+        type OracleCase = (&'static str, &'static str, &'static [(&'static str, Scope)]);
+        let cases: &[OracleCase] = &[
             (
                 "direct_soft_range",
                 r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version></dependency><dependency><groupId>g</groupId><artifactId>range_hi</artifactId><version>1</version></dependency></dependencies>"#,
