@@ -1832,6 +1832,56 @@ package ol$0d;
 }
 
 #[test]
+fn assist_package_mismatch_refuses_to_empty_exported_or_opened_module_packages() {
+    for directive in ["exports old;", "opens old;"] {
+        for surviving in [false, true] {
+            let other = if surviving {
+                "//- /app/src/main/java/old/Helper.java\npackage old; class Helper {}\n"
+            } else {
+                ""
+            };
+            let mut fx = fixture(&format!(
+                "//- /app/src/main/java/module-info.java\nmodule app {{ {directive} }}\n                 //- /app/src/main/java/newpkg/Moved.java\npackage ol$0d; public class Moved {{}}\n{other}"
+            ));
+            assign_source_roots(
+                &mut fx,
+                &[("/app/src/main/java", base_db::SourceRootKind::Main)],
+            );
+            let actions = package_mismatch_actions(&fx, crate::WindowScope::All);
+            assert_eq!(
+                actions.iter().any(|a| a.id == "change_package"),
+                surviving,
+                "{directive}, surviving={surviving}: {actions:?}"
+            );
+            assert!(actions.iter().any(|a| a.id == "move_to_package"));
+        }
+    }
+}
+
+#[test]
+fn assist_package_mismatch_refuses_unnamed_package_in_named_module() {
+    let mut fx = fixture(
+        r#"
+//- /app/src/main/java/module-info.java
+module app {}
+//- /app/src/main/java/Moved.java
+package ol$0d;
+public class Moved {}
+"#,
+    );
+    assign_source_roots(
+        &mut fx,
+        &[("/app/src/main/java", base_db::SourceRootKind::Main)],
+    );
+    let actions = package_mismatch_actions(&fx, crate::WindowScope::All);
+    assert!(
+        !actions.iter().any(|a| a.id == "change_package"),
+        "{actions:?}"
+    );
+    assert!(actions.iter().any(|a| a.id == "move_to_package"));
+}
+
+#[test]
 fn assist_package_mismatch_refuses_edits_outside_request_window() {
     use base_db::{ScopeContents, WindowFiles, WindowProject};
     use std::sync::Arc;
