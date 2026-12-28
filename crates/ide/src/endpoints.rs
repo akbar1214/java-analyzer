@@ -3052,6 +3052,41 @@ package p;
         );
     }
 
+    #[test]
+    fn transitive_unannotated_redeclarations_and_unresolved_bridges_remain_safe() {
+        let fx = test_fixture::fixture(
+            r#"
+//- /p/Root.java
+package p;
+interface Root { @GetMapping("/plain/value") String value(int n); }
+//- /p/Bridge.java
+package p;
+interface Bridge extends Root { @Override String value(int n); }
+//- /p/Leaf.java
+package p; interface Leaf extends Bridge {}
+//- /p/Controller.java
+package p;
+@RestController class Controller implements Leaf { public String value(int n){return "";} }
+//- /p/Client.java
+package p;
+@FeignClient("svc") interface Client extends Leaf {}
+//- /p/Unknown.java
+package p;
+@RestController class Unknown implements missing.Leaf { public String value(int n){return "";} }
+//- /p/Unresolved.java
+package p;
+@RestController class Unresolved implements UnresolvedBridge { public String value(int n){return "";} }
+//- /other/UnresolvedBridge.java
+package other; public interface UnresolvedBridge extends p.Leaf {}
+"#,
+        );
+        let all = super::workspace_endpoints(&fx.db);
+        let found: Vec<_> = all.iter().filter(|e| e.path == "/plain/value").collect();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(!found[0].is_client());
+        assert_eq!(found[0].class_name.as_deref(), Some("Controller"));
+    }
+
     /// #182：抽象基类上的处理方法，用具体子类的类级前缀，端点在基类的方法声明上。
     /// 基类自己的那条仍然保留。
     #[test]
