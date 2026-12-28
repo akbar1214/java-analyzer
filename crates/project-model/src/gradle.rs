@@ -1542,6 +1542,26 @@ fn task_source_dirs(set: &GradleSourceSet) -> Vec<&PathBuf> {
     other.filter(|dir| dir.is_dir()).collect()
 }
 
+// The same generated directory can be added to both source sets. It then
+// belongs to the main classpath regardless of the order Gradle exports them.
+// Keep the existing source-root ordering/ownership for different directories.
+fn push_source_root(roots: &mut Vec<SourceRoot>, root: SourceRoot) {
+    if !root.kind.is_generated() {
+        roots.push(root);
+        return;
+    }
+    if let Some(existing) = roots
+        .iter_mut()
+        .find(|existing| existing.kind.is_generated() && existing.path == root.path)
+    {
+        if existing.kind.is_test() && !root.kind.is_test() {
+            existing.kind = root.kind;
+        }
+    } else {
+        roots.push(root);
+    }
+}
+
 fn convert(projects: Vec<GradleProject>) -> GradleImport {
     let mut import = GradleImport::default();
     let mut library_ids: FxHashMap<PathBuf, LibraryId> = FxHashMap::default();
@@ -1560,6 +1580,7 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
 
     for (idx, project) in projects.iter().enumerate() {
         let mut source_roots = Vec::new();
+        let mut task_roots = Vec::new();
         let mut output_dirs: Vec<SourceRoot> = Vec::new();
         let mut dependencies: Vec<Dependency> = Vec::new();
         let mut repackaged_jars = Vec::new();
@@ -1591,10 +1612,12 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
                     kind
                 },
             };
-            source_roots.extend(set.src_dirs.iter().filter(|dir| dir.is_dir()).map(root));
-            let dirs = task_source_dirs(set).into_iter();
-            let roots = dirs.map(|dir| (project_ids[idx], root(dir)));
-            import.task_roots.extend(roots);
+            for dir in set.src_dirs.iter().filter(|dir| dir.is_dir()) {
+                push_source_root(&mut source_roots, root(dir));
+            }
+            for dir in task_source_dirs(set) {
+                push_source_root(&mut task_roots, root(dir));
+            }
             let scope = if is_test { Scope::Test } else { Scope::Compile };
             for entry in &set.classpath {
                 // 本工程自己的输出目录（test 依赖 main）不算依赖
@@ -1689,6 +1712,10 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
                 ));
             }
         }
+
+        import
+            .task_roots
+            .extend(task_roots.into_iter().map(|root| (project_ids[idx], root)));
 
         // 注解处理器生成的源码目录
         for (generated, kind) in [
@@ -2637,6 +2664,47 @@ mkdir -p "$out" && echo '{"path":":"}' > "$out/root.json"
                 .kind;
             assert!(kind.is_generated());
             assert_eq!(kind.is_test(), is_test, "{path:?}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn generated_roots_shared_by_source_sets_are_main_regardless_of_order() {
+        let root = temp_dir("shared-generated-scope");
+        let shared = root.join("build/generated/shared");
+        let task = root.join("build/generated/task-only");
+        for dir in [&shared, &task] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        for names in [["main", "test"], ["test", "main"]] {
+            let source_sets = names.map(|name| {
+                serde_json::json!({
+                    "name":name, "srcDirs":[shared], "compiledDirs":[
+                        {"path":shared,"filters":[]}, {"path":task,"filters":[]}
+                    ]
+                })
+            });
+            let model = serde_json::json!([
+                {"name":"app","dir":root,"buildDir":root.join("build"),"sourceSets":source_sets}
+            ]);
+            let import = convert(serde_json::from_value(model).unwrap());
+            assert_eq!(
+                import.modules[0].source_roots,
+                [SourceRoot {
+                    path: shared.clone(),
+                    kind: SourceRootKind::Generated
+                }]
+            );
+            assert_eq!(
+                import.task_roots,
+                [(
+                    ModuleId(0),
+                    SourceRoot {
+                        path: task.clone(),
+                        kind: SourceRootKind::Generated
+                    }
+                )]
+            );
         }
         std::fs::remove_dir_all(&root).unwrap();
     }
