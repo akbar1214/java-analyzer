@@ -8368,10 +8368,11 @@ fn constructor_prologue(
     }
 }
 
-/// Unqualified creation of a known non-static member class of the class being
-/// constructed needs its enclosing instance. Restrict the proof to direct
-/// member classes and complete ordinary creations; local classes, inherited
-/// members and creations inside a nested class body need additional context.
+/// Unqualified creation of a known non-static member class needs an
+/// enclosing instance. Outside nested class bodies, the nearest candidate
+/// is the class being constructed when it is the member's declaring class
+/// or a subtype of that class. Anonymous creations whose inferred type is
+/// still the known base class use the same enclosing instance.
 fn check_prologue_inner_creation(
     db: &dyn Db,
     class: ClassId,
@@ -8382,7 +8383,7 @@ fn check_prologue_inner_creation(
     let Some(new) = ast::NewExpr::cast(node.clone()) else {
         return;
     };
-    if new.qualifier().is_some() || new.body().is_some() {
+    if new.qualifier().is_some() {
         return;
     }
     let Some(args) = new.arg_list() else {
@@ -8401,10 +8402,15 @@ fn check_prologue_inner_creation(
     let Some(data) = class_header(db, *inner) else {
         return;
     };
-    if data.flags.is_static()
-        || data.flags.contains(Modifiers::LOCAL_CLASS)
-        || hir::outer_class(db, *inner) != Some(class)
-    {
+    if data.flags.is_static() || data.flags.contains(Modifiers::LOCAL_CLASS) {
+        return;
+    }
+    let Some(outer) = hir::outer_class(db, *inner) else {
+        return;
+    };
+    // Use class identity, independent of inferred type arguments or same-named
+    // class-file copies. The enclosing-instance rule is about the class itself.
+    if !is_subclass_of(db, class, outer) {
         return;
     }
     if let Some(ty) = new.ty() {
