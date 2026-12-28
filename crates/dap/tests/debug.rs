@@ -455,12 +455,14 @@ public class Main {
     let stop = client.wait_event("stopped");
     assert_eq!(stop["reason"], json!("data breakpoint"), "{stop}");
     assert_eq!(stop["hitBreakpointIds"], json!([a_first]), "{stop}");
+    assert_eq!(stop["description"], json!("Field write"));
     let thread = stop["threadId"].as_i64().unwrap();
     let (frame, name, _, _) = client.top_frame(thread);
     assert_eq!(name, "demo.Main.staticMutate");
-    assert_eq!(client.evaluate(frame, "x.inherited"), "1"); // before write
-                                                            // The previously active data IDs can be kept in the replacement list;
-                                                            // the merely queried, never installed B data ID expired on continue.
+    // The modification notification stops before the assignment.
+    assert_eq!(client.evaluate(frame, "x.inherited"), "1");
+    // The previously active data IDs can be kept in the replacement list;
+    // the merely queried, never installed B data ID expired on continue.
     let set = client.request(
         "setDataBreakpoints",
         json!({"breakpoints":[
@@ -477,6 +479,7 @@ public class Main {
     let stop = client.wait_event("stopped");
     assert_eq!(stop["reason"], json!("data breakpoint"));
     assert_eq!(stop["hitBreakpointIds"], json!([a_read]));
+    assert_eq!(stop["description"], json!("Field read"));
     let thread = stop["threadId"].as_i64().unwrap();
     let (frame, name, _, _) = client.top_frame(thread);
     assert_eq!(name, "demo.Main$Box.changeOther");
@@ -492,6 +495,7 @@ public class Main {
     let stop = client.wait_event("stopped");
     assert_eq!(stop["reason"], json!("data breakpoint"));
     assert_eq!(stop["hitBreakpointIds"], json!([global]));
+    assert_eq!(stop["description"], json!("Field read"));
     let thread = stop["threadId"].as_i64().unwrap();
     let (frame, name, _, _) = client.top_frame(thread);
     assert_eq!(name, "demo.Main.main");
@@ -503,6 +507,7 @@ public class Main {
     client.request("continue", json!({"threadId":thread}));
     let stop = client.wait_event("stopped");
     assert_eq!(stop["hitBreakpointIds"], json!([global]));
+    assert_eq!(stop["description"], json!("Field write"));
     let thread = stop["threadId"].as_i64().unwrap();
     let (frame, _, _, _) = client.top_frame(thread);
     assert_eq!(client.evaluate(frame, "global"), "0");
@@ -510,6 +515,120 @@ public class Main {
     client.request("continue", json!({"threadId":thread}));
     client.wait_event("terminated");
     assert!(client.output.contains("8:8:1"), "{}", client.output);
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn data_breakpoint_reference_values_and_overlapping_line_stop() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("data-reference-field");
+    let source = dir.join("src/demo/Main.java");
+    write(
+        &source,
+        r#"package demo;
+public class Main {
+    static Object ref;
+    static Object read() { return ref; }
+    public static void main(String[] args) {
+        int marker=0;
+        ref = new Object();
+        ref = null;
+        System.out.println(read() == null);
+    }
+}
+"#,
+    );
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Main","projectRoot":dir,"classPaths":[out],"javaExec":java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source},"breakpoints":[{"line":6}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    let scopes = client.request("scopes", json!({"frameId":frame}));
+    let statics = scopes["scopes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "Static")
+        .unwrap()["variablesReference"]
+        .as_i64()
+        .unwrap();
+    let info = client.request(
+        "dataBreakpointInfo",
+        json!({"variablesReference":statics,"name":"ref"}),
+    );
+    let data_id = info["dataId"].as_str().unwrap().to_owned();
+    let set = client.request(
+        "setDataBreakpoints",
+        json!({"breakpoints":[{"dataId":data_id},{"dataId":data_id,"accessType":"invalid"}]}),
+    );
+    assert_eq!(set["breakpoints"][0]["verified"], json!(true));
+    assert_eq!(set["breakpoints"][1]["verified"], json!(false));
+    let write_id = set["breakpoints"][0]["id"].as_i64().unwrap();
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source},"breakpoints":[]}),
+    );
+    client.request("continue", json!({"threadId":thread}));
+    let mut thread = thread;
+    for i in 0..2 {
+        let stop = client.wait_event("stopped");
+        assert_eq!(stop["reason"], json!("data breakpoint"));
+        assert_eq!(stop["description"], json!("Field write"));
+        assert_eq!(stop["hitBreakpointIds"], json!([write_id]));
+        thread = stop["threadId"].as_i64().unwrap();
+        let (frame, _, _, _) = client.top_frame(thread);
+        let old = client.evaluate(frame, "ref");
+        if i == 0 {
+            assert_eq!(old, "null");
+        } else {
+            assert!(old.starts_with("Object@"), "{old}");
+        }
+        if i == 0 {
+            client.request("continue", json!({"threadId":thread}));
+        }
+    }
+    let set = client.request(
+        "setDataBreakpoints",
+        json!({"breakpoints":[{"dataId":data_id,"accessType":"read"}]}),
+    );
+    let read_id = set["breakpoints"][0]["id"].as_i64().unwrap();
+    let line = client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source},"breakpoints":[{"line":4}]}),
+    );
+    let line_id = line["breakpoints"][0]["id"].as_i64().unwrap();
+    client.request("continue", json!({"threadId":thread}));
+    let stop = client.wait_event("stopped");
+    assert_eq!(stop["reason"], json!("data breakpoint"));
+    assert_eq!(stop["description"], json!("Field read"));
+    let mut ids = stop["hitBreakpointIds"].as_array().unwrap().clone();
+    ids.sort_by_key(|id| id.as_i64().unwrap());
+    assert_eq!(json!(ids), json!([read_id, line_id]));
+    let thread = stop["threadId"].as_i64().unwrap();
+    assert_eq!(client.top_frame(thread).1, "demo.Main.read");
+    client.request("setDataBreakpoints", json!({"breakpoints":[]}));
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source},"breakpoints":[]}),
+    );
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_event("terminated");
+    assert!(
+        client.output.lines().any(|line| line.trim() == "true"),
+        "{}",
+        client.output
+    );
     client.finish();
     std::fs::remove_dir_all(&dir).ok();
 }
