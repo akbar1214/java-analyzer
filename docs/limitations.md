@@ -182,8 +182,11 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   `org.codehaus.mojo:build-helper-maven-plugin` declaration with only source-adding goals and
   no execution-level configuration, custom plugin dependencies or extensions. They are also reported when
   `maven-compiler-plugin` excludes them, although `javac` can still find an excluded class through
-  its source path, when its `<includes>` and `<excludes>` belong to one execution or differ between
-  POMs, and for packagings other than `jar`, `war`, `ejb`, `maven-plugin` and `bundle`.
+  its source path, and for packagings other than `jar`, `war`, `ejb`, `maven-plugin` and `bundle`.
+  Plain include/exclude lists in the standard `default-compile` and `default-testCompile`
+  executions are recognized for a single unambiguous, inherited compiler-plugin declaration.
+  Other execution-specific filters, custom goals or phases, lifecycle extensions, and
+  merging execution filters with other compiler declarations remain unsupported.
   A directory that several modules reach through symbolic links in their source roots is handled
   like a borrowed directory: its files are loaded once, under one of these paths, and belong to
   that module; the other modules do not report its classes as unresolved but do not know their

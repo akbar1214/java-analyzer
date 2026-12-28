@@ -255,6 +255,9 @@ enum CompileFilter {
     All,
     /// 未插值
     Matching(PathFilter),
+    /// A standard lifecycle execution with known filters (or no filters).
+    /// Requires exactly one compiler declaration in the effective model.
+    DefaultExecution(Option<PathFilter>),
     /// 有多处配置要合并，或者写法不能确定
     Unclear,
 }
@@ -294,6 +297,8 @@ struct RawPom {
     added_sources: Vec<AddedSourcePlugin>,
     /// main 和 test 各编译哪些文件
     compile_filters: [CompileFilter; 2],
+    compiler_declarations: usize,
+    compiler_lifecycle_unclear: bool,
     /// `<build>` 里的 `directory`、`outputDirectory`、`testOutputDirectory`
     build_dir: Option<String>,
     output_dir: Option<String>,
@@ -396,6 +401,7 @@ fn read_common(node: &XmlNode, pom: &mut RawPom) {
         );
     }
     if let Some(build) = node.child("build") {
+        pom.compiler_lifecycle_unclear |= build.child("extensions").is_some();
         if let Some(dir) = text(build, "sourceDirectory") {
             pom.source_dir = Some(dir);
         }
@@ -430,8 +436,12 @@ fn read_common(node: &XmlNode, pom: &mut RawPom) {
         ];
         for (plugins, managed) in plugin_lists {
             for plugin in plugins.into_iter().flat_map(|p| p.children_named("plugin")) {
+                pom.compiler_lifecycle_unclear |= plugin
+                    .child("extensions")
+                    .is_some_and(|node| node.text != "false");
                 match plugin.child_text("artifactId") {
                     Some("maven-compiler-plugin") => {
+                        pom.compiler_declarations = pom.compiler_declarations.saturating_add(1);
                         for (all, own) in
                             pom.compile_filters.iter_mut().zip(compile_filters(plugin))
                         {
@@ -681,7 +691,8 @@ fn compile_filters(plugin: &XmlNode) -> [CompileFilter; 2] {
     });
     let config = plugin.child("configuration");
     if unclear || config.is_some_and(|config| configures(config, "compileSourceRoots")) {
-        return [CompileFilter::Unclear, CompileFilter::Unclear];
+        return default_execution_filters(plugin)
+            .unwrap_or([CompileFilter::Unclear, CompileFilter::Unclear]);
     }
     names.map(|[includes, excludes]| {
         let patterns = |name: &str| -> Option<Vec<String>> {
@@ -701,6 +712,158 @@ fn compile_filters(plugin: &XmlNode) -> [CompileFilter; 2] {
             _ => CompileFilter::Unclear,
         }
     })
+}
+
+/// One declaration of the real compiler plugin may configure the standard
+/// lifecycle executions. The default IDs will be populated by Maven even if
+/// their phases or goals are omitted. Do not combine execution configuration
+/// from distinct declarations, arbitrary executions, or plugin-level filters.
+fn default_execution_filters(plugin: &XmlNode) -> Option<[CompileFilter; 2]> {
+    fn plain(node: &XmlNode) -> bool {
+        node.attrs.is_empty() && !node.odd_space
+    }
+    fn scalar(node: &XmlNode) -> bool {
+        plain(node) && node.children.is_empty() && !node.text.is_empty()
+    }
+    fn container(node: &XmlNode) -> bool {
+        plain(node) && node.text.is_empty()
+    }
+    fn unique_children(node: &XmlNode, allowed: &[&str]) -> bool {
+        let mut seen = FxHashSet::default();
+        container(node)
+            && node.children.iter().all(|child| {
+                allowed.contains(&child.name.as_str()) && seen.insert(child.name.as_str())
+            })
+    }
+    const SCALARS: &[&str] = &[
+        "source",
+        "target",
+        "release",
+        "encoding",
+        "testSource",
+        "testTarget",
+        "testRelease",
+    ];
+    let valid_scalar = |node: &XmlNode| SCALARS.contains(&node.name.as_str()) && scalar(node);
+    if !unique_children(
+        plugin,
+        &[
+            "groupId",
+            "artifactId",
+            "version",
+            "inherited",
+            "configuration",
+            "executions",
+        ],
+    ) || plugin
+        .child("groupId")
+        .is_some_and(|node| !scalar(node) || node.text != "org.apache.maven.plugins")
+        || plugin
+            .child("inherited")
+            .is_some_and(|node| !scalar(node) || node.text != "true")
+        || plugin.child("version").is_some_and(|node| {
+            !scalar(node)
+                || !node.text.starts_with("3.")
+                || !node
+                    .text
+                    .split('.')
+                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        })
+    {
+        return None;
+    }
+    if let Some(config) = plugin.child("configuration") {
+        if !unique_children(config, SCALARS) || !config.children.iter().all(valid_scalar) {
+            return None;
+        }
+    }
+
+    let executions = plugin.child("executions")?;
+    if !container(executions) {
+        return None;
+    }
+    let mut filters: [Option<PathFilter>; 2] = [None, None];
+    let mut seen = [false; 2];
+    for execution in &executions.children {
+        if execution.name != "execution"
+            || !unique_children(
+                execution,
+                &["id", "phase", "goals", "configuration", "inherited"],
+            )
+            || execution
+                .child("inherited")
+                .is_some_and(|node| !scalar(node) || node.text != "true")
+        {
+            return None;
+        }
+        let id = execution.child("id").filter(|node| scalar(node))?;
+        let (set, phase, goal, includes, excludes, include, exclude) = match id.text.as_str() {
+            "default-compile" => (
+                0, "compile", "compile", "includes", "excludes", "include", "exclude",
+            ),
+            "default-testCompile" => (
+                1,
+                "test-compile",
+                "testCompile",
+                "testIncludes",
+                "testExcludes",
+                "testInclude",
+                "testExclude",
+            ),
+            _ => return None,
+        };
+        if std::mem::replace(&mut seen[set], true)
+            || execution
+                .child("phase")
+                .is_some_and(|node| !scalar(node) || node.text != phase)
+        {
+            return None;
+        }
+        if let Some(goals) = execution.child("goals") {
+            if !container(goals)
+                || !matches!(goals.children.as_slice(), [one] if one.name == "goal" && scalar(one) && one.text == goal)
+            {
+                return None;
+            }
+        }
+        let Some(config) = execution.child("configuration") else {
+            continue;
+        };
+        let mut allowed = SCALARS.to_vec();
+        allowed.extend([includes, excludes]);
+        if !unique_children(config, &allowed) {
+            return None;
+        }
+        let patterns = |name: &str, element: &str| -> Option<Vec<String>> {
+            let Some(list) = config.child(name) else {
+                return Some(Vec::new());
+            };
+            if !container(list) || list.children.is_empty() {
+                return None;
+            }
+            list.children
+                .iter()
+                .map(|node| (node.name == element && scalar(node)).then(|| node.text.clone()))
+                .collect()
+        };
+        let includes = patterns(includes, include)?;
+        let excludes = patterns(excludes, exclude)?;
+        if !config
+            .children
+            .iter()
+            .filter(|node| SCALARS.contains(&node.name.as_str()))
+            .all(valid_scalar)
+        {
+            return None;
+        }
+        if !includes.is_empty() || !excludes.is_empty() {
+            filters[set] = Some(PathFilter { includes, excludes });
+        }
+    }
+    filters
+        .iter()
+        .any(Option::is_some)
+        .then(|| filters.map(CompileFilter::DefaultExecution))
 }
 
 /// maven-toolchains-plugin 配置里的 JDK 版本：插件级的 `<configuration>` 或某个 execution 的。
@@ -1811,6 +1974,8 @@ struct Effective {
     extra_test_sources: Vec<String>,
     added_sources: Vec<AddedSourcePlugin>,
     compile_filters: [CompileFilter; 2],
+    compiler_declarations: usize,
+    compiler_lifecycle_unclear: bool,
     /// 继承链上各处写的都算，和 `preview` 一样；子模块整份换掉父 POM 的参数时会多算
     main_compiler_args: Vec<String>,
     /// 模块自己的 `<packaging>`，不继承
@@ -2989,6 +3154,8 @@ impl Resolver<'_> {
             eff.extra_test_sources = parent.extra_test_sources.clone();
             eff.added_sources = parent.added_sources.clone();
             eff.compile_filters = parent.compile_filters.clone();
+            eff.compiler_declarations = parent.compiler_declarations;
+            eff.compiler_lifecycle_unclear = parent.compiler_lifecycle_unclear;
             eff.main_compiler_args = parent.main_compiler_args.clone();
             eff.build_dir = parent.build_dir.clone();
             eff.output_dir = parent.output_dir.clone();
@@ -3165,6 +3332,10 @@ impl Resolver<'_> {
         for (all, own) in eff.compile_filters.iter_mut().zip(&raw.compile_filters) {
             all.merge(own);
         }
+        eff.compiler_declarations = eff
+            .compiler_declarations
+            .saturating_add(raw.compiler_declarations);
+        eff.compiler_lifecycle_unclear |= raw.compiler_lifecycle_unclear;
         eff.main_compiler_args
             .extend(raw.main_compiler_args.iter().cloned());
         let mut seen = FxHashSet::default();
@@ -3877,9 +4048,32 @@ fn compilations(eff: &Effective) -> [Compilation; 2] {
         eff.test_source_dir.as_deref().unwrap_or("src/test/java"),
     ];
     [0, 1].map(|set| {
-        let filters = match &eff.compile_filters[set] {
-            CompileFilter::All => Vec::new(),
-            CompileFilter::Matching(filter) => {
+        let filter = match &eff.compile_filters[set] {
+            CompileFilter::All => None,
+            CompileFilter::Matching(filter) => Some(filter),
+            CompileFilter::DefaultExecution(filter)
+                if eff.compiler_declarations == 1
+                    && !eff.compiler_lifecycle_unclear
+                    && !eff.groovy_sources
+                    && eff.packaging.as_deref() != Some("bundle")
+                    && ![
+                        "maven.main.skip",
+                        "maven.test.skip",
+                        "maven.compiler.skip",
+                        "maven.compiler.skipMain",
+                    ]
+                    .iter()
+                    .any(|name| eff.properties.contains_key(*name)) =>
+            {
+                filter.as_ref()
+            }
+            CompileFilter::DefaultExecution(_) | CompileFilter::Unclear => {
+                return Compilation::default()
+            }
+        };
+        let filters = match filter {
+            None => Vec::new(),
+            Some(filter) => {
                 let patterns = |list: &[String]| -> Vec<String> {
                     list.iter()
                         .map(|p| interpolate(p, &eff.properties))
@@ -3896,7 +4090,6 @@ fn compilations(eff: &Effective) -> [Compilation; 2] {
                 }
                 vec![Arc::new(PathFilter { includes, excludes })]
             }
-            CompileFilter::Unclear => return Compilation::default(),
         };
         let added = added.iter().flat_map(|dirs| &dirs[set]).map(String::as_str);
         Compilation {
