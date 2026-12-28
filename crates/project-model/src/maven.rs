@@ -10,6 +10,9 @@
 //! 没有实现的部分（遇到时依赖会缺失，由调用方决定是否回退到 `mvn` 命令行）：
 //! 版本区间的完整语义、`settings.xml` 自己定义的 profile、改变源码目录的插件。
 
+#[cfg(test)]
+mod range_graph;
+
 use std::{
     borrow::Cow,
     cmp::Ordering,
