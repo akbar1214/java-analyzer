@@ -8653,15 +8653,144 @@ mod tests {
                 "{exclude}"
             );
         }
-        for execution in [
-            "<phase>none</phase>",
-            "<phase/>",
-            "<configuration><excludes><exclude>demo/**</exclude></excludes></configuration>",
-        ] {
+        for execution in ["<phase>none</phase>", "<phase/>"] {
             let execution = format!("<execution><id>default-compile</id>{execution}</execution>");
             let plugins = compiler(&format!("<executions>{execution}</executions>"));
             assert_eq!(import("", "", "", &plugins), ["", ""], "{plugins}");
         }
+        let execution_excludes = compiler("<executions><execution><id>default-compile</id><configuration><excludes><exclude>demo/**</exclude></excludes></configuration></execution></executions>");
+        assert_eq!(
+            import("", "", "", &execution_excludes),
+            [format!("{main} +[] -[\"demo/**\"]").as_str(), test],
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Maven's embedded lifecycle bindings populate the standard compiler
+    /// execution IDs even when the POM omits their goals and phases.
+    #[test]
+    fn compilations_use_unambiguous_default_compiler_execution_filters() {
+        let dir = temp_dir("default-compiler-execution-filters");
+        let shared = dir.join("shared/src/main/java");
+        std::fs::create_dir_all(&shared).unwrap();
+        let dir = crate::canonicalize(&dir).unwrap();
+        let shared = dir.join("shared/src/main/java");
+        let parent = |build: &str| {
+            format!("<project><groupId>g</groupId><artifactId>parent</artifactId><version>1</version><packaging>pom</packaging>{build}</project>")
+        };
+        let child = |build: &str| {
+            format!("<project><parent><groupId>g</groupId><artifactId>parent</artifactId><version>1</version></parent><artifactId>app</artifactId>{build}</project>")
+        };
+        let main = "<execution><id>default-compile</id><configuration><includes><include>demo/**</include></includes><excludes><exclude>demo/bad/**</exclude></excludes></configuration></execution>";
+        let test = "<execution><id>default-testCompile</id><configuration><testIncludes><testInclude>**/*Test.java</testInclude></testIncludes><testExcludes><testExclude>demo/bad/**</testExclude></testExcludes></configuration></execution>";
+        let compiler = |head: &str, executions: &str| {
+            format!("<plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-compiler-plugin</artifactId>{head}<executions>{executions}</executions></plugin>")
+        };
+        let normal_build = |plugin: &str| format!("<build><plugins>{plugin}</plugins></build>");
+        let managed_build = |plugin: &str| {
+            format!(
+                "<build><pluginManagement><plugins>{plugin}</plugins></pluginManagement></build>"
+            )
+        };
+        let borrowed = "<plugin><groupId>org.codehaus.mojo</groupId><artifactId>build-helper-maven-plugin</artifactId><executions><execution><id>borrow</id><goals><goal>add-source</goal><goal>add-test-source</goal></goals><configuration><sources><source>../shared/src/main/java</source></sources></configuration></execution></executions></plugin>";
+        let import = |parent_build: &str, child_plugins: &str| {
+            write(&dir.join("pom.xml"), &parent(parent_build));
+            write(
+                &dir.join("app/pom.xml"),
+                &child(&normal_build(&format!("{borrowed}{child_plugins}"))),
+            );
+            let mut resolver = resolver(dir.join("repo"));
+            let eff = resolver.effective(&dir.join("app/pom.xml"), 0).unwrap();
+            compilations(&eff)
+        };
+        let assert_filters =
+            |result: [Compilation; 2], main_expected: bool, test_expected: bool| {
+                for (set, expected) in [main_expected, test_expected].into_iter().enumerate() {
+                    let sources = &result[set].sources;
+                    assert_eq!(sources.len(), 2, "set {set}: {sources:?}");
+                    assert_eq!(sources[1].path, shared);
+                    let filter = if expected {
+                        vec![Arc::new(PathFilter {
+                            includes: vec![
+                                if set == 0 { "demo/**" } else { "**/*Test.java" }.to_owned()
+                            ],
+                            excludes: vec!["demo/bad/**".to_owned()],
+                        })]
+                    } else {
+                        Vec::new()
+                    };
+                    assert_eq!(sources[0].filters, filter);
+                    assert_eq!(sources[1].filters, filter);
+                    let dir = shared.join("demo").to_string_lossy().replace('\\', "/");
+                    let bad_dir = shared.join("demo/bad").to_string_lossy().replace('\\', "/");
+                    assert!(sources[1].compiled_as(&dir, "AllowedTest.java").is_some());
+                    assert_eq!(
+                        sources[1].compiled_as(&dir, "Allowed.java").is_some(),
+                        !expected || set == 0
+                    );
+                    assert_eq!(
+                        sources[1].compiled_as(&bad_dir, "BadTest.java").is_some(),
+                        !expected
+                    );
+                }
+            };
+        let main_plugin = compiler("", main);
+        let test_plugin = compiler("", test);
+        let both_plugin = compiler("", &format!("{main}{test}"));
+        assert_filters(import("", &main_plugin), true, false);
+        assert_filters(import("", &test_plugin), false, true);
+        assert_filters(import("", &both_plugin), true, true);
+        assert_filters(import(&normal_build(&both_plugin), ""), true, true);
+        assert_filters(import(&managed_build(&both_plugin), ""), true, true);
+        let explicit = main.replace(
+            "<configuration>",
+            "<phase>compile</phase><goals><goal>compile</goal></goals><configuration>",
+        );
+        assert_filters(
+            import(
+                "",
+                &compiler(
+                    "<configuration><release>21</release></configuration>",
+                    &explicit,
+                ),
+            ),
+            true,
+            false,
+        );
+
+        // Do not guess effective execution behavior, other configurations, or
+        // the result of merging multiple plugin declarations.
+        for bad in [
+            main_plugin.replace("default-compile", "custom"),
+            main_plugin.replace("<configuration>", "<phase>package</phase><configuration>"),
+            main_plugin.replace("<configuration>", "<goals><goal>testCompile</goal></goals><configuration>"),
+            main_plugin.replace("<configuration>", "<inherited>false</inherited><configuration>"),
+            main_plugin.replace("<includes>", "<includes combine.children=\"append\">"),
+            main_plugin.replace("<includes>", "<compileSourceRoots><compileSourceRoot>other</compileSourceRoot></compileSourceRoots><includes>"),
+            compiler("<configuration><excludes><exclude>other/**</exclude></excludes></configuration>", main),
+            compiler("<inherited>false</inherited>", main),
+            compiler("", &format!("{main}<execution><id>extra</id><goals><goal>compile</goal></goals></execution>")),
+            compiler("", &format!("{main}{main}")),
+        ] {
+            let result = import("", &bad);
+            assert!(result.iter().all(|set| set.sources.is_empty()), "{bad}");
+        }
+        let override_plugin = compiler("", "");
+        let result = import(&normal_build(&main_plugin), &override_plugin);
+        assert!(result.iter().all(|set| set.sources.is_empty()));
+        let result = import(&managed_build(&main_plugin), &override_plugin);
+        assert!(result.iter().all(|set| set.sources.is_empty()));
+        let custom_extensions = "<build><extensions><extension><groupId>custom</groupId><artifactId>lifecycle-extension</artifactId><version>1</version></extension></extensions></build>";
+        let result = import(custom_extensions, &main_plugin);
+        assert!(result.iter().all(|set| set.sources.is_empty()));
+        let extension_plugin = "<plugin><groupId>custom</groupId><artifactId>other-extension</artifactId><version>1</version><extensions>true</extensions></plugin>";
+        let result = import("", &format!("{main_plugin}{extension_plugin}"));
+        assert!(result.iter().all(|set| set.sources.is_empty()));
+        let result = import(
+            "<properties><maven.main.skip>true</maven.main.skip></properties>",
+            &main_plugin,
+        );
+        assert!(result.iter().all(|set| set.sources.is_empty()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

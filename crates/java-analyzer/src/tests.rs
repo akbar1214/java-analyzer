@@ -1756,6 +1756,15 @@ fn closed_utf16_maven_entity_resolves_in_mapper() {
 /// `app` 的测试代码用 build-helper-maven-plugin 编译 `old` 的一个测试目录。
 #[test]
 fn classes_borrowed_by_a_maven_module_are_not_reported_missing() {
+    check_borrowed_maven_test_sources(false);
+}
+
+#[test]
+fn classes_borrowed_by_a_maven_module_respect_default_test_execution_filters() {
+    check_borrowed_maven_test_sources(true);
+}
+
+fn check_borrowed_maven_test_sources(execution_filter: bool) {
     let pom = |artifact: &str, body: &str| {
         format!(
             "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId>\
@@ -1776,6 +1785,18 @@ fn classes_borrowed_by_a_maven_module_are_not_reported_missing() {
          <plugin><artifactId>maven-compiler-plugin</artifactId><configuration><testExcludes>\
          <testExclude>skip/**</testExclude></testExcludes></configuration></plugin></plugins></build>",
     );
+    let app = if execution_filter {
+        app.replace(
+            "<configuration><testExcludes>",
+            "<executions><execution><id>default-testCompile</id><configuration><testExcludes>",
+        )
+        .replace(
+            "</testExcludes></configuration>",
+            "</testExcludes></configuration></execution></executions>",
+        )
+    } else {
+        app
+    };
     let use_path = "tools/app/src/test/java/demo/app/UseShared.java";
     let use_shared = "package demo.app;\nimport demo.shared.Shared;\nimport demo.shared.Gone;\n\
         import demo.shared.skip.Skipped;\nimport demo.other.Other;\n\
