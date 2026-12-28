@@ -13582,6 +13582,51 @@ class AV2 { @An(new String()) void m() {} }
     }
 
     #[test]
+    fn unchecked_varargs_call_tracks_callee_annotation_edits() {
+        let mut fx = fixture(
+            r#"
+//- /Caller.java
+import java.util.List;
+class Caller { void f(List<String> item) { Callee.f(item); } }
+//- /Callee.java
+import java.util.List;
+class Callee {
+    @SuppressWarnings("unchecked") static void f(List<String>... items) {}
+}
+//- /SafeVarargs.java
+package java.lang;
+public @interface SafeVarargs {}
+"#,
+        );
+        let caller = fx.file_by_path("/Caller.java").source;
+        let callee = fx.file_by_path("/Callee.java").source;
+        let warnings = |fx: &test_fixture::Fixture| {
+            let config = DiagnosticsConfig::default();
+            let diags = diagnostics(&fx.db, caller, &config);
+            assert_eq!(diags, whole_file_diagnostics(&fx.db, caller, &config));
+            diags
+                .iter()
+                .filter(|diag| diag.code == DiagnosticCode::Unchecked)
+                .count()
+        };
+        let original = callee.text(&fx.db).to_string();
+        assert_eq!(warnings(&fx), 1);
+        let safe = original.replace("@SuppressWarnings(\"unchecked\")", "@SafeVarargs");
+        callee.set_text(&mut fx.db).to(safe.clone().into());
+        assert_eq!(warnings(&fx), 0);
+        // Body-only edits leave the declaration annotation and phase unchanged.
+        let edited = safe.replace("items) {}", "items) { int count = items.length; }");
+        callee.set_text(&mut fx.db).to(edited.into());
+        assert_eq!(warnings(&fx), 0);
+        // Same spelling, different annotation identity: the warning must return.
+        let shadow = safe.replace("class Callee {", "class Callee { @interface SafeVarargs {}");
+        callee.set_text(&mut fx.db).to(shadow.into());
+        assert_eq!(warnings(&fx), 1);
+        callee.set_text(&mut fx.db).to(original.into());
+        assert_eq!(warnings(&fx), 1);
+    }
+
+    #[test]
     fn unchecked_varargs_call_array_creation() {
         let diags = check(
             r#"
