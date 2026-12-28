@@ -2443,10 +2443,8 @@ impl<'a> Refactoring<'a> {
                     return Ok(());
                 }
                 let target = self.sema.constructor_ref_target(file, method_ref.syntax());
-                if target == Some(Definition::Method(self.method)) {
-                    if !self.params_unchanged() {
-                        return Err(method_ref_error(db, file, grand.text_range().start()));
-                    }
+                if target == Some(Definition::Method(self.method)) && !self.params_unchanged() {
+                    return Err(method_ref_error(db, file, grand.text_range().start()));
                 }
                 Ok(())
             }
