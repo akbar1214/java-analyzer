@@ -28,10 +28,11 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   with test roots, so a generated class that collides with a handwritten main-source class is not
   reported. Top-level type declarations in compact source files are members of the implicit class
   there and are not lowered, so their duplicates are not reported.
-- **Explicit constructor invocations** outside a constructor body (in a method, initializer block
-  or lambda, including nested classes) are reported, but a call nested inside a statement of a
-  constructor body (`if (cond) this();`, a `switch` expression arm, a field initializer like
-  `Object o = this();`) is not; javac rejects those with a separate diagnostic.
+- **Explicit constructor invocations** must be direct statements of their own constructor body.
+  Misplaced ordinary calls are diagnosed, including calls nested in other statements, initializers,
+  and lambdas. Unqualified invocations with explicit type arguments (`<T>this(...)` and
+  `<T>super(...)`) use the same placement and constructor-resolution checks. Qualified generic
+  invocations such as `outer.<T>super(...)` are not yet handled by this explicit-invocation parser.
 - **Constructor prologue rules** (statements before `super(...)` / `this(...)`, JDK 25) are checked
   only when the explicit invocation is a direct statement of the constructor body. Nested class
   bodies are skipped, an inner-class instantiation that implicitly captures `this` is not
