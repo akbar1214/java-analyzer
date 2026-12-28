@@ -17,7 +17,7 @@ class StaticContextOnly {
 }
 class UnrelatedAssignment {
     final int f;
-    UnrelatedAssignment() { Object a = new Object() { final int f; { f = 1; } }; /*@unrelated_end*/ }
+    UnrelatedAssignment() { Object a = new Object() { final int f; { f = 1; } }; /*@unrelated_end*/}
 }
 class LambdaUnrelatedAssignment {
     final int f;
