@@ -7412,6 +7412,50 @@ class Main {
         assert!(diags.is_empty(), "{diags:?}");
     }
 
+    #[test]
+    fn generated_main_does_not_see_ordinary_test_sources() {
+        let mut fx = fixture(
+            r#"
+//- /app/src/main/java/demo/Main.java
+package demo;
+class Main { GeneratedMain g; }
+//- /app/src/test/java/demo/TestOnly.java
+package demo;
+class TestOnly { GeneratedMain g; }
+//- /app/target/generated-sources/annotations/demo/GeneratedMain.java
+package demo;
+class GeneratedMain { TestOnly test; }
+"#,
+        );
+        assign_source_roots(
+            &mut fx,
+            &[
+                ("/app/src/main/java", SourceRootKind::Main),
+                ("/app/src/test/java", SourceRootKind::Test),
+                (
+                    "/app/target/generated-sources/annotations",
+                    SourceRootKind::Generated,
+                ),
+            ],
+        );
+        for (path, expected) in [
+            ("/app/src/main/java/demo/Main.java", 0),
+            ("/app/src/test/java/demo/TestOnly.java", 0),
+            (
+                "/app/target/generated-sources/annotations/demo/GeneratedMain.java",
+                1,
+            ),
+        ] {
+            let file = fx.file_by_path(path).source;
+            let diags = diagnostics(&fx.db, file, &DiagnosticsConfig::default());
+            let unresolved = diags
+                .iter()
+                .filter(|d| d.code == DiagnosticCode::UnresolvedType)
+                .count();
+            assert_eq!(unresolved, expected, "{path}: {diags:?}");
+        }
+    }
+
     /// #706：Lombok 往手写的构建器类里补存放设置项的字段。构建器实例方法里不加限定的 `label`
     /// 是构建器自己的可变字段，不是外层类的 final 实例字段（不是 static-context，也不是给 final 赋值）。
     #[test]

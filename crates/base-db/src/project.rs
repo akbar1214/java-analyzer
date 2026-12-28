@@ -21,6 +21,16 @@ pub enum SourceRootKind {
     Generated,
 }
 
+impl SourceRootKind {
+    pub fn is_test(self) -> bool {
+        self == Self::Test
+    }
+
+    pub fn is_generated(self) -> bool {
+        self == Self::Generated
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SourceRoot {
     pub path: PathBuf,

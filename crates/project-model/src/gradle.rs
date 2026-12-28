@@ -2579,6 +2579,61 @@ mkdir -p "$out" && echo '{"path":":"}' > "$out/root.json"
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    #[test]
+    fn generated_roots_preserve_gradle_source_set_scope() {
+        let root = temp_dir("generated-scope");
+        let [main, test, main_gen, test_gen, main_task, test_task, test_ap] = [
+            "src/main/java",
+            "src/test/java",
+            "build/generated/main",
+            "build/generated/test",
+            "build/task/main",
+            "build/task/test",
+            "build/generated/sources/annotationProcessor/java/test",
+        ]
+        .map(|name| {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        });
+        let model = serde_json::json!([
+            {"name": "app", "dir": root, "buildDir": root.join("build"), "sourceSets": [
+                {"name": "main", "srcDirs": [main, main_gen], "compiledDirs": [
+                    {"path": main, "filters": []}, {"path": main_gen, "filters": []}, {"path": main_task, "filters": []}]},
+                {"name": "test", "srcDirs": [test, test_gen], "compiledDirs": [
+                    {"path": test, "filters": []}, {"path": test_gen, "filters": []}, {"path": test_task, "filters": []} ]}
+            ]}
+        ]);
+        let import = convert(serde_json::from_value(model).unwrap());
+        let roots = &import.modules[0].source_roots;
+        for (path, generated, is_test) in [
+            (&main, false, false),
+            (&test, false, true),
+            (&main_gen, true, false),
+            (&test_gen, true, true),
+            (&test_ap, true, true),
+        ] {
+            let kind = roots.iter().find(|r| &r.path == path).unwrap().kind;
+            assert_eq!(
+                (kind.is_generated(), kind.is_test()),
+                (generated, is_test),
+                "{path:?}"
+            );
+        }
+        for (path, is_test) in [(&main_task, false), (&test_task, true)] {
+            let kind = import
+                .task_roots
+                .iter()
+                .find(|(_, r)| &r.path == path)
+                .unwrap()
+                .1
+                .kind;
+            assert!(kind.is_generated());
+            assert_eq!(kind.is_test(), is_test, "{path:?}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     /// 编译的目录连同过滤器进入模型；类路径上既不是 jar 也不是输出目录的目录也记下来
     #[test]
     fn compilations_keep_filters_and_class_directories() {

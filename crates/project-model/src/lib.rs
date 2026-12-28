@@ -3660,9 +3660,25 @@ mod tests {
         assert_eq!(graph.modules.len(), 2);
         assert_eq!(graph.modules[0].language_level, Some(17));
         assert_eq!(graph.libraries.len(), 1);
-        let roots = graph.modules[0].source_roots.iter();
-        let generated = roots.filter(|root| root.kind == SourceRootKind::Generated);
-        assert_eq!(generated.count(), 2);
+        let roots = &graph.modules[0].source_roots;
+        let generated: Vec<_> = roots
+            .iter()
+            .filter(|root| root.kind.is_generated())
+            .collect();
+        assert_eq!(generated.len(), 2);
+        let main = generated
+            .iter()
+            .find(|root| root.path.ends_with("target/generated-sources/annotations"))
+            .unwrap();
+        let test = generated
+            .iter()
+            .find(|root| {
+                root.path
+                    .ends_with("target/generated-test-sources/test-annotations")
+            })
+            .unwrap();
+        assert!(!main.kind.is_test());
+        assert!(test.kind.is_test());
         assert!(load(&["shared", "target", "shared/lib", "src"]) == graph);
         let _ = std::fs::remove_dir_all(&dir);
     }
