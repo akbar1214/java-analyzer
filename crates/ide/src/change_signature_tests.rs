@@ -1076,3 +1076,27 @@ class Main {
     };
     assert!(dialog_edit(&fx, &mut request).is_err());
 }
+
+#[test]
+fn dialog_checked_throws_additions_find_unicode_escaped_callers() {
+    for (throws, allowed) in [("", false), ("throws Exception", true)] {
+        let fx = fixture(&format!(
+            r#"
+//- /Target.java
+class Target {{ static void tar$0get() {{}} }}
+//- /Caller.java
+class Caller {{ static void caller() {throws} {{ Target.tar\u0067et(); }} }}
+"#
+        ));
+        let mut request = crate::ChangeSignatureRequest {
+            is_constructor: false,
+            modifier: "".into(),
+            return_type: "void".into(),
+            method_name: "target".into(),
+            parameters: Vec::new(),
+            exceptions: vec!["java.io.IOException".into()],
+        };
+        let actual = dialog_edit(&fx, &mut request);
+        assert_eq!(actual.is_ok(), allowed, "{actual:?}");
+    }
+}
