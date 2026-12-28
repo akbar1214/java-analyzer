@@ -12,7 +12,7 @@ use syntax::{
 
 use super::{Assist, AssistCtx, AssistKind};
 use crate::{
-    move_class::valid_package,
+    move_class::{move_to_package_checked, valid_package},
     move_refactoring::{package_dir, package_rename},
     rename::SourceChange,
 };
@@ -156,7 +156,7 @@ pub(super) fn add_package_declaration(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>
     let Some(cu) = ast::CompilationUnit::cast(ctx.root.clone()) else {
         return;
     };
-    if cu.package().is_some() || cu.module().is_some() {
+    if cu.package().is_some() || cu.module().is_some() || hir::is_compact_source(&cu) {
         return;
     }
     let Some((_, relative)) = base_db::source_root_package_dir(ctx.db, ctx.file) else {
@@ -182,13 +182,80 @@ pub(super) fn add_package_declaration(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>
     if ctx.range.start() > offset {
         return;
     }
-    out.push(ctx.assist(
-        "add_package",
-        base_db::tr!(
-            "添加包声明 `{package}`",
-            "Add package declaration `{package}`"
-        ),
-        AssistKind::QuickFix,
-        vec![TextEdit::insert(offset, format!("package {package};\n\n"))],
-    ));
+    let label = base_db::tr!(
+        "添加包声明 `{package}`",
+        "Add package declaration `{package}`"
+    );
+    let declaration = format!("package {package};\n\n");
+    if cu.type_decls().next().is_none() {
+        // Empty files have no Java types or clients to update.
+        out.push(ctx.assist(
+            "add_package",
+            label,
+            AssistKind::QuickFix,
+            vec![TextEdit::insert(offset, declaration)],
+        ));
+        return;
+    }
+    if let Some(change) = checked_add_package(ctx, &cu, &package, offset, &declaration) {
+        out.push(Assist {
+            id: "add_package",
+            label,
+            kind: AssistKind::QuickFix,
+            change,
+        });
+    }
+}
+
+/// Adding a package is a change of type identity, not just a text insertion.
+/// Use checked Move to update known clients but preserve this assist's insertion
+/// point after the source header/BOM.
+fn checked_add_package(
+    ctx: &AssistCtx<'_>,
+    cu: &ast::CompilationUnit,
+    package: &str,
+    offset: TextSize,
+    declaration: &str,
+) -> Option<SourceChange> {
+    let prefix = package.replace('.', "/");
+    if cu.type_decls().filter_map(|decl| decl.name()).any(|name| {
+        let binary = format!("{prefix}/{}", name.text());
+        hir::lookup_class_from(ctx.db, Some(ctx.file), &binary).is_some()
+    }) {
+        return None;
+    }
+    // Public types in the unnamed package are not accessible from a named
+    // package either. Reject known dependencies on types left behind, even
+    // when those types and their referenced members are public.
+    for name in cu.syntax().descendants().filter_map(ast::NameRef::cast) {
+        let owner = match ctx.sema.classify_name_ref(ctx.file, &name) {
+            Some(hir::Definition::Class(class)) => class,
+            Some(hir::Definition::Field(field)) => field.class,
+            Some(hir::Definition::Method(method)) => method.class,
+            _ => continue,
+        };
+        if hir::class_data(ctx.db, owner).is_some_and(|data| data.package().is_empty())
+            && hir::class_decl_file(ctx.db, owner) != Some(ctx.file)
+        {
+            return None;
+        }
+    }
+    let mut change = move_to_package_checked(ctx.db, ctx.file_id, package).ok()?;
+    if change
+        .edits
+        .iter()
+        .any(|(file, _)| !ctx.window.has_file(ctx.db, *file))
+    {
+        return None;
+    }
+    let (_, edits) = change
+        .edits
+        .iter_mut()
+        .find(|(file, _)| *file == ctx.file_id)?;
+    let insert = edits.iter_mut().find(|edit| {
+        edit.range == TextRange::empty(TextSize::from(0)) && edit.new_text == declaration
+    })?;
+    insert.range = TextRange::empty(offset);
+    edits.sort_by_key(|edit| (edit.range.start(), edit.range.end()));
+    Some(change)
 }
