@@ -28,7 +28,9 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   with test roots, so a generated class that collides with a handwritten main-source class is not
   reported. Top-level type declarations in compact source files are checked for duplicate member
   names within their implicit class, as are conflicts with explicit enclosing type declarations.
-  Conflicts with the implicit class's implementation-derived name are not checked.
+  At supported language levels, for a syntactically complete compact source file without a
+  package or module declaration, conflicts with the analyzer's actual implicit class name
+  (the filename-derived name) are checked too. Incomplete compact source syntax retains conservative recovery.
 - **Explicit constructor invocations** outside a constructor body (in a method, initializer block
   or lambda, including nested classes) are reported, but a call nested inside a statement of a
   constructor body (`if (cond) this();`, a `switch` expression arm, a field initializer like
