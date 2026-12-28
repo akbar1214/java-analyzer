@@ -5949,6 +5949,165 @@ public class Main {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+// The explicit debugger console can assign a single value, but watches,
+// hover, and multi-statement fragments retain their previous restrictions.
+#[test]
+fn repl_simple_assignments_follow_jvm_order_and_preserve_readonly_contexts() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("repl-assignment");
+    let source = dir.join("src/demo/Main.java");
+    let text = r#"package demo;
+public class Main {
+    static int field;
+    static final int FIXED = 9;
+    static String trace="";
+    static Main self=new Main();
+    int own;
+    final int immutable=9;
+    static Main receiver(){trace+="L";return self;}
+    static int index(){trace+="I";return 0;}
+    static int rhs(){trace+="R";return 7;}
+    static Object obj(){trace+="O";return new Object();}
+    static void touch(){trace+="T";}
+    public static void main(String[] args){
+        int count=3; byte narrow=0; int[] nums={1}; int[] nil=null; Object[] cov=new String[1];
+        System.out.println("stop"); // breakpoint
+        System.out.println(count+":"+field+":"+self.own+":"+nums[0]+":"+narrow+":"+self.immutable+":"+cov[0]);
+    }
+}
+"#;
+    write(&source, text);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Main","projectRoot":dir,"classPaths":[out],"javaExec":java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source},"breakpoints":[{"line":line_of(text,"// breakpoint")}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    let repl = |c: &mut Client, expression: &str| {
+        c.response(
+            "evaluate",
+            json!({"expression":expression,"frameId":frame,"context":"repl"}),
+        )
+    };
+    let ok = |c: &mut Client, expression: &str, expected: &str| {
+        let response = repl(c, expression);
+        assert_eq!(response["success"], json!(true), "{expression}: {response}");
+        assert_eq!(
+            response["body"]["result"],
+            json!(expected),
+            "{expression}: {response}"
+        );
+    };
+    let err = |c: &mut Client, expression: &str, expected: &str| {
+        let response = repl(c, expression);
+        assert_eq!(
+            response["success"],
+            json!(false),
+            "{expression}: {response}"
+        );
+        assert!(
+            response["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(expected),
+            "{expression}: {response}"
+        );
+    };
+    ok(&mut client, "count = 5", "5");
+    ok(&mut client, "((count = 6))", "6");
+    ok(&mut client, "count = 5;", "5");
+    ok(&mut client, "Main.field = 4", "4");
+    ok(&mut client, "receiver().own = rhs()", "7");
+    assert_eq!(client.evaluate(frame, "trace"), "\"LR\"");
+    ok(&mut client, "trace = \"\"", "\"\"");
+    ok(&mut client, "nums[index()] = rhs()", "7");
+    assert_eq!(client.evaluate(frame, "trace"), "\"IR\"");
+    ok(&mut client, "trace = \"\"", "\"\"");
+    err(&mut client, "nil[index()] = rhs()", "NullPointerException");
+    assert_eq!(client.evaluate(frame, "trace"), "\"IR\"");
+    ok(&mut client, "trace = \"\"", "\"\"");
+    err(
+        &mut client,
+        "nums[9] = rhs()",
+        "ArrayIndexOutOfBoundsException",
+    );
+    assert_eq!(client.evaluate(frame, "trace"), "\"R\"");
+    ok(&mut client, "trace = \"\"", "\"\"");
+    err(&mut client, "cov[index()] = obj()", "ArrayStoreException");
+    assert_eq!(client.evaluate(frame, "trace"), "\"IO\"");
+    assert_eq!(client.evaluate(frame, "cov[0]"), "null");
+    ok(&mut client, "narrow = 1 + 2", "3");
+    for expression in ["narrow = count", "narrow = 128", "field = \"bad\""] {
+        let response = repl(&mut client, expression);
+        assert_eq!(
+            response["success"],
+            json!(false),
+            "{expression}: {response}"
+        );
+    }
+    assert_eq!(client.evaluate(frame, "narrow"), "3");
+    assert_eq!(client.evaluate(frame, "field"), "4");
+    ok(&mut client, "trace = \"\"", "\"\"");
+    err(&mut client, "self.immutable = rhs()", "final field");
+    err(&mut client, "Main.FIXED = rhs()", "final field");
+    assert_eq!(client.evaluate(frame, "trace"), "\"\"");
+    for expression in [
+        "nums[index()] = (count = 99)",
+        "nums[(count = 99)] = rhs()",
+        "receiver().own += rhs()",
+        "receiver().own++",
+        "receiver().own = (new Object() {}).hashCode()",
+        "touch(); field = 9;",
+        "touch(); count = 9;",
+    ] {
+        let response = repl(&mut client, expression);
+        assert_eq!(
+            response["success"],
+            json!(false),
+            "{expression}: {response}"
+        );
+        assert_eq!(
+            client.evaluate(frame, "trace"),
+            "\"\"",
+            "{expression} ran before rejection"
+        );
+        assert_eq!(client.evaluate(frame, "count"), "5");
+        assert_eq!(client.evaluate(frame, "field"), "4");
+    }
+    for context in ["watch", "hover", "clipboard"] {
+        let response = client.response(
+            "evaluate",
+            json!({"expression":"nums[index()] = rhs()","frameId":frame,"context":context}),
+        );
+        assert_eq!(response["success"], json!(false), "{context}: {response}");
+        assert_eq!(client.evaluate(frame, "trace"), "\"\"");
+    }
+    let response = client.response(
+        "evaluate",
+        json!({"expression":"count = 6","frameId":frame}),
+    );
+    assert_eq!(response["success"], json!(false));
+    assert_eq!(client.evaluate(frame, "count"), "5");
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_event("terminated");
+    assert!(
+        client.output.contains("5:4:7:7:3:9:null"),
+        "{}",
+        client.output
+    );
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn logpoint_assignments_follow_java_rules() {
     let jdk = require_jdk!();
