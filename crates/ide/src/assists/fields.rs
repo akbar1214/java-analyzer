@@ -1,6 +1,6 @@
 //! 和字段有关的重构：内联常量、把表达式提取成字段。
 
-use hir::{class_data, Definition, Ty};
+use hir::{class_data, Definition, Ty, TypeRef};
 use ide_db::{search::find_references, TextEdit};
 use syntax::{
     ast::{self, AstNode},
@@ -126,6 +126,31 @@ pub(super) fn inline_constant(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         .map(|r| r.text().to_string())
         .collect();
     let init_text = init.syntax().text().to_string();
+    // A primitive constant's initializer may have undergone assignment
+    // conversion (e.g. long VALUE = 1, char VALUE = 65). Keep the declared
+    // type and rounded/narrowed value when substituting it at another use.
+    let converted_init = if let TypeRef::Primitive(declared) = &field_data.ty {
+        match ctx.sema.type_of_expr(decl_file, &init) {
+            Some(Ty::Primitive(actual)) if actual == *declared => None,
+            Some(Ty::Primitive(actual))
+                if declared.is_numeric()
+                    && actual.is_numeric()
+                    && hir::field_constant(db, field).is_some() =>
+            {
+                let operand = if is_atomic(&init) {
+                    init_text.clone()
+                } else {
+                    format!("({init_text})")
+                };
+                Some(format!("({}) {operand}", declared.name()))
+            }
+            // Do not guess an assignment conversion from an unknown or
+            // runtime-evaluated initializer.
+            _ => return,
+        }
+    } else {
+        None
+    };
     let references = find_references(db, &Definition::Field(field));
     let decl_text: &str = decl_file.text(db);
     let mut edits: Vec<(FileId, TextEdit)> = vec![(
@@ -212,7 +237,13 @@ pub(super) fn inline_constant(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             }
             _ => false,
         };
-        let replacement = if is_atomic(&init) || safe_context || binds_tighter {
+        let replacement = if let Some(converted) = &converted_init {
+            if safe_context {
+                converted.clone()
+            } else {
+                format!("({converted})")
+            }
+        } else if is_atomic(&init) || safe_context || binds_tighter {
             init_text.clone()
         } else {
             format!("({init_text})")
