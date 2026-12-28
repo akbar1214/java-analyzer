@@ -2313,9 +2313,8 @@ class Main {
     fn explicit_nonnull_reference_field_writes() {
         let diags = nullness(
             r#"
-import java.lang.annotation.*;
-@Target(ElementType.TYPE_USE) @interface NonNull {}
-@Target(ElementType.TYPE_USE) @interface Nullable {}
+//- /FieldContracts.java
+import org.jspecify.annotations.*;
 class FieldContracts {
     @NonNull String init = null;
     @NonNull String required = "";
@@ -2345,6 +2344,14 @@ class FieldContracts {
         required += p;
     }
 }
+//- /org/jspecify/annotations/NonNull.java
+package org.jspecify.annotations;
+import java.lang.annotation.*;
+@Target(ElementType.TYPE_USE) public @interface NonNull {}
+//- /org/jspecify/annotations/Nullable.java
+package org.jspecify.annotations;
+import java.lang.annotation.*;
+@Target(ElementType.TYPE_USE) public @interface Nullable {}
 "#,
         );
         assert_eq!(
@@ -2362,6 +2369,78 @@ class FieldContracts {
             .map(|text| (DiagnosticCode::NullabilityViolation, text.to_string())),
             "{diags:?}"
         );
+    }
+
+    #[test]
+    fn field_writes_require_proven_annotation_identity_and_nullable_source() {
+        let diags = nullness(
+            r#"
+//- /Controls.java
+import javax.annotation.Nonnull;
+import javax.annotation.meta.When;
+import org.jetbrains.annotations.NotNull;
+class Controls {
+    @interface NonNull {}
+    @interface Nullable {}
+    @NonNull String fake = null;
+    @Nonnull(when=When.MAYBE) String maybe = null;
+    @Nonnull(when=When.NEVER) String never = null;
+    @Nonnull(when=When.UNKNOWN) String unknown = null;
+    @Nonnull String jsr = null;
+    @org.jspecify.annotations.NonNull String proven = "";
+    @NotNull String jetbrains = null;
+    @org.jspecify.annotations.NonNull @org.jspecify.annotations.Nullable String conflict = null;
+    @Nullable String fakeSource() { return null; }
+    void test(@Nullable String fakeParam, @org.jspecify.annotations.Nullable String realParam) {
+        fake = null;
+        maybe = null;
+        proven = fakeParam;
+        proven = fakeSource();
+        proven = realParam;
+        String alias = realParam;
+        proven = alias;
+        String definitelyNull = null;
+        proven = definitelyNull;
+        if (realParam != null) proven = realParam;
+    }
+}
+//- /org/jspecify/annotations/NonNull.java
+package org.jspecify.annotations;
+import java.lang.annotation.*;
+@Target(ElementType.TYPE_USE) public @interface NonNull {}
+//- /org/jspecify/annotations/Nullable.java
+package org.jspecify.annotations;
+import java.lang.annotation.*;
+@Target(ElementType.TYPE_USE) public @interface Nullable {}
+//- /org/jetbrains/annotations/NotNull.java
+package org.jetbrains.annotations;
+import java.lang.annotation.*;
+@Target(ElementType.FIELD) public @interface NotNull {}
+//- /javax/annotation/Nonnull.java
+package javax.annotation;
+import java.lang.annotation.*;
+import javax.annotation.meta.When;
+@Target(ElementType.FIELD) public @interface Nonnull { When when() default When.ALWAYS; }
+//- /javax/annotation/meta/When.java
+package javax.annotation.meta;
+public enum When { ALWAYS, UNKNOWN, MAYBE, NEVER }
+"#,
+        );
+        assert_eq!(
+            diags,
+            ["null", "realParam", "definitelyNull"]
+                .map(|s| (DiagnosticCode::NullabilityViolation, s.into())),
+            "{diags:?}"
+        );
+        let diags = nullness(
+            r#"
+class Missing {
+    @NonNull String unresolved = null;
+    void test() { unresolved = null; }
+}
+"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
     }
 
     #[test]
