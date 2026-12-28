@@ -6,14 +6,15 @@
 //! This module deliberately keeps graph selection independent of filesystem
 //! resolution and of the importer's missing-artifact accounting.
 
-use std::{cmp::Ordering, collections::VecDeque, sync::Arc};
+use std::{cmp::Ordering, collections::VecDeque, path::PathBuf, sync::Arc};
 
 use base_db::Scope;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
-    artifact_extension, combine_scope, compare_versions, in_range, maven_scope_rank, parse_range,
-    Coord, RangeBound, RawDep,
+    artifact_extension, artifact_suffix, combine_scope, compare_versions, in_range, interpolate,
+    is_excluded, maven_scope_rank, parse_range, parse_scope, Coord, Effective, PomRole, RangeBound,
+    RawDep, ResolvedDep, Resolver,
 };
 
 const MAX_OCCURRENCES: usize = 16_384;
@@ -294,6 +295,389 @@ impl<T> Graph<T> {
             // Different dependency paths: nearest first, then the first declaration.
             (candidate.path.len(), &candidate.path) < (winner.path.len(), &winner.path)
         }
+    }
+}
+
+// Collection stage. Keep its resolver state isolated: reading speculative
+// descriptors is not permission to download a losing jar or emit its missing
+// diagnostics. Only a complete, bounded graph can replace the streaming result.
+const MAX_VERSIONS: usize = 128;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum GraphError {
+    Incomplete,
+    Unsupported,
+    Selection(SelectError),
+}
+
+impl From<SelectError> for GraphError {
+    fn from(error: SelectError) -> Self {
+        Self::Selection(error)
+    }
+}
+
+enum Origin {
+    Repository {
+        jar: PathBuf,
+        sources: Option<PathBuf>,
+    },
+    Reactor {
+        pom: PathBuf,
+        test_jar: bool,
+    },
+}
+
+struct Edge {
+    dep: RawDep,
+    spec: String,
+    scope: EdgeScope,
+    exclusions: Vec<Coord>,
+}
+
+/// Successful planning is side-effect free for the caller. Only selected
+/// repository artifacts add coordinate facts; failed speculative collection
+/// must leave the original importer's facts untouched.
+pub(super) struct Resolution {
+    pub(super) dependencies: Vec<ResolvedDep>,
+    pub(super) repository_modules: FxHashSet<Coord>,
+}
+
+pub(super) fn collect_and_select(
+    resolver: &Resolver<'_>,
+    root: &Effective,
+) -> Result<Resolution, GraphError> {
+    let mut collector = Collector {
+        resolver: scratch_resolver(resolver),
+        root,
+        graph: Graph::new(),
+        active: Vec::new(),
+    };
+    for (position, dep) in root.deps.iter().enumerate() {
+        let edge = direct_edge(root, dep)?;
+        collector.collect(None, position, &edge)?;
+    }
+    if !collector.resolver.missing.is_empty() || !collector.resolver.other_parents.is_empty() {
+        return Err(GraphError::Incomplete);
+    }
+    // Existing parent/BOM discovery records repository facts while reading
+    // descriptors. Until those facts are journaled per selected occurrence,
+    // decline such graphs instead of leaking facts from discarded candidates.
+    if !collector.resolver.repository_modules.is_empty() {
+        return Err(GraphError::Unsupported);
+    }
+    let selected = collector.graph.select()?;
+    let mut repository_modules = FxHashSet::default();
+    let mut dependencies = Vec::with_capacity(selected.len());
+    for selected in selected {
+        let node = &collector.graph.nodes[selected.node];
+        let dep = match &node.payload {
+            Origin::Repository { jar, sources } => {
+                repository_modules.insert(node.key.coord.clone());
+                ResolvedDep::Library {
+                    name: format!(
+                        "{}:{}:{}",
+                        node.key.coord.group, node.key.coord.artifact, node.version
+                    ),
+                    jar: jar.clone(),
+                    sources: sources.clone(),
+                    scope: selected.scope,
+                }
+            }
+            Origin::Reactor { pom, test_jar } => ResolvedDep::Module {
+                pom: pom.clone(),
+                scope: selected.scope,
+                test_jar: *test_jar,
+            },
+        };
+        dependencies.push(dep);
+    }
+    Ok(Resolution {
+        dependencies,
+        repository_modules,
+    })
+}
+
+fn scratch_resolver<'a>(source: &Resolver<'a>) -> Resolver<'a> {
+    Resolver {
+        repo: source.repo.clone(),
+        other_parent: source.other_parent,
+        reactor: source.reactor.clone(),
+        cache: FxHashMap::default(),
+        variants: FxHashMap::default(),
+        modules: FxHashMap::default(),
+        ancestors: FxHashMap::default(),
+        messages: Vec::new(),
+        missing: FxHashSet::default(),
+        missing_names: Vec::new(),
+        missing_hits: 0,
+        repository_modules: FxHashSet::default(),
+        other_parents: FxHashSet::default(),
+        missing_direct: Vec::new(),
+        missing_bom: false,
+        relocations: FxHashMap::default(),
+        imported_managed: FxHashMap::default(),
+    }
+}
+
+fn checked_scope(raw: Option<&str>) -> Result<Scope, GraphError> {
+    if raw.is_some_and(|scope| !matches!(scope, "" | "compile" | "runtime" | "provided" | "test")) {
+        return Err(GraphError::Unsupported);
+    }
+    Ok(parse_scope(raw))
+}
+
+fn direct_edge(root: &Effective, dep: &RawDep) -> Result<Edge, GraphError> {
+    let managed = root.managed.get(&dep.managed_key());
+    let spec = dep
+        .version
+        .clone()
+        .or_else(|| managed.and_then(|m| m.version.clone()))
+        .map(|v| interpolate(&v, &root.properties))
+        .ok_or(GraphError::Incomplete)?;
+    let raw_scope = dep
+        .scope
+        .as_deref()
+        .or_else(|| managed.and_then(|m| m.scope.as_deref()));
+    let scope = checked_scope(raw_scope)?;
+    let mut exclusions = dep.exclusions.clone();
+    if let Some(managed) = managed {
+        exclusions.extend(managed.exclusions.iter().cloned());
+    }
+    Ok(Edge {
+        dep: dep.clone(),
+        spec,
+        scope: EdgeScope::Direct(scope),
+        exclusions,
+    })
+}
+
+fn child_edge(
+    root: &Effective,
+    descriptor: &Effective,
+    parent: &Edge,
+    dep: &RawDep,
+) -> Result<Option<Edge>, GraphError> {
+    if dep.optional.as_deref().map(str::trim) == Some("true")
+        || is_excluded(&parent.exclusions, &dep.coord())
+    {
+        return Ok(None);
+    }
+    let key = dep.managed_key();
+    let own_managed = descriptor.managed.get(&key);
+    let root_managed = root.managed.get(&key);
+    let raw_scope = dep
+        .scope
+        .as_deref()
+        .or_else(|| own_managed.and_then(|m| m.scope.as_deref()));
+    let declared = checked_scope(raw_scope)?;
+    // Scope pruning is independent of the parent scope: a child's own test
+    // or provided edge is excluded even if root management later widens it.
+    if combine_scope(Scope::Compile, declared).is_none() {
+        return Ok(None);
+    }
+    let managed = root_managed
+        .and_then(|m| m.scope.as_deref())
+        .map(|scope| checked_scope(Some(scope)))
+        .transpose()?;
+    let spec = root_managed
+        .and_then(|m| m.version.clone())
+        .map(|v| interpolate(&v, &root.properties))
+        .or_else(|| dep.version.clone())
+        .or_else(|| own_managed.and_then(|m| m.version.clone()))
+        .map(|v| interpolate(&v, &descriptor.properties))
+        .ok_or(GraphError::Incomplete)?;
+    let mut exclusions = parent.exclusions.clone();
+    exclusions.extend(dep.exclusions.iter().cloned());
+    if let Some(managed) = own_managed {
+        exclusions.extend(managed.exclusions.iter().cloned());
+    }
+    if let Some(managed) = root_managed {
+        exclusions.extend(managed.exclusions.iter().cloned());
+    }
+    Ok(Some(Edge {
+        dep: dep.clone(),
+        spec,
+        scope: EdgeScope::Transitive { declared, managed },
+        exclusions,
+    }))
+}
+
+struct Collector<'r, 's> {
+    resolver: Resolver<'r>,
+    root: &'s Effective,
+    graph: Graph<Origin>,
+    active: Vec<(ConflictKey, String)>,
+}
+
+impl Collector<'_, '_> {
+    fn collect(
+        &mut self,
+        parent: Option<NodeId>,
+        position: usize,
+        edge: &Edge,
+    ) -> Result<(), GraphError> {
+        let dep = &edge.dep;
+        let kind = dep.kind.as_deref().unwrap_or("jar");
+        // The first graph collector handles ordinary JARs and classified/test
+        // JARs. Relocation, systemPath and non-classpath handlers fall back to
+        // the existing resolver until their occurrence semantics are covered.
+        if !matches!(kind, "jar" | "test-jar")
+            || dep.system_path.is_some()
+            || dep.group.is_empty()
+            || dep.artifact.is_empty()
+            || dep.group.contains("${")
+            || dep.artifact.contains("${")
+        {
+            return Err(GraphError::Unsupported);
+        }
+        if edge.spec.is_empty() || edge.spec.contains("${") {
+            return Err(GraphError::Incomplete);
+        }
+        let requirement = Requirement::of(&edge.spec);
+        if matches!(requirement, Requirement::Soft) && edge.spec.trim().starts_with(['[', '(']) {
+            return Err(GraphError::Unsupported);
+        }
+        let coord = dep.coord();
+        let key = ConflictKey::new(dep, coord.clone());
+        let suffix = artifact_suffix(dep);
+        let versions = self.versions(&coord, &edge.spec, &requirement, &suffix)?;
+        for version in versions {
+            if self
+                .active
+                .iter()
+                .any(|(active, v)| active == &key && v == &version)
+            {
+                return Err(GraphError::Selection(SelectError::Cycle));
+            }
+            let (origin, descriptor) = self.artifact(dep, &coord, &version, &suffix)?;
+            let id = self.graph.push(
+                parent,
+                position,
+                Candidate {
+                    key: key.clone(),
+                    version: version.clone(),
+                    requirement: requirement.clone(),
+                    scope: edge.scope,
+                    payload: origin,
+                },
+            )?;
+            self.active.push((key.clone(), version));
+            for (child_position, child) in descriptor.deps.iter().enumerate() {
+                if let Some(child) = child_edge(self.root, &descriptor, edge, child)? {
+                    self.collect(Some(id), child_position, &child)?;
+                }
+            }
+            self.active.pop();
+        }
+        Ok(())
+    }
+
+    fn versions(
+        &self,
+        coord: &Coord,
+        spec: &str,
+        requirement: &Requirement,
+        suffix: &str,
+    ) -> Result<Vec<String>, GraphError> {
+        let Requirement::Hard { bounds, .. } = requirement else {
+            return Ok(vec![self.resolver.resolve_version(
+                &coord.group,
+                &coord.artifact,
+                spec,
+                suffix,
+            )]);
+        };
+        if let [(Some((lower, true)), Some((upper, true)))] = bounds.as_ref() {
+            if lower == upper {
+                return Ok(vec![lower.clone()]);
+            }
+        }
+        // Local-only selection preserves all known candidate versions. The
+        // presence of only a POM (or only a jar) is not proof that candidate
+        // can be collected completely: defer instead of selecting around it.
+        // Empty failed-download directories are not candidate versions.
+        let mut versions = Vec::new();
+        for version in self.resolver.local_versions(&coord.group, &coord.artifact) {
+            if !requirement.accepts(&version) {
+                continue;
+            }
+            let dir = self
+                .resolver
+                .artifact_dir(&coord.group, &coord.artifact, &version);
+            let jar = dir.join(format!("{}-{version}{suffix}", coord.artifact));
+            let pom = self
+                .resolver
+                .repo_pom(&coord.group, &coord.artifact, &version);
+            if jar.is_file() || pom.is_file() {
+                versions.push(version);
+            }
+        }
+        versions.extend(
+            self.resolver
+                .reactor_versions(coord)
+                .filter(|version| requirement.accepts(version))
+                .map(str::to_owned),
+        );
+        versions.sort_by(|a, b| compare_versions(a, b).then_with(|| a.cmp(b)));
+        versions.dedup();
+        if versions.len() > MAX_VERSIONS {
+            return Err(GraphError::Selection(SelectError::Limit));
+        }
+        if versions.is_empty() {
+            return Err(GraphError::Incomplete);
+        }
+        Ok(versions)
+    }
+
+    fn artifact(
+        &mut self,
+        dep: &RawDep,
+        coord: &Coord,
+        version: &str,
+        suffix: &str,
+    ) -> Result<(Origin, Arc<Effective>), GraphError> {
+        let (pom, origin, role) =
+            if let Some(pom) = self.resolver.reactor_pom(coord, version).cloned() {
+                let test_jar = dep.kind.as_deref() == Some("test-jar")
+                    || dep.classifier.as_deref() == Some("tests");
+                (
+                    pom.clone(),
+                    Origin::Reactor { pom, test_jar },
+                    PomRole::Module,
+                )
+            } else {
+                let relocated = self.resolver.relocate(coord, version, false);
+                if relocated.0 != *coord || relocated.1 != version {
+                    return Err(GraphError::Unsupported);
+                }
+                let dir = self
+                    .resolver
+                    .artifact_dir(&coord.group, &coord.artifact, version);
+                let jar = dir.join(format!("{}-{version}{suffix}", coord.artifact));
+                let pom = self
+                    .resolver
+                    .repo_pom(&coord.group, &coord.artifact, version);
+                if !jar.is_file() || !pom.is_file() {
+                    return Err(GraphError::Incomplete);
+                }
+                let sources = dir.join(format!("{}-{version}-sources.jar", coord.artifact));
+                (
+                    pom,
+                    Origin::Repository {
+                        jar,
+                        sources: sources.is_file().then_some(sources),
+                    },
+                    PomRole::Descriptor,
+                )
+            };
+        let descriptor = self
+            .resolver
+            .effective_as(&pom, 0, role, role == PomRole::Module)
+            .ok_or(GraphError::Incomplete)?;
+        if descriptor.incomplete || descriptor.invalid || !self.resolver.missing.is_empty() {
+            return Err(GraphError::Incomplete);
+        }
+        Ok((origin, descriptor))
     }
 }
 
