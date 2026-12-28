@@ -2495,7 +2495,10 @@ package p;
 interface InheritedApi<T> { @GetMapping("/sig/add-interface") String inherited(T value); }
 //- /p/OtherBase.java
 package p;
-abstract class OtherBase<T> { public String inherited(T value) { return ""; } }
+abstract class OtherBase<T> {
+    @GetMapping("/unrelated") public String other() { return ""; }
+    public String inherited(T value) { return ""; }
+}
 //- /p/OtherChild.java
 package p;
 @RestController class OtherChild extends OtherBase<Arg> implements InheritedApi<Arg> {}
