@@ -319,8 +319,18 @@ pub(super) fn inline_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let explicit = declared_ast
         .as_ref()
         .is_some_and(|ty| ty.syntax().text() != "var");
-    let constant = hir::strict_expr_constant(ctx.db, &infer, init.syntax()).ok();
-    let nonfinal_constant = constant.is_some()
+    // Most inline uses need no constant evaluation at all.
+    let constant = std::cell::OnceCell::new();
+    let constant_value = || {
+        constant
+            .get_or_init(|| hir::strict_expr_constant(ctx.db, &infer, init.syntax()).ok())
+            .as_ref()
+    };
+    let could_be_nonfinal_constant = (data.ty.is_primitive()
+        || data
+            .ty
+            .as_class()
+            .is_some_and(|class| class.binary_name(ctx.db) == "java/lang/String"))
         && !decl
             .modifier_list()
             .is_some_and(|mods| mods.has(SyntaxKind::FINAL_KW));
@@ -489,7 +499,7 @@ pub(super) fn inline_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         // Substituting a non-final constant initializer can turn a runtime
         // String concatenation into an interned literal, or change a numeric
         // conditional's constant-narrowing and thus its selected overload.
-        if nonfinal_constant {
+        if could_be_nonfinal_constant {
             let changes_constant_semantics = usage
                 .ancestors()
                 .skip(1)
@@ -523,7 +533,7 @@ pub(super) fn inline_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
                         hir::strict_expr_constant(ctx.db, &infer, other.syntax()).is_ok()
                     })
                 });
-            if changes_constant_semantics {
+            if changes_constant_semantics && constant_value().is_some() {
                 return;
             }
         }
@@ -614,7 +624,7 @@ pub(super) fn inline_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
                             | PrimitiveType::Char
                             | PrimitiveType::Int
                     )
-                }) || !inline_variable_narrowing(constant.as_ref(), to)
+                }) || !inline_variable_narrowing(constant_value(), to)
                 {
                     return;
                 }
