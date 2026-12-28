@@ -5847,6 +5847,97 @@ fn logpoint_assignments_all_apply() {
 
 /// 日志断点里的赋值：目标只求值一次、先于右边求值，装箱和常量收窄与 Java 一样，
 /// 同名字段写的是代码里看得见的那个，final 字段不能写。
+// Class preparation for a static assignment is passive. The RHS executes
+// (and converts) before the declaring class is initialized by the write.
+#[test]
+fn logpoint_static_assignment_initializes_declaring_class_after_rhs() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("static-assignment-init-order");
+    let source = dir.join("src/demo/Main.java");
+    let text = r#"package demo;
+public class Main {
+    static String trace="";
+    static int rhs(){trace+="R";return 7;}
+    static int boom(){trace+="B";throw new IllegalStateException();}
+    static int init(String s){trace+=s;return 1;}
+    static int broken(){trace+="X";throw new IllegalStateException();}
+    static class Late { static int value=init("L"); }
+    static class FinalLate { static final int value=init("F"); }
+    static class Never { static int value=init("N"); }
+    static class Broken { static int value=broken(); }
+    static class Base { static int value=init("A"); }
+    static class Sub extends Base { static int other=init("S"); }
+    static class Prepared { static int value=init("P"); }
+    static Sub absent=null;
+    public static void main(String[] args){
+        Prepared.class.getDeclaredFields();
+        Sub.class.getDeclaredFields();
+        trace="";
+        System.out.println("case lazy"); // lazy
+        System.out.println("lazy="+trace+":"+Late.value);
+        trace="";
+        System.out.println("case final"); // final
+        System.out.println("final="+trace);
+        trace="";
+        System.out.println("case failing RHS"); // rhs-boom
+        System.out.println("rhs-boom="+trace);
+        trace="";
+        System.out.println("case initializer failure"); // init-boom
+        System.out.println("init-boom="+trace);
+        trace="";
+        System.out.println("case inherited static"); // inherited
+        System.out.println("inherited="+trace+":"+Base.value);
+        trace="";
+        System.out.println("case previously loaded class"); // prepared
+        System.out.println("prepared="+trace+":"+Prepared.value);
+    }
+}
+"#;
+    write(&source, text);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Main","projectRoot":dir,"classPaths":[out],"javaExec":java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    let cases = [
+        ("// lazy", "{Late.value = rhs()}"),
+        ("// final", "{FinalLate.value = rhs()}"),
+        ("// rhs-boom", "{Never.value = boom()}"),
+        ("// init-boom", "{Broken.value = rhs()}"),
+        ("// inherited", "{absent.value = rhs()}"),
+        ("// prepared", "{Prepared.value = rhs()}"),
+    ];
+    let breakpoints: Vec<_> = cases
+        .into_iter()
+        .map(|(marker, message)| json!({"line":line_of(text,marker),"logMessage":message}))
+        .collect();
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source},"breakpoints":breakpoints}),
+    );
+    client.request("configurationDone", json!({}));
+    client.wait_event("terminated");
+    let output = client.output.replace("\r\n", "\n");
+    for expected in [
+        "lazy=RL:7\n",
+        "final=\n",
+        "rhs-boom=B\n",
+        "init-boom=RX\n",
+        "inherited=RA:7\n",
+        "prepared=RP:7\n",
+        "Cannot assign a value to the final field `value`",
+        "IllegalStateException",
+        "ExceptionInInitializerError",
+    ] {
+        assert!(output.contains(expected), "{expected}: {output}");
+    }
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn logpoint_assignments_follow_java_rules() {
     let jdk = require_jdk!();
