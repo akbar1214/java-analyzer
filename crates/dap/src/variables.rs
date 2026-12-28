@@ -944,10 +944,11 @@ impl Session {
             ))?,
         };
         // 悬停时只读：不调用方法、不新建对象，也不执行代码片段
-        let allow_invoke = args.get("context").and_then(Json::as_str) != Some("hover");
+        let context = args.get("context").and_then(Json::as_str);
+        let allow_invoke = context != Some("hover");
         let mut cx = Cx::new(vm.clone(), frame, allow_invoke);
         let val = if allow_invoke {
-            self.eval_source(&mut cx, expression)?
+            self.eval_source(&mut cx, expression, context == Some("repl"))?
         } else {
             self.eval_text(&mut cx, expression)?
         };

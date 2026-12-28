@@ -177,8 +177,12 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   for jars in a Maven repository or the Gradle cache — parameters show as `arg0`, `arg1`, … and the
   class opens as a decompiled stub; about 0.4% of JDK method bodies cannot be decompiled.
 - **Debugger**: does not build the project; evaluation does not support lambdas or anonymous classes,
-  assigns only to variables declared in the same code fragment, invokes methods only on threads
-  stopped by a breakpoint, step or exception, and aborts calls and code fragments after 5 seconds
+  code fragments assign only to their own local variables. The explicit debug console (`repl`)
+  accepts one simple `=` assignment to a program local, field or array element. It uses debugger
+  write semantics (JDWP does not expose final-local modifiers), rejects final fields, and does not
+  enable compound or nested program assignments, increments, or writes in watches and hover.
+  It invokes methods only on threads stopped by a breakpoint, step or exception, and aborts calls
+  and code fragments after 5 seconds
   (a call stuck in native code or in an empty loop may not be abortable). Hot swap is triggered manually and, as in the JVM, cannot add or
   remove methods and fields. Collections show their fields rather than a logical view; function
   and data breakpoints are not supported. JDWP does not say which event a suspension belongs to:
