@@ -2242,6 +2242,31 @@ class Holder { void m() { @RestController class Local implements a.Shared { publ
     }
 
     #[test]
+    fn ordinary_web_routes_without_related_contracts_do_not_resolve_type_edges() {
+        let fx = test_fixture::fixture(
+            r#"
+//- /p/Ordinary.java
+package p;
+interface Ordinary { String run(); }
+//- /p/Controller.java
+package p;
+@RestController class Controller implements Ordinary {
+    @GetMapping("/ordinary") public String run() { return "ok"; }
+}
+"#,
+        );
+        let (found, executions) =
+            ide_db::record_executions(&fx.db, || super::workspace_endpoints(&fx.db));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].route(), "GET /ordinary");
+        assert_eq!(
+            executions.count("direct_supers_query_tracked"),
+            0,
+            "{executions:?}"
+        );
+    }
+
+    #[test]
     fn same_name_endpoint_import_edits_rebind_without_shape_changes() {
         use base_db::salsa::Setter;
         let mut fx = test_fixture::fixture(
