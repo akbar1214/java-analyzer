@@ -5930,6 +5930,59 @@ fn shared_negation_preserves_nan_in_demorgan_and_simplification() {
 }
 
 #[test]
+fn code_lens_lists_only_declarations_outside_excluded_subtrees() {
+    let fx = fixture(
+        r#"
+abstract class Outer {
+    Outer() {}
+    abstract void implement();
+    Object field = new Object() { void hiddenFieldMethod() {} };
+    Runnable lambda = () -> { class HiddenLambda { void hiddenLambdaMethod() {} } };
+    { class HiddenInit { void hiddenInitMethod() {} } }
+    static { class HiddenStatic { void hiddenStaticMethod() {} } }
+    void body() {
+        class HiddenLocal { void hiddenLocalMethod() {} }
+        Object o = new Object() { void hiddenBodyMethod() {} };
+    }
+    class Member { void memberMethod() {} }
+    interface Contract {
+        void contractMethod();
+        default void defaultMethod() { class HiddenDefault {} }
+        static void staticMethod() {}
+    }
+}
+"#,
+    );
+    let file = fx.file();
+    let lenses = crate::code_lens::code_lenses(&fx.db, file.source);
+    let text = file.source.text(&fx.db);
+    let actual: Vec<_> = lenses
+        .iter()
+        .map(|lens| (&text[lens.range], lens.kind))
+        .collect();
+    use crate::CodeLensKind::{Implementations as I, References as R};
+    assert_eq!(
+        actual,
+        [
+            ("Outer", R),
+            ("Outer", I),
+            ("Outer", R),
+            ("implement", R),
+            ("implement", I),
+            ("body", R),
+            ("Member", R),
+            ("memberMethod", R),
+            ("Contract", R),
+            ("Contract", I),
+            ("contractMethod", R),
+            ("contractMethod", I),
+            ("defaultMethod", R),
+            ("staticMethod", R),
+        ]
+    );
+}
+
+#[test]
 fn code_lens_counts_references_and_implementations() {
     let fx = fixture(
         r#"
