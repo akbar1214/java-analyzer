@@ -1043,6 +1043,122 @@ fn evaluate_error(client: &mut Client, frame: i64, expression: &str) -> String {
     response["message"].as_str().unwrap().to_owned()
 }
 
+/// A superclass field read is based on the frame's lexical class, not
+/// the runtime receiver, and never falls back to subclass-only fields.
+#[test]
+fn evaluate_super_field_reads() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("super-field-reads");
+    let source = dir.join("src/demo/Main.java");
+    let text = r#"package demo;
+interface Marker { int ambiguous = 77; int own = 78; int interfaceOnly = 79; }
+class Grand {
+    public int inherited = 11;
+    public int hidden = 12;
+    public static int stat = 13;
+    public int ambiguous = 14;
+}
+class Base extends Grand implements Marker {
+    public int hidden = 21;
+    int pkg = 22;
+    public static int stat = 23;
+    protected int protectedValue = 24;
+    public int own = 25;
+    private int secret = 26;
+}
+class Child extends Base {
+    public int hidden = 31;
+    public int childOnly = 32;
+    public static int stat = 33;
+    void stop() {
+        System.out.println(super.hidden + ":" + super.inherited + ":" + super.pkg + ":" +
+            super.stat + ":" + super.protectedValue + ":" + super.own + ":" + this.hidden +
+            ":" + Child.super.hidden + ":" + super.interfaceOnly); // instance stop
+    }
+    static void staticStop() { System.out.println("static"); } // static stop
+}
+class Runtime extends Child { public int hidden = 41; public static int stat = 43; }
+public class Main {
+    static int calls;
+    static int touch() { return ++calls; }
+    public static void main(String[] args) { new Runtime().stop(); Child.staticStop(); }
+}
+"#;
+    write(&source, text);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Main", "projectRoot":dir, "classPaths":[out], "javaExec":java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source}, "breakpoints":[
+            {"line":line_of(text,"// instance stop")}, {"line":line_of(text,"// static stop")}
+        ]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, ..) = client.top_frame(thread);
+    for (expr, expected) in [
+        ("super.hidden", "21"),
+        ("super.inherited", "11"),
+        ("super.pkg", "22"),
+        ("super.stat", "23"),
+        ("super.protectedValue", "24"),
+        ("super.own", "25"),
+        ("this.hidden", "31"),
+        ("int a = super.hidden; a + super.inherited", "32"),
+    ] {
+        assert_eq!(client.evaluate(frame, expr), expected, "{expr}");
+    }
+    let hover = client.request(
+        "evaluate",
+        json!({"expression":"super.hidden", "frameId":frame, "context":"hover"}),
+    );
+    assert_eq!(hover["result"], json!("21"));
+    for expr in [
+        "super.childOnly",
+        "super.ambiguous",
+        "super.secret",
+        // Valid Java, but deliberately conservative debugger limitations.
+        "Child.super.hidden",
+        "super.interfaceOnly",
+        // Direct writes still unsupported in expression/fragment contexts.
+        "super.hidden = 99",
+        "super.hidden++",
+        "int a = 0; super.hidden = 99;",
+    ] {
+        assert!(
+            !evaluate_error(&mut client, frame, expr).is_empty(),
+            "{expr}"
+        );
+    }
+    let error = evaluate_error(
+        &mut client,
+        frame,
+        "Main.touch(); int a = Child.super.hidden; a",
+    );
+    assert!(error.contains("super"), "{error}");
+    assert_eq!(client.evaluate(frame, "Main.calls"), "0");
+    assert_eq!(client.evaluate(frame, "super.hidden"), "21");
+    client.request("continue", json!({"threadId":thread}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, ..) = client.top_frame(thread);
+    assert!(evaluate_error(&mut client, frame, "super.hidden").contains("static"));
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_event("terminated");
+    assert!(
+        client.output.contains("21:11:22:23:24:25:31:21:79"),
+        "{}",
+        client.output
+    );
+    client.finish();
+    std::fs::remove_dir_all(dir).ok();
+}
+
 #[test]
 fn evaluate_typed_null_unboxing_preserves_operator_order() {
     let jdk = require_jdk!();
