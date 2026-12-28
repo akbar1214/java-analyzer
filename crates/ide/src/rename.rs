@@ -16,7 +16,7 @@
 mod capture;
 mod overload;
 
-use base_db::Db;
+use base_db::{Db, WindowScope};
 use hir::{
     class_data, method_sig, AccessorKind, BodyId, ClassId, ClassKind, Definition, FieldData,
     FieldId, LocalDef, MethodId, Modifiers, Name, Semantics, Ty,
@@ -414,7 +414,7 @@ pub(crate) fn builder_fields(db: &dyn Db, field: FieldId) -> Vec<(FieldId, Strin
 /// 判断（[`overridden_methods`]）。判断不了的方法（形参类型解析不出来、泛型方法的类型参数
 /// 上界不完全相同）按粗略的覆写链（[`refers_to`] 的判断，[`loose_method_family`]）决定
 /// 要不要算进来。
-pub(crate) fn method_family(db: &dyn Db, method: MethodId) -> Vec<MethodId> {
+pub(crate) fn method_family(db: &dyn Db, window: WindowScope, method: MethodId) -> Vec<MethodId> {
     let is_static = |m: MethodId| hir::method_flags(db, m).is_some_and(|f| f.is_static());
     let Some(name) = Definition::Method(method).name(db) else {
         return vec![method];
@@ -423,7 +423,7 @@ pub(crate) fn method_family(db: &dyn Db, method: MethodId) -> Vec<MethodId> {
     if is_static(method) {
         return vec![method];
     }
-    let loose = loose_method_family(db, method);
+    let loose = loose_method_family(db, window, method);
     // 起点自己就判断不了：完全照粗略的覆写链（[`refers_to`] 的判断）
     if overridden_methods(db, method).undecided {
         return loose;
@@ -443,7 +443,7 @@ pub(crate) fn method_family(db: &dyn Db, method: MethodId) -> Vec<MethodId> {
                 family.push(o.method);
             }
         }
-        for sub in all_subclasses(db, member.class) {
+        for sub in all_subclasses(db, window, member.class) {
             let Some(data) = class_data(db, sub) else {
                 continue;
             };
@@ -471,7 +471,7 @@ pub(crate) fn method_family(db: &dyn Db, method: MethodId) -> Vec<MethodId> {
 
 /// 粗略的覆写链（[`refers_to`] 的判断）：起点、它的父方法，以及这些类的子类里
 /// [`refers_to`] 起点的方法。
-fn loose_method_family(db: &dyn Db, method: MethodId) -> Vec<MethodId> {
+fn loose_method_family(db: &dyn Db, window: WindowScope, method: MethodId) -> Vec<MethodId> {
     let target = Definition::Method(method);
     let Some(name) = target.name(db) else {
         return vec![method];
@@ -483,7 +483,7 @@ fn loose_method_family(db: &dyn Db, method: MethodId) -> Vec<MethodId> {
     let roots: Vec<ClassId> = family.iter().map(|m| m.class).collect();
     let mut seen: FxHashSet<MethodId> = family.iter().copied().collect();
     for root in roots {
-        for sub in all_subclasses(db, root) {
+        for sub in all_subclasses(db, window, root) {
             let Some(data) = class_data(db, sub) else {
                 continue;
             };
@@ -557,6 +557,7 @@ fn overridden_with_name(db: &dyn Db, method: MethodId, name: &Name) -> Vec<Overr
 /// could change dispatch for an existing call that is not part of the rename.
 fn check_new_override_relationships(
     db: &dyn Db,
+    window: WindowScope,
     family: &[MethodId],
     old_name: &Name,
     new_name: &str,
@@ -588,7 +589,7 @@ fn check_new_override_relationships(
         .collect();
     let mut checked_classes = FxHashSet::default();
     for &member in family {
-        for sub in all_subclasses(db, member.class) {
+        for sub in all_subclasses(db, window, member.class) {
             if !checked_classes.insert(sub) {
                 continue;
             }
@@ -807,6 +808,7 @@ fn check_conflicts(db: &dyn Db, def: &Definition, new_name: &str) -> Result<(), 
 
 pub(crate) fn rename(
     db: &dyn Db,
+    window: WindowScope,
     position: FilePosition,
     new_name: &str,
 ) -> Result<SourceChange, String> {
@@ -872,7 +874,7 @@ pub(crate) fn rename(
     let add_references_as =
         |def: &Definition, text: &str, items: &mut Vec<(FileId, TextRange, String)>| {
             items.extend(
-                find_references_with_docs(db, def)
+                find_references_with_docs(db, window, def)
                     .into_iter()
                     .map(|r| (r.file_id, r.range, text.to_owned())),
             );
@@ -887,8 +889,8 @@ pub(crate) fn rename(
     match &def {
         Definition::Method(method) => {
             check_overridden_renameable(db, *method)?;
-            let family = method_family(db, *method);
-            check_new_override_relationships(db, &family, &old_name, new_name)?;
+            let family = method_family(db, window, *method);
+            check_new_override_relationships(db, window, &family, &old_name, new_name)?;
             for member in &family {
                 let member_def = Definition::Method(*member);
                 check_renameable(db, &member_def).map_err(|_| {
@@ -903,9 +905,11 @@ pub(crate) fn rename(
                 }
                 add_declaration(&member_def, &mut items);
             }
-            overload::check(db, &family, new_name)?;
+            overload::check(db, window, &family, new_name)?;
             // 菱形匿名类里的覆写（没有登记成类，覆写链里没有它们）
-            for (file, member) in crate::navigation::diamond_anonymous_overrides(db, &family) {
+            for (file, member) in
+                crate::navigation::diamond_anonymous_overrides(db, window, &family)
+            {
                 items.push((file.file_id(db), member.name_range, new_name.to_owned()));
             }
             // 引用搜索按祖先/子孙关系匹配，兄弟实现之间互不匹配：从族里最上层的方法（族里没有
@@ -919,7 +923,7 @@ pub(crate) fn rename(
                     .any(|o| family.contains(&o.method))
             });
             for root in roots {
-                for r in find_references_with_docs(db, &Definition::Method(*root)) {
+                for r in find_references_with_docs(db, window, &Definition::Method(*root)) {
                     let found = base_db::source_file(db, r.file_id)
                         .and_then(|file| definition_at(db, file, r.range.start()));
                     let outside = found.is_some_and(
@@ -963,7 +967,7 @@ pub(crate) fn rename(
         Definition::Field(field) => {
             add_declaration(&def, &mut items);
             add_references(&def, &mut items);
-            qualified = capture::field_rename(db, *field, &old_name, new_name)?;
+            qualified = capture::field_rename(db, window, *field, &old_name, new_name)?;
             // Lombok 生成的访问器：调用点换成按新字段名生成的访问器名
             if let Some(field_data) =
                 class_data(db, field.class).and_then(|d| d.fields.get(field.idx as usize).cloned())
@@ -1026,7 +1030,7 @@ pub(crate) fn rename(
 
     items.retain(|(file, range, _)| !qualified.iter().any(|(f, r, _)| f == file && r == range));
     items.extend(qualified);
-    let mut label_enums = capture::LabelEnums::default();
+    let mut label_enums = capture::LabelEnums::new(window);
     for (file_id, range, text) in &items {
         if let Some(file) = base_db::source_file(db, *file_id) {
             capture::check_label(db, file, *range, text, &mut label_enums)?;

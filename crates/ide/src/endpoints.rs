@@ -459,7 +459,7 @@ fn type_endpoints(decl: &ast::TypeDecl, file_id: FileId, out: &mut Vec<Endpoint>
     }
 }
 
-/// 契约接口相关的类型：继承关系按简单名记，跨文件在 `contract_endpoints` 里连起来。
+/// 契约接口相关的类型：语法形状用于预筛选，跨文件链接时解析 Java 类型。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Role {
     /// 带 Spring MVC / JAX-RS 映射、没有 `@FeignClient` 的接口
@@ -488,13 +488,22 @@ struct MethodShape {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct SuperName {
+    name: String,
+    /// Only unqualified references without an explicit matching import can
+    /// use the incomplete-model fallback. Never guess a qualified edge.
+    allow_fallback: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct TypeShape {
     name: String,
+    declaration: syntax::SyntaxNodePtr,
     role: Role,
-    /// `extends` 子句里的简单名：类是父类，接口是父接口
-    extends: Vec<String>,
-    /// `implements` 子句里的简单名
-    implements: Vec<String>,
+    /// `extends`：类是父类，接口是父接口
+    extends: Vec<SuperName>,
+    /// `implements` 的接口
+    implements: Vec<SuperName>,
     /// 类型上的 `@RequestMapping` / `@Path`
     prefixes: Option<Vec<String>>,
     methods: Vec<MethodShape>,
@@ -502,8 +511,17 @@ struct TypeShape {
 
 impl TypeShape {
     /// `extends` 和 `implements` 里写到的类型（契约匹配用）。
-    fn supers(&self) -> impl Iterator<Item = &String> {
+    fn supers(&self) -> impl Iterator<Item = &SuperName> {
         self.extends.iter().chain(&self.implements)
+    }
+
+    fn contract_links(&self) -> impl Iterator<Item = &SuperName> {
+        let extends = if self.is_class() {
+            &[][..]
+        } else {
+            &self.extends[..]
+        };
+        extends.iter().chain(&self.implements)
     }
 
     fn is_class(&self) -> bool {
@@ -511,7 +529,7 @@ impl TypeShape {
     }
 }
 
-fn type_shape(decl: &ast::TypeDecl) -> Option<TypeShape> {
+fn type_shape(decl: &ast::TypeDecl, explicit_imports: &FxHashSet<SmolStr>) -> Option<TypeShape> {
     let class_annotations = annotations(decl.syntax());
     let find = |wanted: &str| {
         class_annotations
@@ -532,7 +550,14 @@ fn type_shape(decl: &ast::TypeDecl) -> Option<TypeShape> {
             clause
                 .children()
                 .filter_map(ast::ClassType::cast)
-                .filter_map(|t| t.name_ref().map(|n| n.text().to_string())),
+                .filter_map(|t| {
+                    let name = t.name_ref()?.text();
+                    Some(SuperName {
+                        allow_fallback: t.qualifier().is_none()
+                            && !explicit_imports.contains(&name),
+                        name: name.to_string(),
+                    })
+                }),
         );
     }
     let prefixes = find("RequestMapping")
@@ -598,6 +623,7 @@ fn type_shape(decl: &ast::TypeDecl) -> Option<TypeShape> {
     };
     Some(TypeShape {
         name,
+        declaration: syntax::SyntaxNodePtr::new(decl.syntax()),
         role,
         extends,
         implements,
@@ -630,10 +656,16 @@ fn file_shapes(db: &dyn Db, file: SourceFile, scan: Scan) -> Arc<Vec<TypeShape>>
         Scan::SingleFile => base_db::parse(db, file),
     }
     .syntax_node();
+    let explicit_imports: FxHashSet<SmolStr> = root
+        .children()
+        .filter_map(ast::ImportDecl::cast)
+        .filter(|import| !import.is_on_demand() && !import.is_module())
+        .filter_map(|import| import.name()?.segments().last().cloned())
+        .collect();
     Arc::new(
         root.descendants()
             .filter_map(ast::TypeDecl::cast)
-            .filter_map(|decl| type_shape(&decl))
+            .filter_map(|decl| type_shape(&decl, &explicit_imports))
             .collect(),
     )
 }
@@ -661,76 +693,273 @@ fn endpoint_key(e: &Endpoint) -> EndpointKey {
 ///
 /// 继承：具体控制器沿父类链找到带映射的方法，用具体类的类级前缀生成端点。覆写不带映射时
 /// 继承父类的映射，带映射时替换它，重载各算一个。
-fn contract_endpoints(shapes: &[FileShapes], out: &mut Vec<Endpoint>) {
-    let mut contracts: FxHashMap<&str, Vec<(FileId, &TypeShape)>> = Default::default();
-    let mut types: FxHashMap<&str, Vec<(FileId, &TypeShape)>> = Default::default();
-    for (file_id, _, file_shapes) in shapes {
+/// Resolve only shapes in the route prefilter, and only during workspace
+/// endpoint discovery. `file_shapes` itself stays syntax-only for the
+/// ordinary hover/navigation gates and the incremental shape cache.
+struct ResolvedShape<'a> {
+    file_id: FileId,
+    module: Option<ModuleId>,
+    shape: &'a TypeShape,
+    class: Option<hir::ClassId>,
+    supers: Vec<(hir::ClassId, SmolStr)>,
+}
+
+impl ResolvedShape<'_> {
+    fn key(&self) -> (FileId, syntax::SyntaxNodePtr) {
+        (self.file_id, self.shape.declaration)
+    }
+
+    fn has_resolved_name(&self, name: &str) -> bool {
+        self.supers
+            .iter()
+            .any(|(_, resolved)| resolved.as_str() == name)
+    }
+}
+
+fn resolve_route_shapes<'a>(
+    db: &dyn Db,
+    shapes: &'a [FileShapes],
+    candidate_names: &FxHashSet<&str>,
+) -> Vec<ResolvedShape<'a>> {
+    let files = workspace(db).files(db);
+    let mut resolved = Vec::new();
+    for (file_id, module, file_shapes) in shapes {
+        let source = files.get(*file_id).map(|entry| entry.source);
+        // The related-route prefilter has already lowered item trees. Reuse
+        // the declaration map to find exact identities (including local /
+        // nested classes), without keeping or re-parsing an AST per shape.
+        let source_map = source.map(|file| hir::source_map(db, file));
         for shape in file_shapes.iter() {
-            match shape.role {
-                Role::Contract => contracts
-                    .entry(shape.name.as_str())
-                    .or_default()
-                    .push((*file_id, shape)),
-                Role::Base | Role::Implementation => {
-                    types
-                        .entry(shape.name.as_str())
-                        .or_default()
-                        .push((*file_id, shape));
-                }
-                Role::Feign { .. } => {}
-            }
+            db.unwind_if_revision_cancelled();
+            let class = source.zip(source_map.as_ref()).and_then(|(file, map)| {
+                let decl = map
+                    .decls_in(shape.declaration.text_range())
+                    .find_map(|(idx, ptr)| (ptr == shape.declaration).then_some(idx))?;
+                let binary = hir::class_at_decl(db, file, decl)?;
+                Some(hir::class_in_file(db, file, &binary))
+            });
+            let supers = class
+                .filter(|_| {
+                    shape
+                        .supers()
+                        .any(|link| candidate_names.contains(link.name.as_str()))
+                })
+                .map(|class| {
+                    hir::direct_supers(db, class)
+                        .iter()
+                        .map(|id| {
+                            let name = hir::class_header(db, *id)
+                                .map(|header| header.name.clone())
+                                .unwrap_or_else(|| {
+                                    let binary = id.binary_name(db);
+                                    SmolStr::new(
+                                        binary.rsplit(['/', '$']).next().unwrap_or(&binary),
+                                    )
+                                });
+                            (*id, name)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            resolved.push(ResolvedShape {
+                file_id: *file_id,
+                module: *module,
+                shape,
+                class,
+                supers,
+            });
         }
     }
-    // Feign 客户端：契约里的每个映射方法都是一个客户端端点，位置在契约的方法声明上
-    for (_, module, file_shapes) in shapes {
-        for shape in file_shapes.iter() {
-            let Role::Feign { service, base } = &shape.role else {
-                continue;
-            };
-            for (contract_file, contract) in shape
-                .supers()
-                .filter_map(|name| contracts.get(name.as_str()))
-                .flatten()
-            {
-                let contract_prefixes = contract
-                    .prefixes
-                    .clone()
-                    .unwrap_or_else(|| vec![String::new()]);
-                let prefixes: Vec<String> = shape
-                    .prefixes
-                    .clone()
-                    .unwrap_or(contract_prefixes)
-                    .iter()
-                    .map(|p| join_path(base, p))
-                    .collect();
-                let side = Side::Client {
-                    service: service.clone(),
-                };
-                for cm in contract.methods.iter().filter(|m| !m.verbs.is_empty()) {
-                    push_endpoints(
-                        out,
-                        *contract_file,
-                        *module,
-                        side.clone(),
-                        &shape.name,
-                        cm,
-                        cm,
-                        &prefixes,
-                        cm.literals.clone(),
-                    );
+    resolved
+}
+
+struct RouteShapeIndex<'a, 's> {
+    by_class: FxHashMap<hir::ClassId, &'a ResolvedShape<'s>>,
+    by_name: FxHashMap<&'s str, Vec<&'a ResolvedShape<'s>>>,
+    unique_fallback: FxHashSet<&'s str>,
+}
+
+impl<'a, 's> RouteShapeIndex<'a, 's> {
+    fn new(
+        db: &dyn Db,
+        shapes: &'a [ResolvedShape<'s>],
+        workspace_files: &[(FileId, SourceFile)],
+    ) -> Self {
+        let mut by_class = FxHashMap::default();
+        let mut by_name: FxHashMap<&'s str, Vec<&'a ResolvedShape<'s>>> = FxHashMap::default();
+        for shape in shapes {
+            if let Some(class) = shape.class {
+                by_class.entry(class).or_insert(shape);
+            }
+            by_name
+                .entry(shape.shape.name.as_str())
+                .or_default()
+                .push(shape);
+        }
+        // Only unresolved, unqualified links with one possible shape need
+        // the old incomplete-model heuristic. Also count declarations that
+        // were not route shapes, so an unrelated ordinary same-named class
+        // or interface cannot silently turn into a route contract. Only use
+        // the already scope-filtered files: a different daemon window must
+        // not affect this window's incomplete-model fallback.
+        let mut fallback_counts = FxHashMap::<&'s str, usize>::default();
+        for shape in shapes {
+            for link in shape.shape.supers() {
+                if link.allow_fallback
+                    && !shape.has_resolved_name(&link.name)
+                    && by_name
+                        .get(link.name.as_str())
+                        .is_some_and(|candidates| candidates.len() == 1)
+                {
+                    fallback_counts.entry(link.name.as_str()).or_default();
                 }
+            }
+        }
+        if !fallback_counts.is_empty() {
+            for &(_, file) in workspace_files {
+                db.unwind_if_revision_cancelled();
+                for class in &hir::item_tree(db, file).classes {
+                    if let Some(count) = fallback_counts.get_mut(class.name.as_str()) {
+                        *count += 1;
+                    }
+                }
+            }
+        }
+        let unique_fallback = fallback_counts
+            .into_iter()
+            .filter_map(|(name, count)| (count <= 1).then_some(name))
+            .collect();
+        Self {
+            by_class,
+            by_name,
+            unique_fallback,
+        }
+    }
+
+    fn fallback(
+        &self,
+        shape: &ResolvedShape<'s>,
+        link: &SuperName,
+    ) -> Option<&'a ResolvedShape<'s>> {
+        if !link.allow_fallback
+            || shape.has_resolved_name(&link.name)
+            || !self.unique_fallback.contains(link.name.as_str())
+        {
+            return None;
+        }
+        self.by_name.get(link.name.as_str())?.first().copied()
+    }
+
+    fn contracts(&self, shape: &ResolvedShape<'s>) -> Vec<&'a ResolvedShape<'s>> {
+        let mut contracts = Vec::new();
+        let mut seen = FxHashSet::default();
+        for candidate in shape
+            .supers
+            .iter()
+            .filter_map(|(id, _)| self.by_class.get(id).copied())
+            .chain(
+                shape
+                    .shape
+                    .contract_links()
+                    .filter_map(|link| self.fallback(shape, link)),
+            )
+        {
+            if candidate.shape.role == Role::Contract && seen.insert(candidate.key()) {
+                contracts.push(candidate);
+            }
+        }
+        contracts
+    }
+
+    fn parent(&self, shape: &ResolvedShape<'s>) -> Option<&'a ResolvedShape<'s>> {
+        let parent = shape.shape.extends.first()?;
+        shape
+            .supers
+            .iter()
+            .filter(|(_, name)| name.as_str() == parent.name.as_str())
+            .filter_map(|(id, _)| self.by_class.get(id).copied())
+            .find(|candidate| candidate.shape.is_class())
+            .or_else(|| {
+                self.fallback(shape, parent)
+                    .filter(|candidate| candidate.shape.is_class())
+            })
+    }
+}
+
+fn contract_endpoints(
+    db: &dyn Db,
+    shapes: &[FileShapes],
+    workspace_files: &[(FileId, SourceFile)],
+    out: &mut Vec<Endpoint>,
+) {
+    // Keep normal controllers and unrelated inheritance entirely on the
+    // old syntax-only path. Simple names are only a conservative candidate
+    // prefilter; every actual link below resolves Java class identity.
+    let candidate_names: FxHashSet<&str> = shapes
+        .iter()
+        .flat_map(|(_, _, shapes)| shapes.iter())
+        .filter(|shape| !matches!(shape.role, Role::Feign { .. }))
+        .map(|shape| shape.name.as_str())
+        .collect();
+    if !shapes
+        .iter()
+        .flat_map(|(_, _, shapes)| shapes.iter())
+        .flat_map(TypeShape::supers)
+        .any(|link| candidate_names.contains(link.name.as_str()))
+    {
+        return;
+    }
+    let resolved = resolve_route_shapes(db, shapes, &candidate_names);
+    let index = RouteShapeIndex::new(db, &resolved, workspace_files);
+    // Feign 客户端：契约里的每个映射方法都是一个客户端端点，位置在契约的方法声明上
+    for record in &resolved {
+        let shape = record.shape;
+        let Role::Feign { service, base } = &shape.role else {
+            continue;
+        };
+        for contract in index.contracts(record) {
+            let contract_prefixes = contract
+                .shape
+                .prefixes
+                .clone()
+                .unwrap_or_else(|| vec![String::new()]);
+            let prefixes: Vec<String> = shape
+                .prefixes
+                .clone()
+                .unwrap_or(contract_prefixes)
+                .iter()
+                .map(|p| join_path(base, p))
+                .collect();
+            let side = Side::Client {
+                service: service.clone(),
+            };
+            for cm in contract
+                .shape
+                .methods
+                .iter()
+                .filter(|m| !m.verbs.is_empty())
+            {
+                push_endpoints(
+                    out,
+                    contract.file_id,
+                    record.module,
+                    side.clone(),
+                    &shape.name,
+                    cm,
+                    cm,
+                    &prefixes,
+                    cm.literals.clone(),
+                );
             }
         }
     }
     // 具体控制器：父类链上继承的方法
     let mut inherited = Vec::new();
-    for (file_id, module, file_shapes) in shapes {
-        for shape in file_shapes
-            .iter()
-            .filter(|s| s.role == Role::Implementation)
-        {
-            inherited_endpoints(&types, &contracts, shape, *file_id, *module, &mut inherited);
-        }
+    for shape in resolved
+        .iter()
+        .filter(|s| s.shape.role == Role::Implementation)
+    {
+        inherited_endpoints(&index, shape, &mut inherited);
     }
     if inherited.is_empty() {
         return;
@@ -749,59 +978,50 @@ fn contract_endpoints(shapes: &[FileShapes], out: &mut Vec<Endpoint>) {
     out.extend(kept);
 }
 
-/// 父类链：自己、父类、祖父类……（按简单名，防环），连同每个声明所在的文件。
-fn class_chain<'a>(
-    types: &FxHashMap<&str, Vec<(FileId, &'a TypeShape)>>,
-    shape: &'a TypeShape,
-    file_id: FileId,
-) -> Vec<(FileId, &'a TypeShape)> {
-    let mut chain = vec![(file_id, shape)];
-    let mut seen: FxHashSet<&str> = FxHashSet::default();
-    seen.insert(shape.name.as_str());
+/// 父类链：自己、父类、祖父类……（按声明身份防环），连同每个声明所在的文件。
+fn class_chain<'a, 's>(
+    index: &RouteShapeIndex<'a, 's>,
+    shape: &'a ResolvedShape<'s>,
+) -> Vec<&'a ResolvedShape<'s>> {
+    let mut chain = vec![shape];
+    let mut seen = FxHashSet::default();
+    seen.insert(shape.key());
     let mut current = shape;
-    while let Some(parent) = current.extends.first() {
-        let Some(&(next_file, next)) = types
-            .get(parent.as_str())
-            .and_then(|shapes| shapes.iter().find(|(_, s)| s.is_class()))
-        else {
-            break;
-        };
-        if !seen.insert(next.name.as_str()) {
+    while let Some(next) = index.parent(current) {
+        if !seen.insert(next.key()) {
             break;
         }
-        chain.push((next_file, next));
+        chain.push(next);
         current = next;
     }
     chain
 }
 
 /// 具体控制器 `shape` 从父类链继承的端点：父类上带映射的方法、覆写继承的映射、契约的映射。
-fn inherited_endpoints(
-    types: &FxHashMap<&str, Vec<(FileId, &TypeShape)>>,
-    contracts: &FxHashMap<&str, Vec<(FileId, &TypeShape)>>,
-    shape: &TypeShape,
-    file_id: FileId,
-    module: Option<ModuleId>,
+fn inherited_endpoints<'a, 's>(
+    index: &RouteShapeIndex<'a, 's>,
+    shape: &'a ResolvedShape<'s>,
     out: &mut Vec<Endpoint>,
 ) {
-    let chain = class_chain(types, shape, file_id);
+    let chain = class_chain(index, shape);
+    let module = shape.module;
     // 最近的类级 `@RequestMapping`：子类优先，然后父类
-    let prefix = chain.iter().find_map(|(_, s)| s.prefixes.clone());
+    let prefix = chain
+        .iter()
+        .find_map(|record| record.shape.prefixes.clone());
     // 链上任一类型实现的契约
     let implemented: Vec<&TypeShape> = chain
         .iter()
-        .flat_map(|(_, s)| s.supers())
-        .filter_map(|name| contracts.get(name.as_str()))
-        .flatten()
-        .map(|(_, contract)| *contract)
+        .flat_map(|record| index.contracts(record))
+        .map(|contract| contract.shape)
         .collect();
     if chain.len() == 1 && implemented.is_empty() {
         return;
     }
     // 每个签名只处理链上最近的声明：更近的覆写挡住更远的同名同参数方法
     let mut seen: FxHashSet<(SmolStr, usize)> = FxHashSet::default();
-    for (depth, (decl_file, current)) in chain.iter().enumerate() {
-        for method in &current.methods {
+    for (depth, current) in chain.iter().enumerate() {
+        for method in &current.shape.methods {
             if !seen.insert((method.name.clone(), method.params)) {
                 continue;
             }
@@ -811,7 +1031,7 @@ fn inherited_endpoints(
             }
             let inherited = chain[depth + 1..]
                 .iter()
-                .flat_map(|(_, a)| a.methods.iter())
+                .flat_map(|a| a.shape.methods.iter())
                 .find(|m| {
                     m.name == method.name && m.params == method.params && !m.verbs.is_empty()
                 });
@@ -819,10 +1039,10 @@ fn inherited_endpoints(
                 let prefixes = prefix.clone().unwrap_or_else(|| vec![String::new()]);
                 push_endpoints(
                     out,
-                    *decl_file,
+                    current.file_id,
                     module,
                     Side::Server,
-                    &shape.name,
+                    &shape.shape.name,
                     method,
                     method,
                     &prefixes,
@@ -832,10 +1052,10 @@ fn inherited_endpoints(
                 let prefixes = prefix.clone().unwrap_or_else(|| vec![String::new()]);
                 push_endpoints(
                     out,
-                    *decl_file,
+                    current.file_id,
                     module,
                     Side::Server,
-                    &shape.name,
+                    &shape.shape.name,
                     method,
                     mapping,
                     &prefixes,
@@ -856,10 +1076,10 @@ fn inherited_endpoints(
                     let prefixes = prefix.clone().unwrap_or(contract_prefixes);
                     push_endpoints(
                         out,
-                        *decl_file,
+                        current.file_id,
                         module,
                         Side::Server,
-                        &shape.name,
+                        &shape.shape.name,
                         method,
                         cm,
                         &prefixes,
@@ -1064,7 +1284,6 @@ fn workspace_endpoints(db: &dyn Db) -> Arc<Vec<Endpoint>> {
 }
 
 /// 只用 `scope` 里的类型组合出来的端点：继承关系按简单名连，别的窗口里同名的接口、父类不能连进来。
-/// 搜 `/路径` 时才建。
 #[salsa::tracked]
 fn window_endpoints(
     db: &dyn Db,
@@ -1097,7 +1316,7 @@ fn combine_endpoints(db: &dyn Db, scope: WindowScope) -> Vec<Endpoint> {
     let related = related_to_routes(db, workspace(db));
     if !related.is_empty() {
         let mut shapes = Vec::new();
-        for (file_id, file) in workspace_files {
+        for &(file_id, file) in &workspace_files {
             db.unwind_if_revision_cancelled();
             if !related.contains(&file) {
                 continue;
@@ -1107,19 +1326,24 @@ fn combine_endpoints(db: &dyn Db, scope: WindowScope) -> Vec<Endpoint> {
                 shapes.push((file_id, file_module(db, file_id), file_shapes));
             }
         }
-        contract_endpoints(&shapes, &mut res);
+        contract_endpoints(db, &shapes, &workspace_files, &mut res);
     }
     res
 }
 
-/// `scope` 里的全部服务端端点。
-pub(crate) fn endpoints(db: &dyn Db, scope: WindowScope) -> Vec<NavigationTarget> {
-    let all = match scope {
+/// `scope` 里的全部端点（服务端和客户端）。
+fn endpoints_in(db: &dyn Db, scope: WindowScope) -> Arc<Vec<Endpoint>> {
+    match scope {
         WindowScope::All => workspace_endpoints(db),
         _ => window_endpoints(db, workspace(db), scope).clone(),
-    };
-    all.iter()
-        .filter(|e| !e.is_client() && scope.has_file(db, e.file_id))
+    }
+}
+
+/// `scope` 里的全部服务端端点。
+pub(crate) fn endpoints(db: &dyn Db, scope: WindowScope) -> Vec<NavigationTarget> {
+    endpoints_in(db, scope)
+        .iter()
+        .filter(|e| !e.is_client())
         .map(Endpoint::to_nav)
         .collect()
 }
@@ -1241,8 +1465,8 @@ fn resolve_service(db: &dyn Db, client_module: Option<ModuleId>, service: &str) 
 }
 
 /// 某个客户端端点匹配的服务端端点，按精确程度只留最好的那些。
-fn matching_servers(db: &dyn Db, clients: &[&Endpoint]) -> Vec<Endpoint> {
-    let all = workspace_endpoints(db);
+fn matching_servers(db: &dyn Db, scope: WindowScope, clients: &[&Endpoint]) -> Vec<Endpoint> {
+    let all = endpoints_in(db, scope);
     let servers: Vec<&Endpoint> = all.iter().filter(|e| !e.is_client()).collect();
     if servers.is_empty() {
         return Vec::new();
@@ -1318,8 +1542,8 @@ fn service_modules(db: &dyn Db, service: &str) -> Vec<ModuleId> {
 }
 
 /// 匹配某个服务端端点的客户端端点。
-fn matching_clients(db: &dyn Db, servers: &[&Endpoint]) -> Vec<Endpoint> {
-    let all = workspace_endpoints(db);
+fn matching_clients(db: &dyn Db, scope: WindowScope, servers: &[&Endpoint]) -> Vec<Endpoint> {
+    let all = endpoints_in(db, scope);
     let mut res = Vec::new();
     let mut seen = FxHashSet::default();
     for client in all.iter().filter(|e| e.is_client()) {
@@ -1336,7 +1560,7 @@ fn matching_clients(db: &dyn Db, servers: &[&Endpoint]) -> Vec<Endpoint> {
             continue;
         }
         // 反过来算一遍客户端的匹配，保证两个方向的结果一致（服务名优先、只留最精确的）
-        let matched = matching_servers(db, &[client]);
+        let matched = matching_servers(db, scope, &[client]);
         let hit = matched.iter().any(|server| {
             servers
                 .iter()
@@ -1434,7 +1658,12 @@ fn may_have_endpoint(db: &dyn Db, file: SourceFile, hit: impl Fn(TextRange) -> b
 }
 
 /// 文件里光标所在的端点（方法名上或映射注解的字符串里）。
-fn endpoints_at(db: &dyn Db, file: SourceFile, offset: TextSize) -> Vec<Endpoint> {
+fn endpoints_at(
+    db: &dyn Db,
+    scope: WindowScope,
+    file: SourceFile,
+    offset: TextSize,
+) -> Vec<Endpoint> {
     if !may_have_endpoint(db, file, |range| range.contains_inclusive(offset)) {
         return Vec::new();
     }
@@ -1445,7 +1674,7 @@ fn endpoints_at(db: &dyn Db, file: SourceFile, offset: TextSize) -> Vec<Endpoint
     }
     let file_id = file.file_id(db);
     // 契约接口里的方法上可能有推出来的客户端端点：从整个工作区的端点里找
-    workspace_endpoints(db)
+    endpoints_in(db, scope)
         .iter()
         .filter(|e| e.file_id == file_id && e.contains(offset))
         .cloned()
@@ -1453,7 +1682,7 @@ fn endpoints_at(db: &dyn Db, file: SourceFile, offset: TextSize) -> Vec<Endpoint
 }
 
 /// 方法声明对应的端点。
-fn endpoints_of_method(db: &dyn Db, def: &Definition) -> Vec<Endpoint> {
+fn endpoints_of_method(db: &dyn Db, scope: WindowScope, def: &Definition) -> Vec<Endpoint> {
     let Definition::Method(_) = def else {
         return Vec::new();
     };
@@ -1465,7 +1694,7 @@ fn endpoints_of_method(db: &dyn Db, def: &Definition) -> Vec<Endpoint> {
     }
     // 悬停要列出继承来的路由（具体子类的端点也在基类的方法声明上），所以这里查整个工作区
     let file_id = source.file.file_id(db);
-    workspace_endpoints(db)
+    endpoints_in(db, scope)
         .iter()
         .filter(|e| e.file_id == file_id && e.focus_range == source.focus_range)
         .cloned()
@@ -1476,6 +1705,7 @@ fn endpoints_of_method(db: &dyn Db, def: &Definition) -> Vec<Endpoint> {
 /// 光标不在客户端方法上、或者没有匹配时返回 `None`。
 pub(crate) fn goto_server(
     db: &dyn Db,
+    scope: WindowScope,
     file: SourceFile,
     offset: TextSize,
 ) -> Option<(TextRange, Vec<NavigationTarget>)> {
@@ -1484,13 +1714,13 @@ pub(crate) fn goto_server(
     if !may_have_route_annotation(db, file) {
         return None;
     }
-    let found = endpoints_at(db, file, offset);
+    let found = endpoints_at(db, scope, file, offset);
     let clients: Vec<&Endpoint> = found.iter().filter(|e| e.is_client()).collect();
     let first = clients.first()?;
     let range = std::iter::once(first.focus_range)
         .chain(first.literals.iter().copied())
         .find(|r| r.contains_inclusive(offset))?;
-    let targets: Vec<NavigationTarget> = matching_servers(db, &clients)
+    let targets: Vec<NavigationTarget> = matching_servers(db, scope, &clients)
         .iter()
         .map(Endpoint::to_nav)
         .collect();
@@ -1498,39 +1728,51 @@ pub(crate) fn goto_server(
 }
 
 /// 客户端方法匹配的服务端方法（跳转到实现时用）。
-pub(crate) fn servers_of_method(db: &dyn Db, def: &Definition) -> Vec<NavigationTarget> {
-    let found = endpoints_of_method(db, def);
+pub(crate) fn servers_of_method(
+    db: &dyn Db,
+    scope: WindowScope,
+    def: &Definition,
+) -> Vec<NavigationTarget> {
+    let found = endpoints_of_method(db, scope, def);
     let clients: Vec<&Endpoint> = found.iter().filter(|e| e.is_client()).collect();
     if clients.is_empty() {
         return Vec::new();
     }
-    matching_servers(db, &clients)
+    matching_servers(db, scope, &clients)
         .iter()
         .map(Endpoint::to_nav)
         .collect()
 }
 
 /// 客户端方法对应的服务端方法：`(文件, 方法名的范围)`（查找引用时用）。
-pub(crate) fn servers_of_client(db: &dyn Db, def: &Definition) -> Vec<(FileId, TextRange)> {
-    let found = endpoints_of_method(db, def);
+pub(crate) fn servers_of_client(
+    db: &dyn Db,
+    scope: WindowScope,
+    def: &Definition,
+) -> Vec<(FileId, TextRange)> {
+    let found = endpoints_of_method(db, scope, def);
     let clients: Vec<&Endpoint> = found.iter().filter(|e| e.is_client()).collect();
     if clients.is_empty() {
         return Vec::new();
     }
-    matching_servers(db, &clients)
+    matching_servers(db, scope, &clients)
         .iter()
         .map(|e| (e.file_id, e.focus_range))
         .collect()
 }
 
 /// 调用服务端方法的客户端方法：`(文件, 方法名的范围)`。
-pub(crate) fn clients_of_method(db: &dyn Db, def: &Definition) -> Vec<(FileId, TextRange)> {
-    let found = endpoints_of_method(db, def);
+pub(crate) fn clients_of_method(
+    db: &dyn Db,
+    scope: WindowScope,
+    def: &Definition,
+) -> Vec<(FileId, TextRange)> {
+    let found = endpoints_of_method(db, scope, def);
     let servers: Vec<&Endpoint> = found.iter().filter(|e| !e.is_client()).collect();
     if servers.is_empty() {
         return Vec::new();
     }
-    matching_clients(db, &servers)
+    matching_clients(db, scope, &servers)
         .iter()
         .map(|e| (e.file_id, e.focus_range))
         .collect()
@@ -1539,17 +1781,18 @@ pub(crate) fn clients_of_method(db: &dyn Db, def: &Definition) -> Vec<(FileId, T
 /// 光标在端点方法映射注解的字符串里时，方法名的起点（之后按方法本身处理）。
 pub(crate) fn method_name_at_literal(
     db: &dyn Db,
+    scope: WindowScope,
     file: SourceFile,
     offset: TextSize,
 ) -> Option<TextSize> {
-    endpoints_at(db, file, offset)
+    endpoints_at(db, scope, file, offset)
         .first()
         .map(|e| e.focus_range.start())
 }
 
 /// 悬停时附加的端点信息：客户端方法列出匹配的服务端端点，服务端方法列出自己的路由。
-pub(crate) fn hover_lines(db: &dyn Db, def: &Definition) -> Option<String> {
-    let found = endpoints_of_method(db, def);
+pub(crate) fn hover_lines(db: &dyn Db, scope: WindowScope, def: &Definition) -> Option<String> {
+    let found = endpoints_of_method(db, scope, def);
     if found.is_empty() {
         return None;
     }
@@ -1564,7 +1807,7 @@ pub(crate) fn hover_lines(db: &dyn Db, def: &Definition) -> Option<String> {
         }
         return Some(lines.join("  \n"));
     }
-    let servers = matching_servers(db, &clients);
+    let servers = matching_servers(db, scope, &clients);
     if servers.is_empty() {
         for client in &clients {
             lines.push(format!("`{}`", client.route()));
@@ -1647,32 +1890,46 @@ class Plain {
         let fx = test_fixture::fixture(text);
         let (_, file_id, offset) = fx.position();
         let position = FilePosition { file_id, offset };
-        let (found, executions) =
-            ide_db::record_executions(&fx.db, || hover::hover(&fx.db, position));
+        let (found, executions) = ide_db::record_executions(&fx.db, || {
+            hover::hover(&fx.db, crate::WindowScope::All, position)
+        });
         assert!(found.is_some());
         assert_eq!(executions.count("workspace_endpoints"), 0, "{executions:?}");
-        let (found, executions) =
-            ide_db::record_executions(&fx.db, || navigation::goto_definition(&fx.db, position));
+        let (found, executions) = ide_db::record_executions(&fx.db, || {
+            navigation::goto_definition(&fx.db, crate::WindowScope::All, position)
+        });
         assert!(found.is_some());
         assert_eq!(executions.count("workspace_endpoints"), 0, "{executions:?}");
 
         // 控制器文件里的普通方法：同文件有端点，但它不是端点，也不扫
         let (found, executions) = ide_db::record_executions(&fx.db, || {
-            hover::hover(&fx.db, at(&fx, "/p/Api.java", "helper"))
+            hover::hover(
+                &fx.db,
+                crate::WindowScope::All,
+                at(&fx, "/p/Api.java", "helper"),
+            )
         });
         assert!(found.is_some());
         assert_eq!(executions.count("workspace_endpoints"), 0, "{executions:?}");
 
         // 控制器方法：悬停仍要查继承来的路由
         let (found, executions) = ide_db::record_executions(&fx.db, || {
-            hover::hover(&fx.db, at(&fx, "/p/Api.java", "x()"))
+            hover::hover(
+                &fx.db,
+                crate::WindowScope::All,
+                at(&fx, "/p/Api.java", "x()"),
+            )
         });
         let docs = found.unwrap().info.docs.unwrap_or_default();
         assert!(docs.contains("GET /x"), "{docs}");
         assert_eq!(executions.count("workspace_endpoints"), 1, "{executions:?}");
         // 跳转只看客户端端点：服务端方法不需要扫整个工作区
         let (found, executions) = ide_db::record_executions(&fx.db, || {
-            navigation::goto_definition(&fx.db, at(&fx, "/p/Api.java", "x()"))
+            navigation::goto_definition(
+                &fx.db,
+                crate::WindowScope::All,
+                at(&fx, "/p/Api.java", "x()"),
+            )
         });
         assert!(found.is_some());
         assert_eq!(executions.count("workspace_endpoints"), 0, "{executions:?}");
@@ -1693,7 +1950,11 @@ package p;
 "#,
         );
         let (found, executions) = ide_db::record_executions(&fx.db, || {
-            hover::hover(&fx.db, at(&fx, "/p/Client.java", "call"))
+            hover::hover(
+                &fx.db,
+                crate::WindowScope::All,
+                at(&fx, "/p/Client.java", "call"),
+            )
         });
         let docs = found.unwrap().info.docs.unwrap_or_default();
         assert!(docs.contains("GET /x"), "{docs}");
@@ -1721,7 +1982,8 @@ package p;
         );
         let count = |name| {
             let position = at(&fx, "/p/Client.java", name);
-            crate::navigation::goto_implementation(&fx.db, position).map_or(0, |t| t.info.len())
+            crate::navigation::goto_implementation(&fx.db, crate::WindowScope::All, position)
+                .map_or(0, |t| t.info.len())
         };
         assert_eq!((count("call"), count("live")), (0, 1));
     }
@@ -1752,12 +2014,20 @@ class Circle implements Shape {
         let fx = test_fixture::fixture(text);
         let (_, file_id, offset) = fx.position();
         let (target, executions) = ide_db::record_executions(&fx.db, || {
-            crate::navigation::goto_definition(&fx.db, FilePosition { file_id, offset })
+            crate::navigation::goto_definition(
+                &fx.db,
+                crate::WindowScope::All,
+                FilePosition { file_id, offset },
+            )
         });
         assert!(target.is_some());
         assert_eq!(executions.count("file_shapes"), 0, "{executions:?}");
         let (found, executions) = ide_db::record_executions(&fx.db, || {
-            hover::hover(&fx.db, FilePosition { file_id, offset })
+            hover::hover(
+                &fx.db,
+                crate::WindowScope::All,
+                FilePosition { file_id, offset },
+            )
         });
         assert!(found.is_some());
         assert_eq!(executions.count("workspace_endpoints"), 0, "{executions:?}");
@@ -1780,7 +2050,11 @@ class Circle implements Example { public void area() {} }
 "#,
         );
         let (_, executions) = ide_db::record_executions(&fx.db, || {
-            hover::hover(&fx.db, at(&fx, "/p/Circle.java", "area"))
+            hover::hover(
+                &fx.db,
+                crate::WindowScope::All,
+                at(&fx, "/p/Circle.java", "area"),
+            )
         });
         assert_eq!(
             executions.count("has_inheritable_route"),
@@ -1940,14 +2214,15 @@ class Other implements Runnable { public void run() {} }
         assert_eq!(executions.count("file_shapes"), 8, "{executions:?}");
         // 与不筛选文件时的结果相同
         let mut shapes = Vec::new();
-        for (file_id, file) in base_db::workspace(&fx.db).files(&fx.db).workspace_files() {
+        let workspace_files = base_db::workspace(&fx.db).files(&fx.db).workspace_files();
+        for &(file_id, file) in &workspace_files {
             let file_shapes = file_shapes(&fx.db, file, Scan::Workspace);
             if !file_shapes.is_empty() {
                 shapes.push((file_id, file_module(&fx.db, file_id), file_shapes));
             }
         }
         let mut all = Vec::new();
-        contract_endpoints(&shapes, &mut all);
+        contract_endpoints(&fx.db, &shapes, &workspace_files, &mut all);
         assert_eq!(all.len(), 5, "{all:?}");
         assert_eq!(*found, all);
     }
@@ -1975,6 +2250,258 @@ class Other implements Runnable { public void run() {} }
         routes
             .iter()
             .any(|(r, c)| r == route && c.as_deref() == Some(class))
+    }
+
+    #[test]
+    fn same_simple_name_contract_and_base_routes_use_exact_java_identity() {
+        let fx = test_fixture::fixture(
+            r#"
+//- /a/Shared.java
+package a;
+@RequestMapping("/identity/a") public interface Shared { @GetMapping("/value") String value(); }
+//- /b/Shared.java
+package b;
+@RequestMapping("/identity/b") public interface Shared { @GetMapping("/value") String value(); }
+//- /plain/Shared.java
+package plain;
+public interface Shared { String value(); }
+//- /c/AlphaController.java
+package c;
+import a.Shared;
+@RestController public class AlphaController implements Shared { public String value() { return "a"; } }
+//- /c/BetaController.java
+package c;
+import b.Shared;
+@RestController public class BetaController implements Shared { public String value() { return "b"; } }
+//- /c/PlainController.java
+package c;
+import plain.Shared;
+@RestController public class PlainController implements Shared { public String value() { return "plain"; } }
+//- /c/AlphaClient.java
+package c;
+import a.Shared;
+@FeignClient("alpha-service") public interface AlphaClient extends Shared {}
+//- /c/BetaClient.java
+package c;
+@FeignClient("beta-service") public interface BetaClient extends b.Shared {}
+//- /a/Base.java
+package a;
+public abstract class Base { @GetMapping("/a-base") public String base() { return "a"; } }
+//- /b/Base.java
+package b;
+public abstract class Base { @GetMapping("/b-base") public String base() { return "b"; } }
+//- /c/AlphaChild.java
+package c;
+import a.Base;
+@RestController @RequestMapping("/identity/child-a") public class AlphaChild extends Base {}
+//- /c/BetaChild.java
+package c;
+import b.Base;
+@RestController @RequestMapping("/identity/child-b") public class BetaChild extends Base {}
+//- /c/Base.java
+package c;
+@RestController @RequestMapping("/identity/same-name") public class Base extends a.Base {}
+//- /c/Holder.java
+package c;
+class Holder { void m() { @RestController class Local implements a.Shared { public String value() { return "a"; } } } }
+"#,
+        );
+        let found = routes(&fx);
+        for (route, class) in [
+            ("GET /identity/a/value", "AlphaController"),
+            ("GET /identity/b/value", "BetaController"),
+            ("GET /identity/child-a/a-base", "AlphaChild"),
+            ("GET /identity/child-b/b-base", "BetaChild"),
+            ("GET /identity/same-name/a-base", "Base"),
+            ("GET /identity/a/value", "Local"),
+            // Preserve pre-existing direct declaration discovery on abstract bases.
+            ("GET /a-base", "Base"),
+            ("GET /b-base", "Base"),
+        ] {
+            assert!(
+                has_route(&found, route, class),
+                "missing {route} {class}: {found:?}"
+            );
+        }
+        assert_eq!(found.len(), 8, "{found:?}");
+        let all = super::workspace_endpoints(&fx.db);
+        let clients: Vec<_> = all.iter().filter(|e| e.is_client()).collect();
+        assert_eq!(clients.len(), 2, "{clients:?}");
+        assert!(clients.iter().any(|e| e.route() == "GET /identity/a/value"
+            && e.file_id == fx.file_by_path("/a/Shared.java").file_id
+            && e.class_name.as_deref() == Some("AlphaClient")));
+        assert!(clients.iter().any(|e| e.route() == "GET /identity/b/value"
+            && e.file_id == fx.file_by_path("/b/Shared.java").file_id
+            && e.class_name.as_deref() == Some("BetaClient")));
+    }
+
+    #[test]
+    fn ordinary_web_routes_without_related_contracts_do_not_resolve_type_edges() {
+        let fx = test_fixture::fixture(
+            r#"
+//- /p/Ordinary.java
+package p;
+interface Ordinary { String run(); }
+//- /p/Controller.java
+package p;
+@RestController class Controller implements Ordinary {
+    @GetMapping("/ordinary") public String run() { return "ok"; }
+}
+"#,
+        );
+        let (found, executions) =
+            ide_db::record_executions(&fx.db, || super::workspace_endpoints(&fx.db));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].route(), "GET /ordinary");
+        assert_eq!(
+            executions.count("direct_supers_query_tracked"),
+            0,
+            "{executions:?}"
+        );
+    }
+
+    #[test]
+    fn same_name_endpoint_import_edits_rebind_without_shape_changes() {
+        use super::{file_shapes, Endpoint, Scan};
+        use base_db::salsa::Setter;
+        use std::sync::Arc;
+        let mut fx = test_fixture::fixture(
+            r#"
+//- /a/Shared.java
+package a;
+@RequestMapping("/a") public interface Shared { @GetMapping("/value") String value(); }
+//- /b/Shared.java
+package b;
+@RequestMapping("/b") public interface Shared { @GetMapping("/value") String value(); }
+//- /c/Controller.java
+package c;
+import a.Shared;
+@RestController class Controller implements Shared { public String value() { return ""; } }
+//- /c/Client.java
+package c;
+import a.Shared;
+@FeignClient("svc") interface Client extends Shared {}
+"#,
+        );
+        let controller = fx.file_by_path("/c/Controller.java").source;
+        let client = fx.file_by_path("/c/Client.java").source;
+        assert_eq!(
+            routes(&fx),
+            vec![("GET /a/value".to_owned(), Some("Controller".to_owned()))]
+        );
+        assert!(super::workspace_endpoints(&fx.db)
+            .iter()
+            .any(|e| e.is_client() && e.route() == "GET /a/value"));
+        for source in [controller, client] {
+            let before = file_shapes(&fx.db, source, Scan::Workspace);
+            let text = source
+                .text(&fx.db)
+                .replace("import a.Shared;", "import b.Shared;");
+            source.set_text(&mut fx.db).to(Arc::from(text));
+            // Names, declaration ranges, and syntax-only fallback flags are
+            // identical. The Java type resolution dependency must invalidate.
+            assert_eq!(before, file_shapes(&fx.db, source, Scan::Workspace));
+        }
+        let found = super::workspace_endpoints(&fx.db);
+        assert_eq!(
+            routes(&fx),
+            vec![("GET /b/value".to_owned(), Some("Controller".to_owned()))]
+        );
+        let client_routes: Vec<_> = found
+            .iter()
+            .filter(|e| e.is_client())
+            .map(Endpoint::route)
+            .collect();
+        assert_eq!(client_routes, ["GET /b/value"]);
+    }
+
+    #[test]
+    fn incomplete_contract_fallback_is_unique_and_never_overrides_qualified_imports() {
+        let fx = test_fixture::fixture(
+            r#"
+//- /legacy/Unique.java
+package legacy;
+@RequestMapping("/legacy") public interface Unique { @GetMapping("/value") String value(); }
+//- /a/Duplicate.java
+package a;
+@RequestMapping("/a") public interface Duplicate { @GetMapping("/value") String value(); }
+//- /b/Duplicate.java
+package b;
+public interface Duplicate { String value(); }
+//- /partial/UniqueController.java
+package partial;
+@RestController class UniqueController implements Unique { public String value(){ return ""; } }
+//- /partial/Ambiguous.java
+package partial;
+@RestController class Ambiguous implements Duplicate { public String value(){ return ""; } }
+//- /partial/MissingImport.java
+package partial;
+import absent.Unique;
+@RestController class MissingImport implements Unique { public String value(){ return ""; } }
+//- /partial/MissingQualified.java
+package partial;
+@RestController class MissingQualified implements absent.Unique { public String value(){ return ""; } }
+"#,
+        );
+        let found = routes(&fx);
+        // Preserve the existing useful heuristic only if the incomplete
+        // unqualified reference has exactly one source declaration.
+        assert_eq!(
+            found,
+            vec![(
+                "GET /legacy/value".to_owned(),
+                Some("UniqueController".to_owned())
+            )],
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn fallback_contract_uniqueness_is_scoped_to_each_shared_window() {
+        use std::sync::Arc;
+        let fx = test_fixture::fixture(
+            r#"
+//- /first/api/Unique.java
+package api;
+interface Unique { @GetMapping("/scoped/value") String value(); }
+//- /first/controller/Controller.java
+package controller;
+@RestController class Controller implements Unique { public String value(){ return ""; } }
+//- /second/unrelated/Unique.java
+package unrelated;
+interface Unique { String value(); }
+"#,
+        );
+        let api = fx.file_by_path("/first/api/Unique.java").file_id;
+        let controller = fx.file_by_path("/first/controller/Controller.java").file_id;
+        let unrelated = fx.file_by_path("/second/unrelated/Unique.java").file_id;
+        let mut host = crate::AnalysisHost::new();
+        host.db = fx.db;
+        let scope_files = |window, files: &[base_db::FileId]| {
+            (
+                window,
+                Arc::new(base_db::WindowProject::default()),
+                base_db::WindowFiles {
+                    open: files.iter().copied().collect(),
+                    ..Default::default()
+                },
+            )
+        };
+        host.set_windows(vec![
+            scope_files(1, &[api, controller]),
+            scope_files(2, &[unrelated]),
+            scope_files(3, &[api, controller, unrelated]),
+        ]);
+        let first = super::endpoints(&host.db, host.window_scope(1));
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert_eq!(first[0].name.as_str(), "GET /scoped/value");
+        assert_eq!(
+            first[0].file,
+            crate::navigation::NavFile::Source(controller)
+        );
+        assert!(super::endpoints(&host.db, host.window_scope(2)).is_empty());
+        assert!(super::endpoints(&host.db, host.window_scope(3)).is_empty());
+        assert!(super::endpoints(&host.db, base_db::WindowScope::All).is_empty());
     }
 
     /// #182：抽象基类上的处理方法，用具体子类的类级前缀，端点在基类的方法声明上。
@@ -2197,8 +2724,12 @@ public interface OrderClient {
 "#,
         );
         let base = at(&fx, "/p/BaseCrud.java", "list()");
-        let found = navigation::goto_definition(&fx.db, at(&fx, "/p/OrderClient.java", "list()"))
-            .expect("client method navigates");
+        let found = navigation::goto_definition(
+            &fx.db,
+            crate::WindowScope::All,
+            at(&fx, "/p/OrderClient.java", "list()"),
+        )
+        .expect("client method navigates");
         assert_eq!(found.info.len(), 1, "{:?}", found.info);
         let target = &found.info[0];
         assert_eq!(
@@ -2229,9 +2760,13 @@ class Plain {}
 "#,
         );
         let route = |fx: &test_fixture::Fixture| {
-            hover::hover(&fx.db, at(fx, "/p/Ctl.java", "api"))
-                .and_then(|found| found.info.docs)
-                .is_some_and(|docs| docs.contains("GET /x"))
+            hover::hover(
+                &fx.db,
+                crate::WindowScope::All,
+                at(fx, "/p/Ctl.java", "api"),
+            )
+            .and_then(|found| found.info.docs)
+            .is_some_and(|docs| docs.contains("GET /x"))
         };
         let edit = |fx: &mut test_fixture::Fixture, path: &str, from: &str, to: &str| {
             let file = fx.file_by_path(path).source;
@@ -2278,7 +2813,7 @@ class A { void alpha() {} }
 "#,
         );
         let docs = |fx: &test_fixture::Fixture, path: &str, name: &str| {
-            hover::hover(&fx.db, at(fx, path, name))
+            hover::hover(&fx.db, crate::WindowScope::All, at(fx, path, name))
                 .and_then(|found| found.info.docs)
                 .unwrap_or_default()
         };
@@ -2322,25 +2857,37 @@ class B { void beta() {} }
 "#,
         );
         for (path, name) in [("/p/A.java", "alpha"), ("/p/B.java", "beta")] {
-            hover::hover(&fx.db, at(&fx, path, name));
+            hover::hover(&fx.db, crate::WindowScope::All, at(&fx, path, name));
         }
         let a = fx.file_by_path("/p/A.java").source;
         let edited: std::sync::Arc<str> = a.text(&fx.db).replace("{}", "{ int i = 0; }").into();
         a.set_text(&mut fx.db).to(edited);
 
         let (_, executions) = ide_db::record_executions(&fx.db, || {
-            hover::hover(&fx.db, at(&fx, "/p/B.java", "beta"))
+            hover::hover(
+                &fx.db,
+                crate::WindowScope::All,
+                at(&fx, "/p/B.java", "beta"),
+            )
         });
         assert_eq!(executions.count("file_shapes"), 0, "{executions:?}");
         assert_eq!(executions.count("file_endpoints"), 0, "{executions:?}");
         assert_eq!(executions.count("endpoint_ranges"), 0, "{executions:?}");
         let (_, executions) = ide_db::record_executions(&fx.db, || {
-            hover::hover(&fx.db, at(&fx, "/p/A.java", "alpha"))
+            hover::hover(
+                &fx.db,
+                crate::WindowScope::All,
+                at(&fx, "/p/A.java", "alpha"),
+            )
         });
         assert_eq!(executions.count("file_shapes"), 1, "{executions:?}");
         assert_eq!(executions.count("workspace_endpoints"), 0, "{executions:?}");
         let (found, _) = ide_db::record_executions(&fx.db, || {
-            hover::hover(&fx.db, at(&fx, "/p/Api.java", "route"))
+            hover::hover(
+                &fx.db,
+                crate::WindowScope::All,
+                at(&fx, "/p/Api.java", "route"),
+            )
         });
         let docs = found.unwrap().info.docs.unwrap_or_default();
         assert!(docs.contains("GET /x"), "{docs}");
@@ -2439,7 +2986,7 @@ public class Broken extends Base {
                     .cloned()
                     .collect();
                 assert_eq!(
-                    endpoints_at(db, file.source, offset),
+                    endpoints_at(db, crate::WindowScope::All, file.source, offset),
                     ungated,
                     "{} {offset:?}",
                     file.path

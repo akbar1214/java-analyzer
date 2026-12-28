@@ -1756,6 +1756,15 @@ fn closed_utf16_maven_entity_resolves_in_mapper() {
 /// `app` 的测试代码用 build-helper-maven-plugin 编译 `old` 的一个测试目录。
 #[test]
 fn classes_borrowed_by_a_maven_module_are_not_reported_missing() {
+    check_borrowed_maven_test_sources(false);
+}
+
+#[test]
+fn classes_borrowed_by_a_maven_module_respect_default_test_execution_filters() {
+    check_borrowed_maven_test_sources(true);
+}
+
+fn check_borrowed_maven_test_sources(execution_filter: bool) {
     let pom = |artifact: &str, body: &str| {
         format!(
             "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId>\
@@ -1776,6 +1785,18 @@ fn classes_borrowed_by_a_maven_module_are_not_reported_missing() {
          <plugin><artifactId>maven-compiler-plugin</artifactId><configuration><testExcludes>\
          <testExclude>skip/**</testExclude></testExcludes></configuration></plugin></plugins></build>",
     );
+    let app = if execution_filter {
+        app.replace(
+            "<configuration><testExcludes>",
+            "<executions><execution><id>default-testCompile</id><configuration><testExcludes>",
+        )
+        .replace(
+            "</testExcludes></configuration>",
+            "</testExcludes></configuration></execution></executions>",
+        )
+    } else {
+        app
+    };
     let use_path = "tools/app/src/test/java/demo/app/UseShared.java";
     let use_shared = "package demo.app;\nimport demo.shared.Shared;\nimport demo.shared.Gone;\n\
         import demo.shared.skip.Skipped;\nimport demo.other.Other;\n\
@@ -5254,6 +5275,44 @@ fn jdk_classes_win_over_copies_in_dependency_jars() {
     client.shutdown();
 }
 
+/// jar 里放错路径的类（插件 jar 的子目录里另一个版本的 `p.C`）编译器读不到：排在前面也不能代替
+/// 后面的 jar 里的那一份。
+#[test]
+fn misplaced_classes_do_not_hide_the_one_the_compiler_reads() {
+    let config = "[[module]]\nname = \"app\"\nroot = \"app\"\nsources = [\"src\"]\nclasspath = [\"../lib/plugin.jar\", \"../lib/real.jar\"]\n";
+    let caller = "package app;\n\nclass Caller {\n    Throwable cause(p.C c) {\n        return c;\n    }\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", config),
+        ("app/src/app/Caller.java", caller),
+    ]);
+    write_jar(
+        &project.path("lib/plugin.jar"),
+        &[("plugin/p/C.class", class_bytes("p/C"))],
+    );
+    let real = class_bytes_full("p/C", 0x21, "java/lang/RuntimeException", &[], None);
+    write_jar(&project.path("lib/real.jar"), &[("p/C.class", real)]);
+    let capabilities = json!({
+        "textDocument": { "diagnostic": {} },
+        "workspace": { "semanticTokens": { "refreshSupport": true } },
+    });
+    let mut client = Client::start_with_options(
+        &project.root,
+        capabilities,
+        json!({ "downloadSources": false }),
+    );
+    let url = project.url("app/src/app/Caller.java");
+    client.open(&url, caller);
+    client.wait_server_request("workspace/semanticTokens/refresh");
+    let report = client.request_raw(
+        "textDocument/diagnostic",
+        json!({ "textDocument": { "uri": url } }),
+    );
+    let items = report["items"].as_array().unwrap();
+    let errors: Vec<_> = items.iter().filter(|d| d["severity"] == 1).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    client.shutdown();
+}
+
 /// 依赖的 jar 换成工作区里另一个版本的工程后，单类型 import 指向 jar 里才有的顶层类时不报；
 /// 别的写法和 javac 拒绝的写法照常报。
 #[test]
@@ -5298,6 +5357,8 @@ fn imports_of_classes_only_the_replaced_jar_has() {
         ("common/1.1/common-1.1", "y/NewerOnly", "package y; public class NewerOnly {}"),
         ("common/1.1/common-1.1", "p/Outer", "package p; public class Outer { public static class OnlyInNewer {} }"),
         ("same/1.0/same-1.0", "z/Deleted", "package z; public class Deleted {}"),
+        ("same/1.0/same-1.0", "z/Moved", "package z; public class Moved { public static final int N = 1; public static void run() {} public class Inner {} }"),
+        ("copy/1.0/copy-1.0", "d/Late", "package d; public class Late {}"),
         ("foo/1.0/foo-1.0", "r/Twice", "package r; public class Twice {}"),
         ("bar/1.0/bar-1.0", "r/Twice", "package r; class Twice {}"),
         ("named/1.0/named-1.0", "module-info", "module named { exports n; exports n.friends to java.base; }"),
@@ -5308,19 +5369,31 @@ fn imports_of_classes_only_the_replaced_jar_has() {
     let cases: &[(&str, &str, &[&str])] = &[
         // javac 接受，不报
         ("app/src/main/java/a/Uses.java", "package a; import t.Old; class Uses { Old f; int n = Old.N; Class<?> c = Old.class; Runnable r = Old::run; Object o() { Old.run(); return new Old(); } }", &[]),
+        ("app/src/main/java/a/FullName.java", "package a; class FullName { t.Old f = new t.Old(); int n = t.Old.N; Object o = t.Old.class; Runnable r = t.Old::run; void m() { t.Old.run(); } }", &[]),
+        ("app/src/main/java/a/InAnnotation.java", "package a; @interface InAnnotation { Class<?> c(); } @InAnnotation(c = t.Old.class) class Annotated {}", &[]),
+        // 版本相同，类搬到了工作区的另一个模块
+        ("app/src/main/java/a/Moved1.java", "package a; import z.Moved; class Moved1 { Moved f; int n = Moved.N; Class<?> c = Moved.class; Runnable r = Moved::run; }", &[]),
+        ("app/src/main/java/a/Moved2.java", "package a; class Moved2 { z.Moved f = new z.Moved(); int n = z.Moved.N; Object o = z.Moved.class; Runnable r = z.Moved::run; }", &[]),
+        ("app/src/main/java/a/Clash.java", "package a; class Clash { q.w.D f; }", &[]),
+        // 同一个坐标开着两份，换掉 jar 的那份没有这个类
+        ("app/src/main/java/a/TwoCopies.java", "package a; import d.Late; class TwoCopies { Late f; Object o = d.Late.class; }", &[]),
         ("app/src/main/java/r/SamePackage.java", "package r; import r.Twice; class SamePackage { Twice f; }", &[]),
         ("app/src/test/java/a/InTests.java", "package a; import x.TestOnly; class InTests { TestOnly f; }", &[]),
         ("aaa/src/main/java/k/PublicFirst.java", "package k; import r.Twice; class PublicFirst { Twice f; }", &[]),
         // javac 接受，但这些写法不处理，照常报
         ("app/src/main/java/a/Star.java", "package a; import t.*; class Star { Old f; }", &["Cannot resolve import `t`", "Cannot resolve type `Old`"]),
-        ("app/src/main/java/a/FullName.java", "package a; class FullName { t.Old f; Object o = t.Old.class; }", &["Cannot resolve symbol `t.Old`"]),
+        ("app/src/main/java/a/MovedStatic.java", "package a; import static z.Moved.N; class MovedStatic { int n = N; }", &["Cannot resolve import `z.Moved.N`"]),
         ("app/src/main/java/a/Nested.java", "package a; import p.Outer.Valid; class Nested { Valid f; }", &["Cannot resolve import `p.Outer.Valid`"]),
         ("app/src/main/java/a/Static.java", "package a; import static t.Old.N; class Static { int n = N; }", &["Cannot resolve import `t.Old.N`"]),
         ("app/src/main/java/a/StaticNested.java", "package a; import static p.Outer.*; class StaticNested { Valid f; }", &["Cannot resolve import `p.Outer`", "Cannot resolve type `Valid`"]),
         // 版本相同：工作区的源码比装好的 jar 新，类已经删掉了
         ("app/src/main/java/a/SameVersion.java", "package a; import z.Deleted; class SameVersion { Deleted f; }", &["Cannot resolve import `z.Deleted`"]),
+        ("app/src/main/java/a/SameVersionFull.java", "package a; class SameVersionFull { Object o = z.Deleted.class; }", &["Cannot resolve symbol `z.Deleted`"]),
         // javac 拒绝
         ("app/src/main/java/a/Value.java", "package a; import t.Old; class Value { Object f = Old; Object g() { return Old.new Inner(); } }", &["Cannot resolve symbol `Old`", "Cannot resolve symbol `Old`"]),
+        ("app/src/main/java/a/FullValue.java", "package a; class FullValue { Object f = t.Old; Object g() { return t.Old.new Inner(); } }", &["Cannot resolve symbol `t.Old`", "Cannot resolve symbol `t.Old`"]),
+        ("app/src/main/java/a/FullOther.java", "package a; class FullOther { Object a = y.NewerOnly.class; Object b = x.TestOnly.class; Object c = r.Twice.class; }", &["Cannot resolve symbol `y.NewerOnly`", "Cannot resolve symbol `x.TestOnly`", "Cannot resolve symbol `r.Twice`"]),
+        ("client/src/main/java/c/NoDependency.java", "package c; import z.Moved; class NoDependency { Object o = z.Moved.class; }", &["Cannot resolve import `z.Moved`", "Cannot resolve symbol `z.Moved`"]),
         ("app/src/main/java/a/OtherProject.java", "package a; import y.NewerOnly; class OtherProject { NewerOnly f; }", &["Cannot resolve import `y.NewerOnly`"]),
         ("app/src/main/java/a/TestScope.java", "package a; import x.TestOnly; class TestScope { TestOnly f; }", &["Cannot resolve import `x.TestOnly`"]),
         ("unread/src/test/java/u/UnreadTest.java", "package u; import n.Open; class UnreadTest { Open f; }", &["Cannot resolve import `n.Open`"]),
@@ -5353,12 +5426,20 @@ fn imports_of_classes_only_the_replaced_jar_has() {
         (
             "app",
             "1.0",
-            vec![common, tests_jar, bar, foo, dependency("same", "1.0", "")],
+            vec![
+                common,
+                tests_jar,
+                bar,
+                foo,
+                dependency("same", "1.0", ""),
+                dependency("copy", "1.0", ""),
+            ],
         ),
         ("client", "1.0", vec![dependency("common", "1.1", "")]),
         ("unread", "1.0", vec![named.clone()]),
         ("twin", "1.0", vec![named.clone()]),
         ("same", "1.0", vec![]),
+        ("copy", "1.0", vec![]),
         ("reads", "1.0", vec![named]),
         ("common", "2.0", vec![]),
         ("foo", "2.0", vec![]),
@@ -5378,10 +5459,31 @@ fn imports_of_classes_only_the_replaced_jar_has() {
             format!("package kept.{artifact};\n\npublic class Kept {{}}\n"),
         ));
     }
+    files.push(("copy2/pom.xml".to_owned(), pom("copy", "1.0", &[])));
     for (path, text) in [
+        (
+            "copy2/java-analyzer.toml",
+            "[maven]\nlocal_repository = \"../m2\"\n",
+        ),
+        (
+            "copy2/src/main/java/d/Late.java",
+            "package d; public class Late {}",
+        ),
         (
             "common/src/main/java/p/Kept.java",
             "package p; public class Kept {}",
+        ),
+        (
+            "aaa/src/main/java/z/Moved.java",
+            "package z; public class Moved {}",
+        ),
+        (
+            "aaa/src/main/java/q/w/D.java",
+            "package q.w; public class D {}",
+        ),
+        (
+            "client/src/main/java/q/w.java",
+            "package q; public class w { public static class D {} }",
         ),
         (
             "common/src/main/java/q/Both.java",
@@ -5401,6 +5503,7 @@ fn imports_of_classes_only_the_replaced_jar_has() {
         ("common", "1.0"),
         ("common", "1.1"),
         ("same", "1.0"),
+        ("copy", "1.0"),
         ("foo", "1.0"),
         ("bar", "1.0"),
         ("named", "1.0"),
@@ -5468,7 +5571,10 @@ fn imports_of_classes_only_the_replaced_jar_has() {
         &project.root,
         json!({
             "textDocument": { "diagnostic": {} },
-            "workspace": { "semanticTokens": { "refreshSupport": true } },
+            "workspace": {
+                "semanticTokens": { "refreshSupport": true },
+                "workspaceEdit": { "documentChanges": true, "resourceOperations": ["rename"] },
+            },
         }),
         json!({ "downloadSources": false }),
     );
@@ -5494,6 +5600,44 @@ fn imports_of_classes_only_the_replaced_jar_has() {
         if errors != *expected {
             wrong.push(format!("{path}: {errors:?}"));
         }
+    }
+    // 全限定名和 import 一样能跳到不在依赖里的源码
+    let full = "app/src/main/java/a/Moved2.java";
+    let text = cases.iter().find(|(path, ..)| *path == full).unwrap().1;
+    let (user, source) = (
+        project.url(full),
+        project.url("aaa/src/main/java/z/Moved.java"),
+    );
+    for needle in ["Moved f", "Moved()", "Moved.N", "Moved.class", "Moved::run"] {
+        let target = definition_target(&mut client, &user, text, needle);
+        assert_eq!(target, source, "{needle}");
+        let hover = client.request_raw(
+            "textDocument/hover",
+            json!({ "textDocument": { "uri": user }, "position": position_of(text, needle, 0, 0) }),
+        );
+        assert!(
+            hover.to_string().contains("class Moved"),
+            "{needle}: {hover}"
+        );
+    }
+    // 不相干的 `q.w` 类里的嵌套类 `D` 不是包 `q.w` 里的 `D`
+    let nested = "app/src/main/java/a/Clash.java";
+    let text = cases.iter().find(|(path, ..)| *path == nested).unwrap().1;
+    let target = definition_target(&mut client, &project.url(nested), text, "D f");
+    assert_eq!(target, project.url("aaa/src/main/java/q/w/D.java"));
+    // 但不算对那个类的引用：重命名不能改到它
+    let declaration = "package z; public class Moved {}";
+    client.open(&source, declaration);
+    let at = json!({
+        "textDocument": { "uri": source },
+        "position": position_of(declaration, "Moved", 0, 0),
+        "context": { "includeDeclaration": true },
+        "newName": "Renamed",
+    });
+    for method in ["textDocument/references", "textDocument/rename"] {
+        let found = client.request_raw(method, at.clone()).to_string();
+        assert!(found.contains(source.as_str()), "{method}: {found}");
+        assert!(!found.contains(user.as_str()), "{method}: {found}");
     }
     client.shutdown();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -8682,6 +8826,184 @@ fn move_file_to_another_package_renames_it() {
     );
     assert_eq!(refused["edit"], Value::Null);
     assert_eq!(refused["problems"][0]["severity"], "error");
+    client.shutdown();
+}
+
+#[test]
+fn moving_sole_type_deletes_saved_source_only_with_safe_client_capabilities() {
+    let clean = "package a;\npublic class Source {\n    public int value() { return 7; }\n}\n";
+    for (disk, opened, resource_delete, failure_handling, expect_delete) in [
+        (clean, clean, true, Some("abort"), true),
+        (clean, clean, true, Some("transactional"), true),
+        (clean, clean, true, Some("textOnlyTransactional"), true),
+        (clean, clean, false, Some("abort"), false),
+        (clean, clean, true, None, false),
+        (clean, clean, true, Some("undo"), false),
+        // A valid but unsaved source may be moved as text; never delete it.
+        (
+            clean,
+            "package a;\npublic class Source {\n    public int value() { return 8; }\n}\n",
+            true,
+            Some("abort"),
+            false,
+        ),
+        // A file header comment and another top-level declaration must survive.
+        (
+            "package a;\npublic class Source {}\n// Keep this note.\n",
+            "package a;\npublic class Source {}\n// Keep this note.\n",
+            true,
+            Some("abort"),
+            false,
+        ),
+        (
+            "package a;\npublic class Source {}\nclass Other {}\n",
+            "package a;\npublic class Source {}\nclass Other {}\n",
+            true,
+            Some("abort"),
+            false,
+        ),
+    ] {
+        let project = TempProject::new(&[
+            ("src/a/Source.java", disk),
+            ("src/b/Target.java", "package b;\npublic class Target {}\n"),
+            (
+                "src/c/User.java",
+                "package c;\nclass User { a.Source value; }\n",
+            ),
+        ]);
+        // A macOS temporary path can be accessed through a symlink.
+        // Test the positive case using the actual non-aliased directory.
+        #[cfg(unix)]
+        let project = {
+            let mut project = project;
+            project.root = project.root.canonicalize().unwrap();
+            project
+        };
+        let resource_ops = if resource_delete {
+            json!(["create", "rename", "delete"])
+        } else {
+            json!(["create", "rename"])
+        };
+        let mut edit_caps = json!({ "documentChanges": true, "resourceOperations": resource_ops });
+        if let Some(kind) = failure_handling {
+            edit_caps["failureHandling"] = json!(kind);
+        }
+        let mut client = Client::start(
+            &project.root,
+            json!({ "workspace": { "workspaceEdit": edit_caps } }),
+        );
+        let source = project.url("src/a/Source.java");
+        let target = project.url("src/b/Target.java");
+        client.open(&source, opened);
+        let result = client.request_raw(
+            "java-analyzer/move",
+            json!({
+                "textDocument": { "uri": source }, "position": { "line": 1, "character": 14 },
+                "kind": "type", "destination": { "kind": "class", "id": "b.Target", "name": "" },
+            }),
+        );
+        assert_eq!(result["problems"], json!([]), "{result}");
+        let ops = result["edit"]["documentChanges"].as_array();
+        if expect_delete {
+            let ops = ops.expect("versioned move and resource operation");
+            let delete = ops.last().unwrap();
+            assert_eq!(delete["kind"], "delete", "{result}");
+            assert_eq!(delete["uri"], json!(source), "{result}");
+            assert_eq!(delete["options"]["recursive"], false, "{result}");
+            assert_eq!(delete["options"]["ignoreIfNotExists"], false, "{result}");
+            let source_edit = &ops[ops.len() - 2];
+            assert_eq!(
+                source_edit["textDocument"]["uri"],
+                json!(source),
+                "{result}"
+            );
+            assert_eq!(source_edit["textDocument"]["version"], 1, "{result}");
+            assert!(
+                ops[..ops.len() - 2]
+                    .iter()
+                    .any(|op| op["textDocument"]["uri"] == json!(target)),
+                "{result}"
+            );
+        } else {
+            assert!(
+                ops.is_none_or(|ops| ops.iter().all(|op| op["kind"] != "delete")),
+                "{result}"
+            );
+            assert!(!result["edit"].is_null(), "{result}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(project.path("src/a/Source.java")).unwrap(),
+            disk
+        );
+        client.shutdown();
+    }
+}
+
+#[test]
+fn moving_closed_source_retains_the_file_even_with_delete_capability() {
+    let project = TempProject::new(&[
+        ("src/a/Source.java", "package a;\npublic class Source {}\n"),
+        ("src/b/Target.java", "package b;\npublic class Target {}\n"),
+    ]);
+    let mut client = Client::start(
+        &project.root,
+        json!({
+            "workspace": { "workspaceEdit": { "documentChanges": true, "resourceOperations": ["delete"], "failureHandling": "abort" } }
+        }),
+    );
+    client.open(
+        &project.url("src/b/Target.java"),
+        "package b;\npublic class Target {}\n",
+    );
+    let source = project.url("src/a/Source.java");
+    let result = client.request_raw(
+        "java-analyzer/move",
+        json!({
+            "textDocument": { "uri": source }, "position": { "line": 1, "character": 14 },
+            "kind": "type", "destination": { "kind": "class", "id": "b.Target", "name": "" },
+        }),
+    );
+    assert_eq!(result["problems"], json!([]), "{result}");
+    assert!(!result["edit"].is_null(), "{result}");
+    assert!(
+        result["edit"]["documentChanges"]
+            .as_array()
+            .is_none_or(|ops| ops.iter().all(|op| op["kind"] != "delete")),
+        "{result}"
+    );
+    client.shutdown();
+}
+
+#[test]
+fn moving_nested_type_never_deletes_the_enclosing_source() {
+    let source_text = "package a;\npublic class Source {\n    public static class Inner {}\n}\n";
+    let project = TempProject::new(&[
+        ("src/a/Source.java", source_text),
+        ("src/b/Target.java", "package b;\npublic class Target {}\n"),
+    ]);
+    let mut client = Client::start(
+        &project.root,
+        json!({
+            "workspace": { "workspaceEdit": { "documentChanges": true, "resourceOperations": ["delete"], "failureHandling": "abort" } }
+        }),
+    );
+    let source = project.url("src/a/Source.java");
+    client.open(&source, source_text);
+    let result = client.request_raw(
+        "java-analyzer/move",
+        json!({
+            "textDocument": { "uri": source }, "position": { "line": 2, "character": 25 },
+            "kind": "type", "destination": { "kind": "class", "id": "b.Target", "name": "" },
+        }),
+    );
+    assert_eq!(result["problems"], json!([]), "{result}");
+    assert!(!result["edit"].is_null(), "{result}");
+    assert!(
+        result["edit"]["documentChanges"]
+            .as_array()
+            .is_none_or(|ops| ops.iter().all(|op| op["kind"] != "delete")),
+        "{result}"
+    );
     client.shutdown();
 }
 
