@@ -1100,3 +1100,45 @@ class Caller {{ static void caller() {throws} {{ Target.tar\u0067et(); }} }}
         assert_eq!(actual.is_ok(), allowed, "{actual:?}");
     }
 }
+
+#[test]
+fn dialog_checked_constructor_references_include_qualified_and_escaped_receivers() {
+    for (reference, throws, allowed) in [
+        ("Outer.Target::new", "", false),
+        ("Outer.Target::new", "throws Exception", true),
+        (r"Outer.Tar\u0067et::new", "", false),
+        (r"Outer.Tar\u0067et::new", "throws Exception", true),
+    ] {
+        let fx = fixture(&format!(
+            r#"
+class Outer {{
+    static class Target {{ Target$0() {{}} Target(int n) {{}} }}
+    interface Factory {{ Target create() {throws}; }}
+    static void caller() {{ Factory f = {reference}; }}
+}}
+"#
+        ));
+        let mut request = crate::ChangeSignatureRequest {
+            is_constructor: true,
+            modifier: "".into(),
+            return_type: "".into(),
+            method_name: "Target".into(),
+            parameters: Vec::new(),
+            exceptions: vec!["java.io.IOException".into()],
+        };
+        let actual = dialog_edit(&fx, &mut request);
+        assert_eq!(actual.is_ok(), allowed, "{reference}: {actual:?}");
+    }
+    let fx = fixture(
+        "class Main { Main$0() {} Main(int n) {} interface Factory { Main create(int n); } static void caller() { Factory f = Main::new; } }",
+    );
+    let mut request = crate::ChangeSignatureRequest {
+        is_constructor: true,
+        modifier: "".into(),
+        return_type: "".into(),
+        method_name: "Main".into(),
+        parameters: Vec::new(),
+        exceptions: vec!["java.io.IOException".into()],
+    };
+    assert!(dialog_edit(&fx, &mut request).is_ok());
+}
