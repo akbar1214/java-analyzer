@@ -8686,6 +8686,140 @@ fn move_file_to_another_package_renames_it() {
 }
 
 #[test]
+fn moving_sole_type_deletes_saved_source_only_with_safe_client_capabilities() {
+    let clean = "package a;\npublic class Source {\n    public int value() { return 7; }\n}\n";
+    for (disk, opened, resource_delete, failure_handling, expect_delete) in [
+        (clean, clean, true, Some("abort"), true),
+        (clean, clean, true, Some("transactional"), true),
+        (clean, clean, false, Some("abort"), false),
+        (clean, clean, true, None, false),
+        (clean, clean, true, Some("undo"), false),
+        // A valid but unsaved source may be moved as text; never delete it.
+        (
+            clean,
+            "package a;\npublic class Source {\n    public int value() { return 8; }\n}\n",
+            true,
+            Some("abort"),
+            false,
+        ),
+        // A file header comment and another top-level declaration must survive.
+        (
+            "package a;\npublic class Source {}\n// Keep this note.\n",
+            "package a;\npublic class Source {}\n// Keep this note.\n",
+            true,
+            Some("abort"),
+            false,
+        ),
+        (
+            "package a;\npublic class Source {}\nclass Other {}\n",
+            "package a;\npublic class Source {}\nclass Other {}\n",
+            true,
+            Some("abort"),
+            false,
+        ),
+    ] {
+        let project = TempProject::new(&[
+            ("src/a/Source.java", disk),
+            ("src/b/Target.java", "package b;\npublic class Target {}\n"),
+            (
+                "src/c/User.java",
+                "package c;\nclass User { a.Source value; }\n",
+            ),
+        ]);
+        let resource_ops = if resource_delete {
+            json!(["create", "rename", "delete"])
+        } else {
+            json!(["create", "rename"])
+        };
+        let mut edit_caps = json!({ "documentChanges": true, "resourceOperations": resource_ops });
+        if let Some(kind) = failure_handling {
+            edit_caps["failureHandling"] = json!(kind);
+        }
+        let mut client = Client::start(
+            &project.root,
+            json!({ "workspace": { "workspaceEdit": edit_caps } }),
+        );
+        let source = project.url("src/a/Source.java");
+        let target = project.url("src/b/Target.java");
+        client.open(&source, opened);
+        let result = client.request_raw(
+            "java-analyzer/move",
+            json!({
+                "textDocument": { "uri": source }, "position": { "line": 1, "character": 14 },
+                "kind": "type", "destination": { "kind": "class", "id": "b.Target", "name": "" },
+            }),
+        );
+        assert_eq!(result["problems"], json!([]), "{result}");
+        let ops = result["edit"]["documentChanges"].as_array();
+        if expect_delete {
+            let ops = ops.expect("versioned move and resource operation");
+            let delete = ops.last().unwrap();
+            assert_eq!(delete["kind"], "delete", "{result}");
+            assert_eq!(delete["uri"], json!(source), "{result}");
+            assert_eq!(delete["options"]["recursive"], false, "{result}");
+            assert_eq!(delete["options"]["ignoreIfNotExists"], false, "{result}");
+            let source_edit = &ops[ops.len() - 2];
+            assert_eq!(
+                source_edit["textDocument"]["uri"],
+                json!(source),
+                "{result}"
+            );
+            assert_eq!(source_edit["textDocument"]["version"], 1, "{result}");
+            assert!(
+                ops[..ops.len() - 2]
+                    .iter()
+                    .any(|op| op["textDocument"]["uri"] == json!(target)),
+                "{result}"
+            );
+        } else {
+            assert!(
+                ops.is_none_or(|ops| ops.iter().all(|op| op["kind"] != "delete")),
+                "{result}"
+            );
+            assert!(!result["edit"].is_null(), "{result}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(project.path("src/a/Source.java")).unwrap(),
+            disk
+        );
+        client.shutdown();
+    }
+}
+
+#[test]
+fn moving_nested_type_never_deletes_the_enclosing_source() {
+    let source_text = "package a;\npublic class Source {\n    public static class Inner {}\n}\n";
+    let project = TempProject::new(&[
+        ("src/a/Source.java", source_text),
+        ("src/b/Target.java", "package b;\npublic class Target {}\n"),
+    ]);
+    let mut client = Client::start(
+        &project.root,
+        json!({
+            "workspace": { "workspaceEdit": { "documentChanges": true, "resourceOperations": ["delete"], "failureHandling": "abort" } }
+        }),
+    );
+    let source = project.url("src/a/Source.java");
+    client.open(&source, source_text);
+    let result = client.request_raw(
+        "java-analyzer/move",
+        json!({
+            "textDocument": { "uri": source }, "position": { "line": 2, "character": 25 },
+            "kind": "type", "destination": { "kind": "class", "id": "b.Target", "name": "" },
+        }),
+    );
+    assert_eq!(result["problems"], json!([]), "{result}");
+    assert!(!result["edit"].is_null(), "{result}");
+    assert!(
+        result["edit"]["documentChanges"]
+            .as_array()
+            .is_none_or(|ops| ops.iter().all(|op| op["kind"] != "delete")),
+        "{result}"
+    );
+    client.shutdown();
+}
+
+#[test]
 fn move_type_to_new_file_with_a_name() {
     let project = TempProject::new(&[(
         "src/app/Outer.java",
