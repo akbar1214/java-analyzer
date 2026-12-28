@@ -818,10 +818,104 @@ impl Session {
     }
 
     fn eval_field_access(&mut self, cx: &mut Cx, access: &ast::FieldAccess) -> anyhow::Result<Val> {
+        if let Some(ast::Expr::SuperExpr(receiver)) = access.receiver() {
+            // Super field reads are lexical, unlike ordinary debugger
+            // field access which may fall back to the runtime class.
+            anyhow::ensure!(
+                receiver.qualifier().is_none(),
+                trs!(
+                    "不支持限定的 super 字段访问",
+                    "Qualified super field access is not supported"
+                )
+            );
+            let name = access.name_ref().context(incomplete())?.text();
+            return self.read_super_field(cx, &name);
+        }
         match self.field_access(cx, access, false)? {
             Access::Place(place) => self.read_place(cx, &place),
             Access::Val(val) => Ok(val),
         }
+    }
+
+    /// Resolve an unqualified super field strictly in the lexical
+    /// superclass chain. Interface candidates require a full Java member
+    /// lookup and can conflict with inherited class members; do not guess.
+    /// Keep this on the read path rather than enabling super-field writes.
+    fn read_super_field(&self, cx: &Cx, name: &str) -> anyhow::Result<Val> {
+        let vm = &cx.vm;
+        let this = vm
+            .this_object(cx.frame.thread, cx.frame.frame)?
+            .object_id()
+            .context(trs!(
+                "静态方法里没有 super",
+                "There is no super in a static method"
+            ))?;
+        let lexical = cx.frame.location.class;
+        let superclass = vm.superclass(lexical)?.context(trs!(
+            "当前类没有父类",
+            "The current class has no superclass"
+        ))?;
+        let chain = vm.class_chain(superclass)?;
+        let mut interfaces_seen = HashSet::new();
+        for (i, &class) in chain.iter().enumerate() {
+            let fields = vm.fields(class)?;
+            let mut matches = fields.iter().filter(|field| field.name == name);
+            if let Some(field) = matches.next() {
+                anyhow::ensure!(
+                    matches.next().is_none() && !field.is_synthetic(),
+                    trs!("super 字段不明确", "Ambiguous super field")
+                );
+                anyhow::ensure!(
+                    !field.is_private(),
+                    trs!(
+                        "不支持访问 private super 字段",
+                        "Private super field access is not supported"
+                    )
+                );
+                if field.is_package_private() {
+                    // Do not walk a package-private candidate through a
+                    // class outside its runtime package. Same binary
+                    // package names in different loaders are not enough.
+                    let lexical_signature = vm.class_signature(lexical)?;
+                    let lexical_package = lexical_signature.rsplit_once('/').map(|(pkg, _)| pkg);
+                    let lexical_loader = vm.class_loader(lexical)?;
+                    for &ancestor in &chain[..=i] {
+                        let signature = vm.class_signature(ancestor)?;
+                        anyhow::ensure!(
+                            signature.rsplit_once('/').map(|(pkg, _)| pkg) == lexical_package
+                                && vm.class_loader(ancestor)? == lexical_loader,
+                            trs!(
+                                "super 字段不在同一包中",
+                                "Package-private super field is not accessible"
+                            )
+                        );
+                    }
+                }
+                // The instance already exists. Reading the field through
+                // JDWP needs no method call or extra class initialization.
+                return field_value(vm, class, field.clone(), this);
+            }
+            // Before continuing to a more distant class, prove that no
+            // nearer interface can contribute a competing field.
+            let mut interfaces = vm.interfaces(class)?.as_ref().clone();
+            while let Some(interface) = interfaces.pop() {
+                if !interfaces_seen.insert(interface) {
+                    continue;
+                }
+                anyhow::ensure!(
+                    !vm.fields(interface)?.iter().any(|field| field.name == name),
+                    trs!(
+                        "不支持解析 super 的接口字段",
+                        "Super field lookup with an interface candidate is not supported"
+                    )
+                );
+                interfaces.extend(vm.interfaces(interface)?.iter().copied());
+            }
+        }
+        bail!(tr!(
+            "父类没有字段 `{name}`",
+            "Superclass has no field `{name}`"
+        ))
     }
 
     fn field_access(

@@ -495,14 +495,23 @@ impl Checker {
                     "array dimensions without a length"
                 ))
             }
-            E::SuperExpr(_)
+            E::SuperExpr(receiver)
                 if expr
                     .syntax()
                     .parent()
                     .and_then(ast::MethodCall::cast)
-                    .is_none() =>
+                    .is_none()
+                    && (receiver.qualifier().is_some()
+                        || expr
+                            .syntax()
+                            .parent()
+                            .and_then(ast::FieldAccess::cast)
+                            .is_none()) =>
             {
-                Some(trs!(" `super` 字段访问", "`super` field access"))
+                Some(trs!(
+                    " 限定的或独立的 `super`",
+                    "qualified or standalone `super`"
+                ))
             }
             _ => None,
         })

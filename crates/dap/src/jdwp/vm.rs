@@ -81,6 +81,8 @@ const INVOKE_NONVIRTUAL: i32 = 0x02;
 /// 类的状态位：已准备好（方法、字段可以查询）
 pub const CLASS_STATUS_PREPARED: i32 = 2;
 const ACC_PUBLIC: i32 = 0x0001;
+const ACC_PRIVATE: i32 = 0x0002;
+const ACC_PROTECTED: i32 = 0x0004;
 const ACC_STATIC: i32 = 0x0008;
 const ACC_FINAL: i32 = 0x0010;
 const ACC_BRIDGE: i32 = 0x0040;
@@ -165,6 +167,14 @@ pub struct FieldInfo {
 }
 
 impl FieldInfo {
+    pub fn is_private(&self) -> bool {
+        self.modifiers & ACC_PRIVATE != 0
+    }
+
+    pub fn is_package_private(&self) -> bool {
+        self.modifiers & (ACC_PUBLIC | ACC_PRIVATE | ACC_PROTECTED) == 0
+    }
+
     pub fn is_static(&self) -> bool {
         self.modifiers & ACC_STATIC != 0
     }
