@@ -707,6 +707,147 @@ fn collections_expand_to_their_elements() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Logical collection summaries must not confuse application backing
+/// fields with the virtual Map.Entry/Collection contract.
+#[test]
+fn logical_collection_views_use_real_entries() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("logical-collection-trust");
+    let source = dir.join("src/demo/Coll.java");
+    let text = r#"package demo;
+import java.util.*;
+import java.util.concurrent.*;
+public class Coll {
+    static int reads;
+    static class Computed implements Map.Entry<String,Integer> {
+        final String key = "raw"; final Integer value = -1;
+        public String getKey() { reads++; return "computed"; }
+        public Integer getValue() { reads++; return 42; }
+        public Integer setValue(Integer v) { throw new UnsupportedOperationException(); }
+    }
+    static class OverrideEntry extends AbstractMap.SimpleEntry<String,Integer> {
+        OverrideEntry() { super("raw", -2); }
+        @Override public String getKey() { reads++; return "overridden"; }
+        @Override public Integer getValue() { reads++; return null; }
+    }
+    static class BrokenEntry implements Map.Entry<String,Integer> {
+        final String key = "raw-broken"; final Integer value = -3;
+        public String getKey() { reads++; throw new IllegalStateException("broken entry"); }
+        public Integer getValue() { reads++; return 43; }
+        public Integer setValue(Integer v) { throw new UnsupportedOperationException(); }
+    }
+    static class ViewMap extends AbstractMap<String,Integer> {
+        final Set<Map.Entry<String,Integer>> entries;
+        ViewMap(Set<Map.Entry<String,Integer>> e) { entries = e; }
+        @Override public Set<Map.Entry<String,Integer>> entrySet() { return entries; }
+    }
+    static class VirtualList extends ArrayList<String> {
+        @Override public int size() { return 2; }
+        @Override public String get(int i) { return List.of("a", "b").get(i); }
+        @Override public Object[] toArray() { return new Object[] {"a", "b"}; }
+    }
+    public static void main(String[] args) {
+        Map<String,Integer> computed = new ViewMap(Collections.singleton(new Computed()));
+        Map<String,Integer> overridden = new ViewMap(Collections.singleton(new OverrideEntry()));
+        Map<String,Integer> mixed = new ViewMap(new LinkedHashSet<>(List.of(new BrokenEntry(), new Computed())));
+        List<String> virtual = new VirtualList();
+        List<String> wrapped = Collections.unmodifiableList(virtual);
+        List<String> empty = new ArrayList<>();
+        Map<String,Integer> hash = new HashMap<>(Map.of("k", 42));
+        Map<String,Integer> linked = new LinkedHashMap<>(Map.of("k", 42));
+        Map<String,Integer> sorted = new TreeMap<>(Map.of("k", 42));
+        Map<String,Integer> table = new Hashtable<>(Map.of("k", 42));
+        Map<String,Integer> concurrent = new ConcurrentHashMap<>(Map.of("k", 42));
+        Map<String,Integer> skip = new ConcurrentSkipListMap<>(Map.of("k", 42));
+        Map<String,Integer> immutable = Map.of("k", 42);
+        System.out.println("stop " + virtual.size()); // breakpoint
+    }
+}
+"#;
+    write(&source, text);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Coll", "projectRoot":dir, "classPaths":[out], "javaExec":java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source}, "breakpoints":[{"line":line_of(text, "// breakpoint")}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, ..) = client.top_frame(thread);
+    let locals = client.locals(frame);
+    assert_eq!(client.evaluate(frame, "reads"), "0");
+    let hover = client.request(
+        "evaluate",
+        json!({"expression":"computed", "frameId":frame, "context":"hover"}),
+    );
+    let fields = client.variables(hover["variablesReference"].as_i64().unwrap());
+    value_of(&fields, "entries");
+    assert_eq!(client.evaluate(frame, "reads"), "0");
+
+    for (name, entry_type, key, value) in [
+        ("computed", "Coll$Computed", "\"computed\"", "42"),
+        ("overridden", "Coll$OverrideEntry", "\"overridden\"", "null"),
+    ] {
+        let rows = client.variables(value_of(&locals, name).2);
+        assert_eq!(rows.len(), 1, "{name}: {rows:?}");
+        assert_eq!(after_id(&rows[0].1, entry_type), format!("{key}:{value}"));
+        let parts = client.variables(rows[0].2);
+        assert_eq!(value_of(&parts, "key").1, key);
+        assert_eq!(value_of(&parts, "value").1, value);
+    }
+    assert_eq!(client.evaluate(frame, "reads"), "4");
+
+    // A throwing getter must not fabricate raw values or hide good siblings.
+    let rows = client.variables(value_of(&locals, "mixed").2);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows[0].1.contains("broken entry"), "{rows:?}");
+    assert_eq!(after_id(&rows[1].1, "Coll$Computed"), "\"computed\":42");
+    let raw = client.variables(rows[0].2);
+    assert_eq!(value_of(&raw, "key").1, "\"raw-broken\"");
+    assert_eq!(client.evaluate(frame, "reads"), "7");
+
+    for name in ["virtual", "wrapped"] {
+        let value = value_of(&locals, name);
+        assert!(
+            !value.1.contains("size=0") && value.2 != 0,
+            "{name}: {value:?}"
+        );
+        let rows = client.variables(value.2);
+        assert_eq!(rows.len(), 2, "{name}: {rows:?}");
+        assert_eq!(rows[0].1, "\"a\"");
+        assert_eq!(rows[1].1, "\"b\"");
+    }
+    assert_eq!(value_of(&locals, "empty").2, 0);
+    for (name, entry_type) in [
+        ("hash", "HashMap$Node"),
+        ("linked", "LinkedHashMap$Entry"),
+        ("sorted", "TreeMap$Entry"),
+        ("table", "Hashtable$Entry"),
+        ("concurrent", "ConcurrentHashMap$MapEntry"),
+        ("skip", "AbstractMap$SimpleImmutableEntry"),
+        ("immutable", "KeyValueHolder"),
+    ] {
+        let rows = client.variables(value_of(&locals, name).2);
+        assert_eq!(rows.len(), 1, "{name}: {rows:?}");
+        assert_eq!(after_id(&rows[0].1, entry_type), "\"k\":42");
+        let parts = client.variables(rows[0].2);
+        assert_eq!(value_of(&parts, "key").1, "\"k\"");
+        assert_eq!(value_of(&parts, "value").1, "42");
+    }
+    assert_eq!(client.evaluate(frame, "reads"), "7");
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_event("terminated");
+    assert!(client.output.contains("stop 2"), "{}", client.output);
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// 模仿 Hibernate 的类：包名、类名和字段名和真的一样，加载时给 `demo.Lazy.loads` 加一。
 const HIBERNATE_SOURCES: &[(&str, &str)] = &[
     (
