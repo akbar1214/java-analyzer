@@ -1373,6 +1373,14 @@ app:
                 "{value}: {got:?}"
             );
         }
+        let multiline = "probe: {first: ok,\n  fake: 2\nafter: 1\n";
+        assert_eq!(
+            collect(multiline, true)
+                .iter()
+                .map(|(key, _, _)| key.as_str())
+                .collect::<Vec<_>>(),
+            ["probe", "after"]
+        );
         let text = "app:\n  users:\n    - {first: ok, second: [a, b]}\n    - {first: fine}\n";
         let got = collect(text, true);
         assert_eq!(
