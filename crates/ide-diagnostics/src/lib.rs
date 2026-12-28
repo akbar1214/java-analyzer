@@ -13594,6 +13594,9 @@ record Explicit<T>(T... values) {
     @SafeVarargs public Explicit(T... values) { this.values = values; }
 }
 class Ordinary { @SafeVarargs Ordinary() {} }
+//- /SafeVarargs.java
+package java.lang;
+public @interface SafeVarargs {}
 "#,
         );
         let invalid: Vec<_> = diags
