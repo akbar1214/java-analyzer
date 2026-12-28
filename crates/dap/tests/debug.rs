@@ -6222,6 +6222,8 @@ public class Main {
     assert_eq!(client.evaluate(frame, "trace"), "\"ZNB\"");
     ok(&mut client, "n += rhs()", "12");
     ok(&mut client, "(n) += boxed", "14");
+    ok(&mut client, "n += (flag ? 1 : 2L)", "16");
+    ok(&mut client, "n = 14", "14");
     assert_eq!(client.evaluate(frame, "trace"), "\"ZNBR\"");
 
     for expr in ["n += broad", "n += \"s\"", "flag += 1", "f &= 2"] {
@@ -6238,6 +6240,9 @@ public class Main {
         "nums[index()] += rhs()",
         "n += (n = rhs())",
         "n += ++n",
+        "flag += rhs()",
+        "f &= rhs()",
+        "n += (true ? rhs() : 1)",
         "touch(); n += rhs();",
     ] {
         let result = repl(&mut client, expr);
