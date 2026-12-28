@@ -2750,6 +2750,134 @@ package p;
         assert_eq!(actual[0].file_id, fx.file_by_path("/p/Child.java").file_id);
     }
 
+    #[test]
+    fn transitive_generic_diamond_contracts_deduplicate_and_override_routes() {
+        let fx = test_fixture::fixture(
+            r#"
+//- /p/Root.java
+package p;
+interface Root<T> {
+    @GetMapping("/trans/root") String read(T value);
+    @GetMapping("/trans/fixed") String read(int value);
+    @GetMapping("/trans/old") String changed(T value);
+    @GetMapping("/trans/plain") String plain(T value);
+}
+class Arg {}
+//- /p/Middle.java
+package p;
+interface Middle<T> extends Root<T> {
+    @Override @GetMapping("/trans/new") String changed(T value);
+}
+//- /p/Left.java
+package p; interface Left<T> extends Middle<T> {}
+//- /p/Right.java
+package p; interface Right<T> extends Middle<T> {}
+//- /p/Diamond.java
+package p; interface Diamond extends Left<Arg>, Right<Arg> {}
+//- /p/Controller.java
+package p;
+@RestController class Controller implements Diamond {
+    public String read(Arg value){ return ""; }
+    public String read(int value){ return ""; }
+    public String changed(Arg value){ return ""; }
+    public String plain(Arg value){ return ""; }
+}
+//- /p/Client.java
+package p;
+@FeignClient("svc") interface Client extends Left<Arg> {}
+//- /p/DiamondClient.java
+package p;
+@FeignClient("svc") interface DiamondClient extends Diamond {}
+//- /p/RejectedClient.java
+package p;
+@FeignClient("svc") interface RejectedClient extends Root<Arg> {
+    @Override String plain(Arg value);
+}
+"#,
+        );
+        let all = super::workspace_endpoints(&fx.db);
+        let routes = ["/trans/root", "/trans/fixed", "/trans/new", "/trans/plain"];
+        for name in ["Controller", "Client", "DiamondClient"] {
+            let found: Vec<_> = all
+                .iter()
+                .filter(|e| e.class_name.as_deref() == Some(name))
+                .collect();
+            assert_eq!(found.len(), routes.len(), "{name}: {found:?}");
+            for path in routes {
+                assert!(
+                    found.iter().any(|e| e.path == path),
+                    "{name} missing {path}: {found:?}"
+                );
+            }
+        }
+        assert!(
+            !all.iter()
+                .any(|e| e.class_name.as_deref() == Some("RejectedClient")
+                    && e.path == "/trans/plain"),
+            "{all:?}"
+        );
+        let source = fx.file_by_path("/p/Middle.java").file_id;
+        assert!(
+            all.iter()
+                .filter(|e| e.is_client() && e.path == "/trans/new")
+                .all(|e| e.file_id == source),
+            "{all:?}"
+        );
+    }
+
+    #[test]
+    fn transitive_conflicting_sibling_routes_are_not_guessed_and_nearer_prefix_wins() {
+        let fx = test_fixture::fixture(
+            r#"
+//- /p/First.java
+package p;
+interface First { @GetMapping("/conflict/first") String read(int value); }
+//- /p/Second.java
+package p;
+interface Second { @GetMapping("/conflict/second") String read(int value); }
+//- /p/Both.java
+package p; interface Both extends First, Second {}
+//- /p/ConflictController.java
+package p;
+@RestController class ConflictController implements Both { public String read(int value){return "";} }
+//- /p/ConflictClient.java
+package p;
+@FeignClient("svc") interface ConflictClient extends Both {}
+//- /p/PrefixRoot.java
+package p;
+@RequestMapping("/root-prefix") interface PrefixRoot { @GetMapping("/value") String read(int value); }
+//- /p/PrefixMiddle.java
+package p;
+@RequestMapping("/middle-prefix") interface PrefixMiddle extends PrefixRoot {}
+//- /p/PrefixLeaf.java
+package p; interface PrefixLeaf extends PrefixMiddle {}
+//- /p/PrefixController.java
+package p;
+@RestController class PrefixController implements PrefixLeaf { public String read(int value){return "";} }
+//- /p/PrefixClient.java
+package p;
+@FeignClient("svc") interface PrefixClient extends PrefixLeaf {}
+"#,
+        );
+        let all = super::workspace_endpoints(&fx.db);
+        // Runtime MVC and Feign choose different sibling declarations; do
+        // not invent both routes or rely on reflection enumeration order.
+        assert!(
+            !all.iter().any(|e| e.path.starts_with("/conflict/")),
+            "{all:?}"
+        );
+        assert!(
+            all.iter()
+                .any(|e| e.path == "/middle-prefix/value" && !e.is_client()),
+            "{all:?}"
+        );
+        assert!(
+            !all.iter().any(|e| e.path == "/root-prefix/value"
+                || e.path == "/middle-prefix/value" && e.is_client()),
+            "{all:?}"
+        );
+    }
+
     /// #182：抽象基类上的处理方法，用具体子类的类级前缀，端点在基类的方法声明上。
     /// 基类自己的那条仍然保留。
     #[test]
