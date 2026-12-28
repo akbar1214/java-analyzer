@@ -440,6 +440,94 @@ class Far {
             .unwrap();
     }
 
+    #[test]
+    fn restricted_reference_search_preserves_full_search_filter_order() {
+        let project = Project::of(
+            r#"
+//- /p/Base.java
+package p;
+public class Base {
+    public int field;
+    private int hidden;
+    public Base() {}
+    public int run(int a) {
+        class Local { int field; }
+        hidden++;
+        return a + field + hidden;
+    }
+}
+//- /p/Z.java
+package p;
+class Z extends Base {
+    /** {@link Base#run(int)} */
+    int use() { return run(field) + new Base().field; }
+}
+//- /p/A.java
+package p;
+class A { int use(Base b) { return b.run(b.field); } }
+//- /lib/p/Library.java
+package p;
+class Library { int use(Base b) { return b.run(b.field); } }
+"#,
+        );
+        project
+            .host
+            .analysis(WindowScope::All)
+            .with_db(|db| {
+                let platform = hir::Platform::of_workspace(db);
+                let base = hir::lookup_class(db, platform, "p/Base").unwrap();
+                let data = hir::class_data(db, base).unwrap();
+                let mut definitions = vec![hir::Definition::Class(base)];
+                definitions.extend(data.fields.iter().enumerate().map(|(idx, _)| {
+                    hir::Definition::Field(hir::FieldId {
+                        class: base,
+                        idx: idx as u32,
+                    })
+                }));
+                definitions.extend(data.methods.iter().enumerate().map(|(idx, _)| {
+                    hir::Definition::Method(hir::MethodId {
+                        class: base,
+                        idx: idx as u32,
+                    })
+                }));
+                let source = |path| {
+                    base_db::file_entry(db, FileId(project.id(path) as u32))
+                        .unwrap()
+                        .source
+                };
+                let base_source = source("/p/Base.java");
+                let a = source("/p/A.java");
+                let z = source("/p/Z.java");
+                let library = source("/lib/p/Library.java");
+                for def in definitions {
+                    let full =
+                        ide_db::search::find_references_with_docs(db, WindowScope::All, &def);
+                    for only in [
+                        vec![],
+                        vec![base_source],
+                        vec![z],
+                        vec![library],
+                        vec![a, z, a],
+                        vec![library, a, base_source, z],
+                        vec![z, a, base_source],
+                    ] {
+                        let restricted =
+                            ide_db::search::find_references_with_docs_in(db, &def, &only);
+                        let expected: Vec<_> = full
+                            .iter()
+                            .copied()
+                            .filter(|reference| {
+                                only.iter()
+                                    .any(|file| file.file_id(db) == reference.file_id)
+                            })
+                            .collect();
+                        assert_eq!(restricted, expected, "{def:?}, {only:?}");
+                    }
+                }
+            })
+            .unwrap();
+    }
+
     /// 编辑方法体之后只看编辑过的文件，不再核对别的文件的语法树。
     #[test]
     fn body_edit_searches_only_the_edited_file() {
