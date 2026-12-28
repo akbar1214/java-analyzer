@@ -11,18 +11,18 @@
 
 use std::sync::Arc;
 
-use base_db::{Db, FileId, FileKind, ModuleId, SourceFile, WindowScope, workspace};
+use base_db::{workspace, Db, FileId, FileKind, ModuleId, SourceFile, WindowScope};
 use hir::Definition;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
 use syntax::{
-    SyntaxKind, SyntaxNode, TextRange, TextSize,
     ast::{self, AstNode},
+    SyntaxKind, SyntaxNode, TextRange, TextSize,
 };
 
 use crate::{
-    SymbolKind,
     navigation::{NavFile, NavigationTarget},
+    SymbolKind,
 };
 
 /// 端点在哪一边。
@@ -1838,7 +1838,7 @@ class Child extends Example { void work() {} }
     /// （只有客户端端点需要跨文件匹配），悬停要列出继承来的路由，仍然查整个工作区。
     #[test]
     fn plain_methods_skip_workspace_endpoints() {
-        use crate::{FilePosition, hover, navigation};
+        use crate::{hover, navigation, FilePosition};
         let text = r#"
 //- /p/Api.java
 package p;
@@ -1939,7 +1939,7 @@ package p;
     /// 不为找契约的实现逐个解析继承了别的类型的文件。
     #[test]
     fn non_web_workspace_skips_contract_shapes() {
-        use crate::{FilePosition, hover};
+        use crate::{hover, FilePosition};
         let text = r#"
 //- /p/Shape.java
 package p;
@@ -2293,7 +2293,7 @@ package p;
 
     #[test]
     fn same_name_endpoint_import_edits_rebind_without_shape_changes() {
-        use super::{Endpoint, Scan, file_shapes};
+        use super::{file_shapes, Endpoint, Scan};
         use base_db::salsa::Setter;
         use std::sync::Arc;
         let mut fx = test_fixture::fixture(
@@ -2320,11 +2320,9 @@ import a.Shared;
             routes(&fx),
             vec![("GET /a/value".to_owned(), Some("Controller".to_owned()))]
         );
-        assert!(
-            super::workspace_endpoints(&fx.db)
-                .iter()
-                .any(|e| e.is_client() && e.route() == "GET /a/value")
-        );
+        assert!(super::workspace_endpoints(&fx.db)
+            .iter()
+            .any(|e| e.is_client() && e.route() == "GET /a/value"));
         for source in [controller, client] {
             let before = file_shapes(&fx.db, source, Scan::Workspace);
             let text = source
