@@ -1695,6 +1695,7 @@ fn import_diagnostics(
             {
                 static_import_member(
                     db,
+                    file,
                     platform,
                     class,
                     last.as_str(),
@@ -1941,6 +1942,7 @@ fn borrowed_import(
 /// 拿不准时宁可放过。
 fn static_import_member(
     db: &dyn Db,
+    file: SourceFile,
     platform: hir::Platform,
     class: hir::ClassId,
     member: &str,
@@ -1950,42 +1952,150 @@ fn static_import_member(
     if !hierarchy_is_resolved(db, class) || typeck::lombok_involved(db, class) {
         return;
     }
+    let scope = hir::file_scope(db, file);
+    let package = scope.package();
     let receiver = hir::Ty::class(class);
-    let mut found = false;
-    let mut is_static = false;
-    if let Some(field) = hir::lookup_field(db, platform, &receiver, member) {
-        found = true;
-        // 拿不到修饰符时从宽当成静态
-        is_static |= hir::field_flags(db, field.id).is_none_or(|flags| flags.is_static());
-    }
-    let methods = hir::lookup_methods(db, platform, &receiver, member);
-    if !methods.is_empty() {
-        found = true;
-        is_static |= methods.iter().any(|method| {
-            hir::method_data(db, method.id).is_some_and(|data| data.flags.is_static())
-        });
-    }
-    // 成员类型：静态导入一个静态嵌套类型（含接口里隐式 static 的成员类型）才是合法的；
-    // 非静态成员类型要靠外层实例，静态导入找不到它。
-    if let Some(member_class) = hir::member_type(db, class, member) {
-        if hir::class_header(db, member_class).is_some_and(|data| data.flags.is_static()) {
+    let accessible =
+        |flags, declaring| static_import_accessible(db, class, declaring, flags, package);
+    let mut found_static = false;
+    let field = match hir::inherited_field(db, platform, &receiver, member) {
+        hir::InheritedField::One(field) => Some(field),
+        hir::InheritedField::None => None,
+        hir::InheritedField::Ambiguous => {
+            // One import may name several inherited fields. Preserve the original
+            // conservative handling when there is no unique field to test.
+            if hir::lookup_field(db, platform, &receiver, member).is_some_and(|field| {
+                hir::field_flags(db, field.id).is_none_or(|flags| flags.is_static())
+            }) {
+                return;
+            }
+            None
+        }
+    };
+    if let Some(field) = field {
+        let Some(flags) = hir::field_flags(db, field.id) else {
             return;
+        };
+        if flags.is_static() {
+            found_static = true;
+            if accessible(flags, field.id.class) {
+                return;
+            }
         }
     }
-    if found && is_static {
-        return;
+    for method in hir::lookup_methods(db, platform, &receiver, member) {
+        if let Some(data) = hir::method_data(db, method.id) {
+            if data.flags.is_static() {
+                found_static = true;
+                if accessible(data.flags, method.id.class) {
+                    return;
+                }
+            }
+        }
     }
+    // Member types can be inherited along multiple paths. A direct declaration
+    // hides ancestors on that path, but an accessible declaration on another
+    // path can still make the import valid. Do not reject a mixed type/method/
+    // field import when any accessible static declaration exists.
+    let mut pending = vec![class];
+    let mut visited = FxHashSet::default();
+    while let Some(current) = pending.pop() {
+        if !visited.insert(current) {
+            continue;
+        }
+        if let Some(nested) = hir::nested_class(db, current, member) {
+            let Some(data) = hir::class_header(db, nested) else {
+                return;
+            };
+            if data.flags.is_static() {
+                found_static = true;
+                let declaring = hir::outer_class(db, nested).unwrap_or(current);
+                if accessible(data.flags, declaring) {
+                    return;
+                }
+            }
+            continue;
+        }
+        pending.extend(hir::direct_supers(db, current).iter().copied());
+    }
+    let (message, code) = if found_static {
+        (
+            base_db::tr!(
+                "不能访问静态导入的成员 `{}`",
+                "Static import member `{}` is not accessible",
+                member
+            ),
+            DiagnosticCode::InaccessibleMember,
+        )
+    } else {
+        (
+            base_db::tr!(
+                "无法解析静态导入的成员 `{}`",
+                "Cannot resolve static import member `{}`",
+                member
+            ),
+            DiagnosticCode::UnresolvedImport,
+        )
+    };
     out.push(Diagnostic {
         range,
-        message: base_db::tr!(
-            "无法解析静态导入的成员 `{}`",
-            "Cannot resolve static import member `{}`",
-            member
-        ),
+        message,
         severity: Severity::Error,
-        code: DiagnosticCode::UnresolvedImport,
+        code,
         unused: false,
     });
+}
+
+/// JLS 7.5.3: access at an import declaration is not inside a class body,
+/// even if the compilation unit later declares a subclass of the qualifier.
+fn static_import_accessible(
+    db: &dyn Db,
+    qualifier: hir::ClassId,
+    declaring: hir::ClassId,
+    flags: hir::Modifiers,
+    package: &str,
+) -> bool {
+    use hir::Visibility;
+    let declaring_name = declaring.binary_name(db);
+    if declaring_name.contains('\\') || package.contains('\\') {
+        // Package comparison is uncertain for unnormalized Unicode escapes.
+        return true;
+    }
+    let declaring_package = declaring_name
+        .rsplit_once('/')
+        .map_or("", |(package, _)| package);
+    match flags.visibility() {
+        Visibility::Public => true,
+        Visibility::Private => false,
+        Visibility::Protected => declaring_package == package,
+        Visibility::Package => {
+            if declaring_package != package {
+                return false;
+            }
+            // A package-private declaration is not inherited through a class
+            // in a different package, even if a later subclass returns to the
+            // original package. Named imports use the qualifier's members.
+            let mut pending = vec![qualifier];
+            let mut visited = FxHashSet::default();
+            while let Some(current) = pending.pop() {
+                if current == declaring {
+                    return true;
+                }
+                if !visited.insert(current) {
+                    continue;
+                }
+                let name = current.binary_name(db);
+                if name.contains('\\') {
+                    return true;
+                }
+                if name.rsplit_once('/').map_or("", |(package, _)| package) != declaring_package {
+                    continue;
+                }
+                pending.extend(hir::direct_supers(db, current).iter().copied());
+            }
+            false
+        }
+    }
 }
 
 /// 可以简化的写法（快速修复用）。
@@ -11370,7 +11480,11 @@ public class Handles {
             .filter(|(_, code, _)| *code == DiagnosticCode::InaccessibleMember)
             .map(|(path, _, text)| (path.as_str(), text.as_str()))
             .collect();
-        assert_eq!(inaccessible, [("/b/Use.java", "drop")], "{errors:#?}");
+        assert_eq!(
+            inaccessible,
+            [("/b/Use.java", "a.Handles.drop"), ("/b/Use.java", "drop")],
+            "{errors:#?}"
+        );
         assert!(
             errors
                 .iter()
