@@ -531,6 +531,9 @@ pub(super) fn inline_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
                     };
                     other.is_some_and(|other| {
                         hir::strict_expr_constant(ctx.db, &infer, other.syntax()).is_ok()
+                            || refs
+                                .iter()
+                                .any(|r| other.syntax().text_range().contains_range(r.range))
                     })
                 });
             if changes_constant_semantics && constant_value().is_some() {

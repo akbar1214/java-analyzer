@@ -4300,6 +4300,7 @@ fn assist_inline_variable_preserves_static_type_and_target_typing() {
         "class Main { int side() { return 1; } int pick(int a, int b) { return a+b; } int f(Integer n) { int v$0 = n; return pick(side(), v); } }",
         "class Main { int pick(Object x) { return 1; } int pick(String x) { return 2; } int f() { Object v$0 = \"x\"; { class Object {} return pick(v); } } }",
         "class Main { boolean f() { String v$0 = \"a\"; return (v + \"b\") == \"ab\"; } }",
+        "class Main { boolean f() { String v$0 = \"a\"; return (v + v) == \"aa\"; } }",
         "class Main { int pick(int x) { return 1; } int pick(byte x) { return 2; } int f(boolean flag) { int v$0 = 1; return pick(flag ? v : (byte) 2); } }",
     ] {
         let fx = fixture(source);
