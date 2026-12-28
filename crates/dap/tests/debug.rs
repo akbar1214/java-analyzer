@@ -6978,3 +6978,193 @@ public class CastOverload {
     std::fs::remove_dir_all(&dir).ok();
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
+
+/// A qualified interface-super invocation selects the lexical direct
+/// superinterface's default, not the superclass or the runtime override.
+#[test]
+fn evaluate_direct_interface_super_default_dispatch() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("interface-super");
+    let source = dir.join("src/demo/QualifiedSuper.java");
+    let out = dir.join("out");
+    let valid = [
+        "Direct.super.pick((Object) \"x\")",
+        "Direct.super.pick(\"x\")",
+        "QualifiedSuper.Direct.super.pick(\"x\")",
+        "Direct.super.inherited()",
+        "Direct.super.shadow()",
+        "Direct.super.required((Object) \"x\")",
+        "Direct.super.staticPick((Object) \"x\")",
+        "super.pick(\"x\")",
+        "pick(\"x\")",
+        "this.pick(\"x\")",
+    ];
+    let invalid = [
+        "Ancestor.super.inherited()",
+        "Other.super.pick(\"x\")",
+        "Outside.super.secret()",
+        "Direct.super.stat()",
+        "Direct.super.staticPick(\"x\")",
+        "Direct.super.required()",
+        "Direct.super.ambiguous(null)",
+    ];
+    let mut program = r#"package demo;
+public class QualifiedSuper {
+    static int calls;
+    interface Ancestor {
+        default int inherited() { return 15; }
+        default int shadow() { return 16; }
+    }
+    interface MoreSpecific extends Ancestor {
+        default int shadow() { return 17; }
+    }
+    interface Direct extends Ancestor, MoreSpecific {
+        default int pick(Object x) { return 11; }
+        default int pick(String x) { return 12; }
+        default int required(Object x) { return 19; }
+        int required();
+        private int secret() { calls++; return 98; }
+        static int stat() { calls++; return 99; }
+        static int staticPick(String x) { calls++; return 93; }
+        default int staticPick(Object x) { return 13; }
+        default int ambiguous(String x) { calls++; return 96; }
+        default int ambiguous(Integer x) { calls++; return 97; }
+    }
+    interface Other { default int pick(String x) { calls++; return 95; } }
+    static class Base {
+        public int pick(Object x) { return 21; }
+        public int inherited() { return 25; }
+        public int shadow() { return 26; }
+        public int required() { calls++; return 27; }
+        public int secret() { calls++; return 28; }
+        public static int stat() { calls++; return 29; }
+        public int staticPick(Object x) { calls++; return 24; }
+        public int ambiguous(Object x) { calls++; return 30; }
+    }
+    static class Lexical extends Base implements Direct, Outside {
+        public int pick(Object x) { return 31; }
+        public int pick(String x) { return 32; }
+        public int inherited() { return 35; }
+        public int shadow() { return 36; }
+        public int required() { return 37; }
+        void stop() {
+            System.out.println("stop");
+"#
+    .to_owned();
+    let line = program.lines().count();
+    for expression in valid {
+        program.push_str(&format!("            System.out.println({expression});\n"));
+    }
+    program.push_str(
+        r#"
+        }
+    }
+    static class Leaf extends Lexical {
+        public int pick(Object x) { return 41; }
+        public int pick(String x) { return 42; }
+    }
+    public static void main(String[] args) { new Leaf().stop(); }
+}
+interface Outside { private int secret() { QualifiedSuper.calls++; return 94; } }
+"#,
+    );
+    write(&source, &program);
+    javac(&jdk, &out, &[&source]);
+    let oracle = Command::new(java(&jdk))
+        .args(["-cp", out.to_str().unwrap(), "demo.QualifiedSuper"])
+        .output()
+        .unwrap();
+    assert!(oracle.status.success(), "{:?}", oracle.stderr);
+    let stdout = String::from_utf8(oracle.stdout).unwrap();
+    let expected: Vec<_> = stdout.lines().skip(1).collect();
+    assert_eq!(
+        expected,
+        ["11", "12", "12", "15", "17", "19", "13", "21", "42", "42"]
+    );
+
+    let invalid_source = dir.join("invalid/demo/QualifiedSuper.java");
+    write(
+        &invalid_source,
+        &program.replace(
+            "System.out.println(\"stop\");",
+            &invalid
+                .iter()
+                .map(|expr| format!("System.out.println({expr});"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+    );
+    let invalid_out = dir.join("invalid-out");
+    std::fs::create_dir_all(&invalid_out).unwrap();
+    let result = Command::new(tool(&jdk, "javac"))
+        .args(["-encoding", "UTF-8", "-XDrawDiagnostics", "-d"])
+        .arg(&invalid_out)
+        .arg(&invalid_source)
+        .output()
+        .unwrap();
+    let errors = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        !result.status.success(),
+        "javac accepted invalid interface-super"
+    );
+    assert_eq!(
+        errors
+            .lines()
+            .filter(|line| line.contains("compiler.err."))
+            .count(),
+        invalid.len(),
+        "{errors}"
+    );
+
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({
+            "mainClass": "demo.QualifiedSuper", "projectRoot": dir, "classPaths": [out],
+            "javaExec": java(&jdk),
+        }),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({
+            "source": {"path": source}, "breakpoints": [{"line": line}],
+        }),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    let mut mismatches = Vec::new();
+    for (expression, expected) in valid.into_iter().zip(expected) {
+        let response = client.response(
+            "evaluate",
+            json!({
+                "expression": expression, "frameId": frame, "context": "watch",
+            }),
+        );
+        if response["body"]["result"].as_str() != Some(expected) {
+            mismatches.push(format!("{expression}: JVM {expected}, DAP {response}"));
+        }
+    }
+    for expression in invalid {
+        let response = client.response(
+            "evaluate",
+            json!({
+                "expression": expression, "frameId": frame, "context": "watch",
+            }),
+        );
+        if response["success"] != json!(false) {
+            mismatches.push(format!(
+                "javac rejected {expression}, DAP accepted it: {response}"
+            ));
+        }
+    }
+    if client.evaluate(frame, "calls") != "0" {
+        mismatches.push("an invalid interface-super expression invoked user code".to_owned());
+    }
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_event("terminated");
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
