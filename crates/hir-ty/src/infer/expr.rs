@@ -5070,6 +5070,8 @@ impl InferCtx<'_> {
                 candidates,
                 throws,
                 choice_certain: resolution_certain,
+                // Finalize after retargeting has settled the argument types.
+                varargs_expanded: false,
             },
         );
 
@@ -5331,6 +5333,10 @@ impl InferCtx<'_> {
         if call.applicable && call.ambiguous.is_none() {
             if let Some(info) = self.result.calls.get_mut(&arg_list.syntax().text_range()) {
                 info.throws = Some(call.throws());
+                info.varargs_expanded = info.choice_certain
+                    && info.chosen == Some(call.method)
+                    && !call.tentative
+                    && call.varargs_expanded;
             }
         }
         // 调用本身是另一个调用的实参（`Map.ofEntries(Map.entry(k, Foo::bar))`）、条件表达式的分支或

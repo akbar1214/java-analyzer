@@ -441,6 +441,59 @@ pub(crate) fn varargs_declaration_diagnostics(view: &View<'_>, out: &mut Vec<Dia
     }
 }
 
+/// The selected declaration's actual SafeVarargs annotation, not a similarly
+/// named annotation or the declaration's SuppressWarnings. Cache the proof
+/// only for calls that would otherwise need a generic-array warning.
+#[salsa::tracked]
+fn known_safe_varargs<'db>(db: &'db dyn Db, key: hir::ClassKey<'db>, idx: u32) -> Option<bool> {
+    let class = key.id(db);
+    let method = MethodId { class, idx };
+    let data = hir::method_data(db, method)?;
+    if !hir::class_header(db, class)?.is_source {
+        let annotations = hir::binary_null_annotations(db, class)?;
+        let method = annotations.methods.get(idx as usize)?;
+        if (data.is_constructor && method.name != "<init>")
+            || (!data.is_constructor && method.name != data.name)
+        {
+            return None;
+        }
+        return Some(
+            method
+                .annotations
+                .iter()
+                .any(|a| a.name == "java/lang/SafeVarargs"),
+        );
+    }
+    let (file, declaration) = hir::body_syntax(db, hir::BodyId::Method(method))?;
+    if !matches!(
+        declaration.kind(),
+        SyntaxKind::METHOD_DECL | SyntaxKind::CONSTRUCTOR_DECL
+    ) {
+        // Do not guess annotations of implicit or synthetic declarations.
+        return None;
+    }
+    let sema = Semantics::new(db);
+    for annotation in declaration_annotations(&declaration) {
+        let Some(name) = annotation.name() else {
+            continue;
+        };
+        let segments = name.segments();
+        if segments.last().map(|name| name.as_str()) != Some("SafeVarargs") {
+            continue;
+        }
+        let mut scope = sema.type_scope(file, annotation.syntax());
+        scope.annotation_name = true;
+        match hir::resolve_type_path(db, &scope, &segments) {
+            Some(hir::TypeNs::Class(class)) if class.binary_name(db) == "java/lang/SafeVarargs" => {
+                return Some(true);
+            }
+            Some(_) => {}
+            None => return None,
+        }
+    }
+    Some(false)
+}
+
 /// 参数化的目标类型：泛型类带着（不全是无界通配符的）类型实参。非静态内部类不看
 /// （外层类的类型实参也算在内，这里不建模）。
 fn parameterized_target(db: &dyn Db, ty: &Ty) -> Option<ClassId> {
@@ -817,14 +870,20 @@ impl Checker<'_> {
     }
 
     fn chosen(&self, args: ast::ArgList) -> Option<MethodId> {
-        let method = self.result.call_info(args.syntax().text_range())?.chosen?;
-        hierarchy_is_resolved(self.db, method.class).then_some(method)
+        self.chosen_call(&args).map(|(method, _)| method)
+    }
+
+    fn chosen_call(&self, args: &ast::ArgList) -> Option<(MethodId, bool)> {
+        let info = self.result.call_info(args.syntax().text_range())?;
+        let method = info.chosen?;
+        hierarchy_is_resolved(self.db, method.class)
+            .then_some((method, info.choice_certain && info.varargs_expanded))
     }
 
     /// 调用（方法调用或 `new`）里要经过未经检查的转换才能传给形参的实参：(实参, 形参类型)。
     fn unchecked_args(&self, call: &SyntaxNode, depth: u32) -> Vec<(ast::Expr, Ty)> {
         let mut res = Vec::new();
-        let Some((method, args, site_raw)) = self.call_parts(call, depth) else {
+        let Some((method, args, site_raw, _)) = self.call_parts(call, depth) else {
             return res;
         };
         if site_raw {
@@ -853,12 +912,16 @@ impl Checker<'_> {
     }
 
     /// 调用的方法、实参列表，以及接收者是不是原始类型（静态方法为 false）。
-    fn call_parts(&self, call: &SyntaxNode, depth: u32) -> Option<(MethodId, ast::ArgList, bool)> {
+    fn call_parts(
+        &self,
+        call: &SyntaxNode,
+        depth: u32,
+    ) -> Option<(MethodId, ast::ArgList, bool, bool)> {
         if let Some(call) = ast::MethodCall::cast(call.clone()) {
             let args = call.arg_list()?;
-            let method = self.chosen(args.clone())?;
+            let (method, expanded) = self.chosen_call(&args)?;
             if method_is_static(self.db, method)? {
-                return Some((method, args, false));
+                return Some((method, args, false, expanded));
             }
             if matches!(call.receiver(), Some(ast::Expr::ThisExpr(this)) if this.qualifier().is_some())
                 || matches!(call.receiver(), Some(ast::Expr::SuperExpr(_)))
@@ -866,14 +929,14 @@ impl Checker<'_> {
                 return None;
             }
             let view = self.member_view(call.receiver(), call.syntax(), method.class, depth)?;
-            return Some((method, args, view.is_raw(self.db)));
+            return Some((method, args, view.is_raw(self.db), expanded));
         }
         let new_expr = ast::NewExpr::cast(call.clone())?;
         if new_expr.qualifier().is_some() {
             return None;
         }
         let args = new_expr.arg_list()?;
-        let method = self.chosen(args.clone())?;
+        let (method, expanded) = self.chosen_call(&args)?;
         let ast::Type::ClassType(class_ty) = new_expr.ty()? else {
             return None;
         };
@@ -881,7 +944,7 @@ impl Checker<'_> {
         if is_inner(self.db, method.class) {
             return None;
         }
-        Some((method, args, raw))
+        Some((method, args, raw, expanded))
     }
 
     /// `expr` 传给类型为 `target` 的位置时是否是未经检查的转换；是的话返回原始的源类型。
@@ -1009,6 +1072,72 @@ impl Checker<'_> {
         }
     }
 
+    /// JLS 15.12.2.4: in variable-arity mode a call creates an array of
+    /// its substituted element type. A non-reifiable element requires an
+    /// unchecked warning unless the selected declaration is SafeVarargs.
+    /// A fixed-arity invocation with an existing array does not create one.
+    fn varargs_array_warning(
+        &self,
+        node: &SyntaxNode,
+        method: MethodId,
+        args: &ast::ArgList,
+        anchor: TextRange,
+    ) -> Option<Diagnostic> {
+        if hir::has_versioned_copy(self.db, method.class) {
+            return None;
+        }
+        let sig = method_sig(self.db, method);
+        // Inferred method type arguments are not stored in the call info.
+        // Do not approximate them from the declared element type.
+        if !sig.varargs || sig.n_type_params != 0 {
+            return None;
+        }
+        let formal = sig.params.last()?;
+        let platform = hir::Platform::of_file(self.db, self.file);
+        let substituted = if method_is_static(self.db, method)? {
+            formal.clone()
+        } else if let Some(call) = ast::MethodCall::cast(node.clone()) {
+            self.member_view(call.receiver(), node, method.class, 0)?
+                .member_ty(self.db, platform, method.class, formal)?
+        } else {
+            // Explicitly typed construction only. Diamond/anonymous/qualified
+            // creation and unreliable enclosing generic types stay conservative.
+            let expr = ast::Expr::cast(node.clone())?;
+            let receiver = self.reliable_type(&expr, 0)?;
+            self.view(&receiver, method.class)?.member_ty(
+                self.db,
+                platform,
+                method.class,
+                formal,
+            )?
+        };
+        let Ty::Array(element) = &substituted else {
+            return None;
+        };
+        if !non_reifiable_varargs_element(self.db, element)
+            || args.args().any(|arg| {
+                self.result
+                    .type_of(arg.syntax().text_range())
+                    .is_none_or(|ty| ty.contains_unknown())
+            })
+            || *known_safe_varargs(
+                self.db,
+                hir::ClassKey::new(self.db, method.class),
+                method.idx,
+            ) != Some(false)
+        {
+            return None;
+        }
+        Some(warning(
+            anchor,
+            base_db::tr!(
+                "未经检查地为变长参数创建泛型数组 `{}`",
+                "Unchecked generic array creation for varargs parameter of type `{}`",
+                substituted.display(self.db)
+            ),
+        ))
+    }
+
     /// 方法调用 / `new` 上的检查：实参的未经检查的转换、原始类型上的调用。
     fn call_checks(&self, node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
         let anchor = match ast::Expr::cast(node.clone()) {
@@ -1019,7 +1148,7 @@ impl Checker<'_> {
         let Some(anchor) = anchor else {
             return;
         };
-        let Some((method, _, site_raw)) = self.call_parts(node, 0) else {
+        let Some((method, args, site_raw, expanded)) = self.call_parts(node, 0) else {
             return;
         };
         if site_raw {
@@ -1039,6 +1168,9 @@ impl Checker<'_> {
                 ));
             }
             return;
+        }
+        if expanded {
+            out.extend(self.varargs_array_warning(node, method, &args, anchor));
         }
         let unchecked = self.unchecked_args(node, 0);
         if unchecked.is_empty() {
