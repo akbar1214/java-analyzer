@@ -168,6 +168,115 @@ class Main {
 }
 
 #[test]
+fn static_member_move_adds_target_import_only_for_a_rewritten_qualifier() {
+    let fx = fixture(
+        r#"
+//- /a/Source.java
+package a;
+public class Source {
+    public static int value(int n) { return n * 2; }
+    public static int FIELD = 7;
+}
+//- /b/Target.java
+package b;
+public class Target {}
+//- /c/StaticOnly.java
+package c;
+import static a.Source.value;
+class StaticOnly { int f() { return value(3); } }
+//- /c/Mixed.java
+package c;
+import static a.Source.value;
+import a.Source;
+class Mixed { int f() { return value(3) + Source.value(4); } }
+//- /c/Wildcard.java
+package c;
+import static a.Source.*;
+class Wildcard { int f() { return value(3) + FIELD; } }
+//- /c/FieldOnly.java
+package c;
+import static a.Source.FIELD;
+class FieldOnly { int f() { return FIELD; } }
+"#,
+    );
+
+    let (change, _) = crate::move_refactoring::move_edit(
+        &fx.db,
+        at_in(&fx, "/a/Source.java", "value(int"),
+        &choice("class", "b.Target"),
+        crate::MoveKind::StaticMember,
+    )
+    .unwrap();
+    let applied = apply(&fx, &change);
+    let only = text(&applied, "/c/StaticOnly.java");
+    assert!(only.contains("import static b.Target.value;"), "{only}");
+    assert!(only.contains("return value(3);"), "{only}");
+    assert!(!only.contains("import b.Target;"), "{only}");
+    let mixed = text(&applied, "/c/Mixed.java");
+    assert!(mixed.contains("import b.Target;"), "{mixed}");
+    assert!(
+        mixed.contains("return value(3) + Target.value(4);"),
+        "{mixed}"
+    );
+    let wildcard = text(&applied, "/c/Wildcard.java");
+    assert!(wildcard.contains("import static a.Source.*;"), "{wildcard}");
+    assert!(wildcard.contains("import b.Target;"), "{wildcard}");
+    assert!(
+        wildcard.contains("return Target.value(3) + FIELD;"),
+        "{wildcard}"
+    );
+
+    let (change, _) = crate::move_refactoring::move_edit(
+        &fx.db,
+        at_in(&fx, "/a/Source.java", "FIELD ="),
+        &choice("class", "b.Target"),
+        crate::MoveKind::StaticMember,
+    )
+    .unwrap();
+    let applied = apply(&fx, &change);
+    let field = text(&applied, "/c/FieldOnly.java");
+    assert!(field.contains("import static b.Target.FIELD;"), "{field}");
+    assert!(field.contains("return FIELD;"), "{field}");
+    assert!(!field.contains("import b.Target;"), "{field}");
+}
+
+#[test]
+fn static_member_move_preserves_overload_import_and_qualifies_moved_call() {
+    let fx = fixture(
+        r#"
+//- /a/Source.java
+package a;
+public class Source {
+    public static int value(int n) { return n * 2; }
+    public static int value(String s) { return s.length(); }
+}
+//- /b/Target.java
+package b;
+public class Target {}
+//- /c/Use.java
+package c;
+import static a.Source.value;
+class Use { int f() { return value(3) + value("hi"); } }
+"#,
+    );
+    let (change, _) = crate::move_refactoring::move_edit(
+        &fx.db,
+        at_in(&fx, "/a/Source.java", "value(int"),
+        &choice("class", "b.Target"),
+        crate::MoveKind::StaticMember,
+    )
+    .unwrap();
+    let applied = apply(&fx, &change);
+    let user = text(&applied, "/c/Use.java");
+    assert!(user.contains("import static a.Source.value;"), "{user}");
+    assert!(user.contains("import b.Target;"), "{user}");
+    assert!(
+        user.contains("return Target.value(3) + value(\"hi\");"),
+        "{user}"
+    );
+}
+
+#[test]
 fn nested_type_moves_to_another_class() {
     let fx = fixture(
         r#"
