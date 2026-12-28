@@ -66,6 +66,34 @@ public class Calls {
  String genericCall(Client c) { return c./*@callGeneric*/generic("x"); }
  String fixedCall(Client c) { return c./*@callFixed*/generic(1); }
 }
+//- /p/RawApi.java
+package p;
+import org.springframework.web.bind.annotation.GetMapping;
+interface RawApi<T> {
+    @GetMapping("/sig/raw") String raw(T value);
+    @GetMapping("/sig/erased-method") <T extends Number> String erased(T value);
+}
+//- /p/RawController.java
+package p;
+import org.springframework.web.bind.annotation.RestController;
+@RestController class RawController implements RawApi {
+    public String /*@rawImpl*/raw(Object value) { return ""; }
+    public String /*@erasedImpl*/erased(Number value) { return ""; }
+}
+//- /p/AccessBase.java
+package p;
+import org.springframework.web.bind.annotation.GetMapping;
+abstract class AccessBase {
+    @GetMapping("/private") private String /*@privateBase*/hidden(int n) { return ""; }
+    @GetMapping("/protected") protected String protectedMethod(int n) { return ""; }
+}
+//- /p/AccessChild.java
+package p;
+import org.springframework.web.bind.annotation.*;
+@RestController @RequestMapping("/sig/access") class AccessChild extends AccessBase {
+    public String hidden(int n) { return ""; }
+    @Override protected String /*@protectedImpl*/protectedMethod(int n) { return ""; }
+}
 //? symbol "/sig/int" "GET /sig/int" srvInt
 //? symbol "/sig/text" "GET /sig/text" srvText
 //? symbol "/sig/generic" "GET /sig/generic" srvGeneric
@@ -80,4 +108,8 @@ public class Calls {
 //? refs srvText = apiText callText
 //? refs srvGeneric = apiGeneric callGeneric
 //? refs srvFixed = apiFixed callFixed
+//? symbol "/sig/raw" "GET /sig/raw" rawImpl
+//? symbol "/sig/erased-method" "GET /sig/erased-method" erasedImpl
+//? symbol "/sig/access/private" "GET /sig/access/private" privateBase
+//? symbol "/sig/access/protected" "GET /sig/access/protected" protectedImpl
 //? diag none
