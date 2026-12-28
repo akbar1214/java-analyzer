@@ -853,6 +853,65 @@ public class Coll {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// An erased raw Map can violate the entrySet contract. Do not invoke
+/// coincidentally named methods on an object which is not a Map.Entry.
+#[test]
+fn logical_map_view_rejects_non_entry_objects() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("logical-non-entry");
+    let source = dir.join("src/demo/Coll.java");
+    let text = r#"package demo;
+import java.util.*;
+public class Coll {
+    static int reads;
+    static class NotEntry {
+        String payload = "raw object";
+        public Object getKey() { reads++; return "fake key"; }
+        public Object getValue() { reads++; return "fake value"; }
+    }
+    static class InvalidMap extends AbstractMap<String,Integer> {
+        @Override @SuppressWarnings({"rawtypes", "unchecked"})
+        public Set<Map.Entry<String,Integer>> entrySet() {
+            return (Set) Collections.singleton(new NotEntry());
+        }
+    }
+    public static void main(String[] args) {
+        Map<String,Integer> invalid = new InvalidMap();
+        System.out.println("stop " + reads); // breakpoint
+    }
+}
+"#;
+    write(&source, text);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Coll", "projectRoot":dir, "classPaths":[out], "javaExec":java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source}, "breakpoints":[{"line":line_of(text, "// breakpoint")}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, ..) = client.top_frame(thread);
+    let locals = client.locals(frame);
+    let rows = client.variables(value_of(&locals, "invalid").2);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].1.contains("not a Map.Entry"), "{rows:?}");
+    assert!(!rows[0].1.contains("fake key"), "{rows:?}");
+    assert_eq!(client.evaluate(frame, "reads"), "0");
+    let fields = client.variables(rows[0].2);
+    assert_eq!(value_of(&fields, "payload").1, "\"raw object\"");
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_event("terminated");
+    assert!(client.output.contains("stop 0"), "{}", client.output);
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// 模仿 Hibernate 的类：包名、类名和字段名和真的一样，加载时给 `demo.Lazy.loads` 加一。
 const HIBERNATE_SOURCES: &[(&str, &str)] = &[
     (
