@@ -108,7 +108,8 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   import. Eclipse PDE bundle dependencies resolve within a Maven reactor or against the local
   p2 cache. Generated sources are not split into main and test, so main code can see classes
   generated only for tests. Maven
-  version ranges resolve against versions already in the local repository; nearest-wins arbitration
+  version ranges resolve against matching versions in the current reactor and versions already
+  in the local repository; nearest-wins arbitration
   does not re-check hard ranges (direct `lib:1.0` vs transitive `lib:[1.1,2.0)` keeps 1.0); remote
   metadata is not consulted until the Maven fetch fallback runs. Maven projects that only miss
   each other's modules are checked in one Maven run, which reads their workspace POMs: a published
