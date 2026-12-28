@@ -72,7 +72,8 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
     import and the emptied source file (no `DeleteFile`).
   - Moving a file to another package does not check its own uses of package-private members or
     types of the old package.
-  - A file that only uses a static import gets an unused import after a move.
+  - Static-member moves add ordinary imports only for rewritten class-qualified references;
+    existing imports that become unused are not automatically cleaned up.
   - `Builder::finish` drops overlapping edits silently.
   - An instance-method move leaves call sites it cannot rewrite (a receiver with side effects, a
     method reference, an instance that cannot be named) as warnings for a manual update instead

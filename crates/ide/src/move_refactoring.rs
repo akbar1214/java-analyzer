@@ -1580,7 +1580,12 @@ fn rewrite_static_refs(
             }
             continue;
         }
-        let target_expr = expr_for_class(db, sema, file, &root, target, builder);
+        // Resolving the qualifier may also add an ordinary import. Do that
+        // only for an actual replacement: a use served by the already
+        // rewritten static import (or an explicit manual-update warning)
+        // does not need the destination class imported.
+        let target_expr =
+            |builder: &mut Builder| expr_for_class(db, sema, file, &root, target, builder);
         let rewrite_receiver = |builder: &mut Builder,
                                 warnings: &mut Vec<HierarchyWarning>,
                                 receiver: Option<&ast::Expr>,
@@ -1588,6 +1593,7 @@ fn rewrite_static_refs(
             match receiver {
                 None => {
                     if !updated_import_files.contains(&reference.file_id) && !inside_moved {
+                        let target_expr = target_expr(builder);
                         builder.add(
                             db,
                             file,
@@ -1604,13 +1610,15 @@ fn rewrite_static_refs(
                     }
                     if is_class_receiver(sema, file, expr, source.class)
                         || matches!(expr, ast::Expr::ThisExpr(_) | ast::Expr::SuperExpr(_))
+                        || !has_side_effects(expr.syntax())
                     {
+                        let target_expr = target_expr(builder);
                         builder.add(
                             db,
                             file,
-                            TextEdit::replace(expr.syntax().text_range(), target_expr.clone()),
+                            TextEdit::replace(expr.syntax().text_range(), target_expr),
                         );
-                    } else if has_side_effects(expr.syntax()) {
+                    } else {
                         warnings.push(warning(
                             base_db::tr!(
                                 "这里对 `{}` 的引用有副作用，移动后需要手动更新",
@@ -1620,12 +1628,6 @@ fn rewrite_static_refs(
                             reference.file_id,
                             reference.range,
                         ));
-                    } else {
-                        builder.add(
-                            db,
-                            file,
-                            TextEdit::replace(expr.syntax().text_range(), target_expr.clone()),
-                        );
                     }
                 }
             }
@@ -1650,6 +1652,7 @@ fn rewrite_static_refs(
                 .is_some_and(|found| found.syntax().text_range() == reference.range)
             {
                 if let Some(ty) = method_ref.receiver_type() {
+                    let target_expr = target_expr(builder);
                     builder.add(
                         db,
                         file,
@@ -1668,6 +1671,7 @@ fn rewrite_static_refs(
                         })
                         .map(|token| token.text_range().start())
                         .unwrap_or(reference.range.start());
+                    let target_expr = target_expr(builder);
                     builder.add(
                         db,
                         file,
@@ -1700,6 +1704,7 @@ fn rewrite_static_refs(
         }
         // An unqualified field (or an unqualified call that is not a MethodCall child's name).
         if !updated_import_files.contains(&reference.file_id) && !inside_moved {
+            let target_expr = target_expr(builder);
             builder.add(
                 db,
                 file,
