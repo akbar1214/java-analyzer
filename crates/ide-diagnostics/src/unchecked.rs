@@ -11,7 +11,7 @@
 //!
 //! 只报确定的：参与判断的类型都要"可靠"——来自声明（局部变量、形参、字段、方法的返回类型）、
 //! 写出来的 `new` / 强制转换，或者经过可靠的接收者代换得到；`var`、菱形、需要推断的泛型方法
-//! 调用、lambda 的形参、匿名类里不带限定符的成员访问一律不下结论；仅当普通 var 局部变量
+//! 调用、隐式类型或 var 的 lambda 形参、匿名类里不带限定符的成员访问一律不下结论；仅当普通 var 局部变量
 //! 的显式 new / 强制转换初值与推断的类型一致时例外。参数化类型的类型实参全是
 //! 无界通配符时不算（`List<?>`）。
 
@@ -296,6 +296,7 @@ impl Checker<'_> {
         let local = self.result.local(id);
         match local.kind {
             LocalKind::Param
+            | LocalKind::LambdaParam
             | LocalKind::Local
             | LocalKind::CatchParam
             | LocalKind::Pattern
@@ -307,6 +308,27 @@ impl Checker<'_> {
             syntax::NodeOrToken::Node(node) => node,
             syntax::NodeOrToken::Token(token) => token.parent()?,
         };
+        if local.kind == LocalKind::LambdaParam {
+            // An explicitly typed lambda parameter has a written type,
+            // independent of SAM-target inference. Require that precise
+            // declaration and agreement with the inferred local, rather
+            // than accidentally finding an enclosing type on an implicit
+            // or var lambda parameter.
+            let param = start.ancestors().find_map(ast::Param::cast)?;
+            if param.name()?.syntax().text_range() != local.decl_range
+                || param.extra_dims() != 0
+                || param.is_varargs()
+                || param.syntax().parent()?.parent()?.kind() != SyntaxKind::LAMBDA_EXPR
+            {
+                return None;
+            }
+            let ty = param.ty()?;
+            if hir::lower_type(&ty).is_var() {
+                return None;
+            }
+            let written = self.sema.resolve_type(self.file, &ty);
+            return (!written.contains_unknown() && written == local.ty).then_some(written);
+        }
         // 名字往上几层之内的声明节点上写着类型
         let ty = start
             .ancestors()
