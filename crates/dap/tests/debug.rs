@@ -5349,10 +5349,6 @@ fn unsupported_fragments_are_rejected_before_running() {
         ("for (count; yes(); ) { }", "`count` is not a statement"),
         ("if (list instanceof List l) touch();", "pattern variables"),
         ("self.new Inner();", "outer.new Inner()"),
-        (
-            "int[][] m = new int[2][];",
-            "array dimensions without a length",
-        ),
         ("var a = 1, b = 2;", "`var`"),
         ("var count = count + 1;", "`var`"),
         ("break;", "`break` outside of a loop"),
@@ -5375,6 +5371,72 @@ fn unsupported_fragments_are_rejected_before_running() {
         assert_eq!(client.evaluate(frame, "calls"), "0", "{fragment}");
     }
     assert_eq!(client.evaluate(frame, "touch(); calls"), "1");
+    finish_fragments(client, &dir, thread);
+}
+
+/// Legal partially sized arrays have a nonempty sized prefix and an
+/// unallocated trailing suffix. Fragment preflight must match single
+/// expression evaluation without weakening malformed-shape rejection.
+#[test]
+fn partially_sized_arrays_in_fragments() {
+    let jdk = require_jdk!();
+    let (mut client, dir, thread, frame) = stopped_for_fragments(&jdk, "partial_array_fragments");
+    for (fragment, expected) in [
+        (
+            "int[][] a = new int[2][]; a.length == 2 && a[0] == null && a[1] == null",
+            "true",
+        ),
+        (
+            "int[][][] a = new int[2][3][]; a.length == 2 && a[0].length == 3 && a[1][2] == null",
+            "true",
+        ),
+        // Small recursive and multi-child reflection allocation paths.
+        (
+            "var a = new int[1][2][]; a[0].length == 2 && a[0][1] == null",
+            "true",
+        ),
+        ("int[][][] a = new int[0][4][]; a.length", "0"),
+        ("int[][][] a = new int[2][0][]; a[1].length", "0"),
+        (
+            "Unused[][][] a = new Unused[2][3][]; a[1].length == 3 && a[1][0] == null && calls == 0",
+            "true",
+        ),
+        ("int[][] a = new int[][] {{1}, {2}}; a[1][0]", "2"),
+        ("(new int[2][]).length", "2"),
+    ] {
+        assert_eq!(client.evaluate(frame, fragment), expected, "{fragment}");
+    }
+    assert_eq!(client.evaluate(frame, "calls"), "0");
+    // Even if there is an earlier method call, malformed array shape must
+    // be rejected during preflight before performing any side effect.
+    for malformed in [
+        "touch(); int[][] a = new int[][];",
+        "touch(); int[][] a = new int[][touch()];",
+        "touch(); int[][] a = new int[touch()][] {{1}};",
+    ] {
+        let error = evaluate_error(&mut client, frame, malformed);
+        assert!(!error.is_empty(), "{malformed}");
+        assert_eq!(client.evaluate(frame, "calls"), "0", "{malformed}");
+    }
+    let error = evaluate_error(
+        &mut client,
+        frame,
+        "int[][][] a = new int[-1][touch()][]; touch();",
+    );
+    assert!(error.contains("NegativeArraySizeException"), "{error}");
+    assert_eq!(client.evaluate(frame, "calls"), "1");
+    let error = evaluate_error(
+        &mut client,
+        frame,
+        "int[][][] a = new int[-1][boom()][]; touch();",
+    );
+    assert!(error.contains("IllegalStateException"), "{error}");
+    assert_eq!(client.evaluate(frame, "calls"), "1");
+    assert_eq!(
+        client.evaluate(frame, "int[][][] a = new int[touch()][touch()][]; a[0].length"),
+        "3"
+    );
+    assert_eq!(client.evaluate(frame, "calls"), "3");
     finish_fragments(client, &dir, thread);
 }
 
