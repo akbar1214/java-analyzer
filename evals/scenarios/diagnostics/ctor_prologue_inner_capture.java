@@ -21,3 +21,4 @@ class Outer {
 //? diag constructor-prologue b
 //? diag constructor-prologue c
 //? diag constructor-prologue f
+//? diag exact
