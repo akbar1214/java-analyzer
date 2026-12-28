@@ -1898,6 +1898,30 @@ app:
     }
 
     #[test]
+    fn yaml_scalar_alias_opaque_regions_cannot_create_fake_targets() {
+        // The text of an anchored block scalar or unsupported multiline
+        // quoted scalar is not a place where another anchor is declared.
+        for text in [
+            "one: &a hi\nprobe: &a |\n  pretend: &fake text\ncopy: *fake\n",
+            "one: &a hi\nprobe: &a \"unfinished\n  pretend: &fake text\n  end\"\ncopy: *fake\n",
+            "one: &a hi\nprobe: &a [x,y]\nnew: &fake fresh\ncopy: *fake\n",
+        ] {
+            let got = collect(text, true);
+            assert_eq!(
+                got.iter().find(|(k, _, _)| k == "copy").unwrap().1,
+                "*fake",
+                "{text}: {got:?}"
+            );
+        }
+        let text = "one: &a hi\nquoted: \"literal &not-an-anchor\"\nplain: salt & pepper\nblock: |\n  pretend: &not-an-anchor text\ncopy: *a\n";
+        let got = collect(text, true);
+        assert_eq!(got.iter().find(|(k, _, _)| k == "copy").unwrap().1, "hi");
+        let text = "one: &a hi\nprobe: &a [x,y]\n---\nnew: &fake fresh\ncopy: *fake\n";
+        let got = collect(text, true);
+        assert_eq!(got.iter().find(|(k, _, _)| k == "copy").unwrap().1, "fresh");
+    }
+
+    #[test]
     fn yaml_scalar_alias_cursor_does_not_replace_anchor_or_alias_tokens() {
         for text in [
             "probe: &name alpha",
