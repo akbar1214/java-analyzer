@@ -275,6 +275,152 @@ fn insert_field(ctx: &AssistCtx<'_>, class_decl: &ast::TypeDecl, line: &str) -> 
     }
 }
 
+// Assignment supplies a new target type. Method invocations with a fixed
+// primitive result and numeric/boolean conditionals are target-independent;
+// reference-poly calls must not be inferred anew merely to extract a field.
+fn without_parens(mut expr: ast::Expr) -> ast::Expr {
+    while let ast::Expr::ParenExpr(paren) = &expr {
+        let Some(inner) = paren.expr() else {
+            break;
+        };
+        expr = inner;
+    }
+    expr
+}
+
+fn fixed_value_type(ctx: &AssistCtx<'_>, expr: &ast::Expr) -> bool {
+    let expr = without_parens(expr.clone());
+    let Some(ty) = ctx.sema.type_of_expr(ctx.file, &expr) else {
+        return false;
+    };
+    match &expr {
+        ast::Expr::MethodCall(call) => call.name_ref().is_some_and(|name| {
+            matches!(
+                ctx.sema.classify_name_ref(ctx.file, &name),
+                Some(Definition::Method(id)) if hir::method_sig(ctx.db, id).ret == ty
+            )
+        }),
+        ast::Expr::ConditionalExpr(cond) => {
+            ty.is_primitive()
+                && cond.then_expr().is_some_and(|e| {
+                    ctx.sema
+                        .type_of_expr(ctx.file, &e)
+                        .is_some_and(|t| t.unboxed(ctx.db).is_some())
+                        && fixed_value_type(ctx, &e)
+                })
+                && cond.else_expr().is_some_and(|e| {
+                    ctx.sema
+                        .type_of_expr(ctx.file, &e)
+                        .is_some_and(|t| t.unboxed(ctx.db).is_some())
+                        && fixed_value_type(ctx, &e)
+                })
+        }
+        ast::Expr::SwitchExpr(switch) => {
+            // Switch is poly in assignment and invocation contexts. Only
+            // retain a standalone primitive switch with independently typed
+            // primitive result expressions, not its inferred target.
+            let mut node = expr.syntax().clone();
+            while let Some(parent) = node.parent().filter(|p| p.kind() == SyntaxKind::PAREN_EXPR) {
+                node = parent;
+            }
+            if !node.parent().is_some_and(|p| {
+                matches!(
+                    p.kind(),
+                    SyntaxKind::BINARY_EXPR | SyntaxKind::UNARY_EXPR | SyntaxKind::CAST_EXPR
+                )
+            }) {
+                return false;
+            }
+            let Some(block) = switch.block() else {
+                return false;
+            };
+            let results = block.syntax().descendants().filter_map(|n| {
+                let result = if let Some(stmt) = ast::YieldStmt::cast(n.clone()) {
+                    stmt.expr()
+                } else if let Some(stmt) = ast::ExprStmt::cast(n.clone()) {
+                    let case = n.parent().and_then(ast::SwitchCase::cast)?;
+                    if !case.is_arrow() {
+                        return None;
+                    }
+                    stmt.expr()
+                } else {
+                    return None;
+                };
+                // Ignore result expressions of nested switches.
+                n.ancestors()
+                    .find(|p| p.kind() == SyntaxKind::SWITCH_EXPR)
+                    .filter(|p| p == expr.syntax())?;
+                result
+            });
+            let mut any = false;
+            for result in results {
+                any = true;
+                if !ctx
+                    .sema
+                    .type_of_expr(ctx.file, &result)
+                    .is_some_and(|t| t.is_primitive())
+                    || !fixed_value_type(ctx, &result)
+                {
+                    return false;
+                }
+            }
+            any
+        }
+        _ => true,
+    }
+}
+
+// A boolean assignment does not propagate pattern variables or the
+// true/false-specific definite-assignment facts of its RHS.
+fn loses_boolean_flow(ctx: &AssistCtx<'_>, expr: &ast::Expr, member: &SyntaxNode) -> bool {
+    let range = expr.syntax().text_range();
+    let used_after = |local| {
+        member
+            .descendants()
+            .filter_map(ast::NameRef::cast)
+            .any(|r| {
+                r.syntax().text_range().start() >= range.end()
+                    && ctx.sema.classify_name_ref(ctx.file, &r) == Some(Definition::Local(local))
+            })
+    };
+    for node in expr.syntax().descendants() {
+        if let Some(pattern) = ast::InstanceofExpr::cast(node.clone()).and_then(|e| e.pattern()) {
+            if pattern.syntax().descendants().filter_map(ast::Name::cast).any(|n| {
+                matches!(ctx.sema.classify_name(ctx.file, &n), Some(Definition::Local(local)) if used_after(local))
+            }) {
+                return true;
+            }
+        }
+        // Only writes to locals that lack a declaration initializer can lose
+        // a definite-assignment fact. Already initialized locals and
+        // parameters remain eligible, as do writes used only within the RHS.
+        let Some(target) = super::refactor::write_target(&node).flatten() else {
+            continue;
+        };
+        let ast::Expr::NameExpr(name) = without_parens(target) else {
+            continue;
+        };
+        let Some(Definition::Local(local)) = name
+            .name_ref()
+            .and_then(|r| ctx.sema.classify_name_ref(ctx.file, &r))
+        else {
+            continue;
+        };
+        let decl_range = hir::infer(ctx.db, local.body).local(local.id).decl_range;
+        if node_at(&ctx.root, decl_range)
+            .and_then(|n| n.ancestors().find_map(ast::VariableDeclarator::cast))
+            .is_some_and(|decl| decl.initializer().is_none())
+            && used_after(local)
+            // Taking the whole selected RHS preserves its internal flow;
+            // only conditionally executed writes can lose conditional DA.
+            && !super::hoistable(&node, expr.syntax())
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// 选中的表达式提取成字段。表达式不用局部变量时成为字段的初值（`private final`），
 /// 否则在当前语句前面给字段赋值。
 pub(super) fn extract_field(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
@@ -324,9 +470,10 @@ pub(super) fn extract_field(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some(class_decl) = member.ancestors().find_map(ast::TypeDecl::cast) else {
         return;
     };
-    if class_decl.syntax().kind() == SyntaxKind::INTERFACE_DECL
-        || ctx.sema.class_of_decl(ctx.file, &class_decl).is_none()
-    {
+    let Some(class) = ctx.sema.class_of_decl(ctx.file, &class_decl) else {
+        return;
+    };
+    if class_decl.syntax().kind() == SyntaxKind::INTERFACE_DECL {
         return;
     }
     // 在 lambda / 匿名类里提取会改变求值时机，不提供
@@ -397,18 +544,12 @@ pub(super) fn extract_field(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         let Some(body) = ctx.sema.body_of(ctx.file, expr.syntax()) else {
             return;
         };
-        let standalone_call = match &expr {
-            ast::Expr::MethodCall(call) => call.name_ref().is_some_and(|name| {
-                matches!(
-                    ctx.sema.classify_name_ref(ctx.file, &name),
-                    Some(Definition::Method(id)) if hir::method_sig(db, id).ret == ty
-                )
-            }),
-            _ => true,
-        };
         if !ty.is_primitive()
-            || !standalone_call
-            || hir::strict_expr_constant(db, &ctx.sema.infer(body), expr.syntax()).is_ok()
+            || !fixed_value_type(ctx, &expr)
+            || (ty.unboxed(db) == Some(hir::PrimitiveType::Boolean)
+                && loses_boolean_flow(ctx, &expr, &member))
+            || hir::strict_expr_constant(db, &ctx.sema.infer(body), expr.syntax())
+                != Err(hir::NoConstant::Never)
             || expr
                 .syntax()
                 .ancestors()
@@ -434,15 +575,37 @@ pub(super) fn extract_field(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     }
     // 字段名：按表达式起名，避开已有的字段和体里用到的名字
     let mut name = super::fresh_local_name(&expr, &stmt);
-    let fields = super::fields_of(&class_decl);
-    let local_names = if uses_locals {
-        local_names_around(ctx, expr.syntax())
-    } else {
-        Vec::new()
-    };
+    let mut reserved: rustc_hash::FxHashSet<String> = super::fields_of(&class_decl)
+        .into_iter()
+        .map(|f| f.name)
+        .collect();
+    for ancestor in std::iter::once(class).chain(hir::all_supers(db, class).iter().copied()) {
+        if let Some(data) = class_data(db, ancestor) {
+            reserved.extend(data.fields.iter().map(|f| f.name.to_string()));
+        }
+    }
+    // Keep field references throughout the enclosing class (including
+    // nested classes) bound to their original declarations.
+    reserved.extend(
+        class_decl
+            .syntax()
+            .descendants()
+            .filter_map(ast::NameRef::cast)
+            .filter(|r| {
+                r.syntax().parent().is_some_and(|p| {
+                    matches!(p.kind(), SyntaxKind::NAME_EXPR | SyntaxKind::FIELD_ACCESS)
+                })
+            })
+            .map(|r| r.text().to_string()),
+    );
+    // Qualified instance assignment needs no unused parameter reservation,
+    // but the legacy hoisted read and static assignment are unqualified.
+    if uses_locals && (is_static || (!whole_statement && !in_place)) {
+        reserved.extend(local_names_around(ctx, expr.syntax()));
+    }
     let base = name.clone();
     let mut n = 2;
-    while fields.iter().any(|f| f.name == name) || local_names.iter().any(|local| local == &name) {
+    while reserved.contains(&name) {
         name = format!("{base}{n}");
         n += 1;
     }
