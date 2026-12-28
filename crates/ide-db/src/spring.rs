@@ -1060,6 +1060,111 @@ mod tests {
     }
 
     #[test]
+    fn yaml_single_line_flow_mappings_match_flattened_properties_and_spans() {
+        // The same entries are emitted by Spring Boot's YamlPropertySourceLoader.
+        let text = r##"server: {port: 8080, servlet: {context-path: "/api #v, c: d", encoding: {enabled: true}, path: /old}, typo-port: 9} # comment
+spring: {application: {name: 'it''s # x, y'}, datasource: {url: "jdbc:h2:mem:test"}}
+probe: {plain: http://example.com/a#b, nested: {actual: hi}, "quoted-key": "left, right", empty: {}, null-key: null, café: oui}
+app:
+  users:
+    - {name: alice, role: admin}
+    - {name: bob, role: viewer,}
+"##;
+        let got = collect(text, true);
+        let entries: Vec<(&str, &str, &str)> = got
+            .iter()
+            .map(|(key, value, span)| (key.as_str(), value.as_str(), span.as_str()))
+            .collect();
+        assert_eq!(
+            entries,
+            vec![
+                ("server.port", "8080", "port"),
+                (
+                    "server.servlet.context-path",
+                    "/api #v, c: d",
+                    "context-path"
+                ),
+                ("server.servlet.encoding.enabled", "true", "enabled"),
+                ("server.servlet.path", "/old", "path"),
+                ("server.typo-port", "9", "typo-port"),
+                ("spring.application.name", "it's # x, y", "name"),
+                ("spring.datasource.url", "jdbc:h2:mem:test", "url"),
+                ("probe.plain", "http://example.com/a#b", "plain"),
+                ("probe.nested.actual", "hi", "actual"),
+                ("probe.quoted-key", "left, right", "quoted-key"),
+                ("probe.null-key", "", "null-key"),
+                ("probe.café", "oui", "café"),
+                ("app.users[0].name", "alice", "name"),
+                ("app.users[0].role", "admin", "role"),
+                ("app.users[1].name", "bob", "name"),
+                ("app.users[1].role", "viewer", "role"),
+            ]
+        );
+        let keys = yaml_keys(text);
+        for parent in [
+            "server",
+            "server.servlet",
+            "server.servlet.encoding",
+            "probe.empty",
+        ] {
+            assert!(keys.iter().any(|(key, _)| key == parent), "{parent}");
+        }
+        let cafe = TextSize::from((text.find("café").unwrap() + 2) as u32);
+        let (key, span) = config_key_at("application.yml", text, cafe).unwrap();
+        assert_eq!(key, "probe.café");
+        assert_eq!(
+            &text[usize::from(span.start())..usize::from(span.end())],
+            "café"
+        );
+    }
+
+    #[test]
+    fn yaml_flow_mapping_does_not_publish_partial_or_unsupported_entries() {
+        for value in [
+            "{first: ok, broken",
+            "{first: ok, second: [a, b]}",
+            "{first: &alias value, second: *alias}",
+            "{<<: *defaults, first: ok}",
+            "{first: ok} trailing",
+            "{first: ok, 'unclosed: value}",
+            "\"{first: ok}\"",
+        ] {
+            let text = format!("probe: {value}\nafter: 1\n");
+            let got = collect(&text, true);
+            assert_eq!(
+                got.iter()
+                    .map(|(key, _, _)| key.as_str())
+                    .collect::<Vec<_>>(),
+                ["probe", "after"],
+                "{value}: {got:?}"
+            );
+        }
+        let text = "app:\n  users:\n    - {first: ok, second: [a, b]}\n    - {first: fine}\n";
+        let got = collect(text, true);
+        assert_eq!(
+            got.iter()
+                .map(|(key, _, _)| key.as_str())
+                .collect::<Vec<_>>(),
+            ["app.users[0]", "app.users[1].first"]
+        );
+    }
+
+    #[test]
+    fn yaml_flow_mapping_cursor_does_not_replace_entire_inline_mapping() {
+        let text = "server: {port: 8080, servlet: {context-path: /api}}";
+        let at = TextSize::from((text.find("8080").unwrap() + 1) as u32);
+        assert!(config_cursor("application.yml", text, at).is_none());
+        let list = "app:\n  users:\n    - {name: alice}";
+        let at = TextSize::from((list.find("alice").unwrap() + 1) as u32);
+        assert!(config_cursor("application.yml", list, at).is_none());
+        // The block key outside the inline mapping is still editable.
+        assert!(matches!(
+            config_cursor("application.yml", text, TextSize::from(3)),
+            Some(ConfigCursor::Key { .. })
+        ));
+    }
+
+    #[test]
     fn yaml_sequence_at_key_indent() {
         let text = "app:\n  servers:\n  - alpha\n  - beta\n  users:\n  - name: tom\n    role: admin\n  - name: bob\n  other: 1\n";
         let got = collect(text, true);
