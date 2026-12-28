@@ -38,8 +38,11 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   Misplaced ordinary calls are diagnosed, including calls nested in other statements, initializers,
   and lambdas. Unqualified invocations with explicit type arguments (`<T>this(...)` and
   `<T>super(...)`) and qualified generic superclass invocations (`outer.<T>super(...)`)
-  use the same placement and constructor-resolution checks. Qualification-specific receiver
-  compatibility and raw-member unchecked warnings remain conservative.
+  use the same placement and constructor-resolution checks. Qualified superclass invocations
+  reject known static/top-level superclasses and definitely incompatible enclosing receiver types,
+  including concrete type arguments for a directly written top-level generic enclosing class.
+  Local-class qualification, method-call qualifiers, incomplete or ambiguous enclosing types,
+  more complex nested generic projections, and raw-member unchecked warnings remain conservative.
 - **Constructor prologue rules** (statements before `super(...)` / `this(...)`, JDK 25) are checked
   only when the explicit invocation is a direct statement of the constructor body. Simple
   references to resolved outer instance members are checked even in nested class bodies, and

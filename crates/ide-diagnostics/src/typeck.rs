@@ -8106,6 +8106,163 @@ fn superclass_name_is_certain(
     }
 }
 
+/// JLS 8.8.7.1: a qualified super invocation supplies the enclosing
+/// instance of the direct superclass. Never guess missing class identities.
+fn qualified_super_constructor_receiver(
+    db: &dyn Db,
+    class: ClassId,
+    call: &ast::ExplicitConstructorCall,
+    result: &InferenceResult,
+    out: &mut Vec<Diagnostic>,
+) {
+    let Some(ast::Expr::SuperExpr(target)) = call.target() else {
+        return;
+    };
+    let Some(qualifier) = target.qualifier() else {
+        return;
+    };
+    let Some(owner) = class_header(db, class) else {
+        return;
+    };
+    let platform = hir::Platform::of_class(db, class);
+    let scope = TypeScope::class_header(db, class);
+    let sup_ty = match &owner.superclass {
+        Some(superclass) => lower_type_ref(db, &scope, superclass),
+        None => Ty::object(db, platform),
+    };
+    let Ty::Class(sup, args) = &sup_ty else {
+        return;
+    };
+    let Some(data) = class_header(db, *sup) else {
+        return;
+    };
+    if data.kind != ClassKind::Class
+        || data.flags.contains(Modifiers::LOCAL_CLASS)
+        || *sup == class
+        || hir::has_versioned_copy(db, *sup)
+    {
+        return;
+    }
+    let range = qualifier.syntax().text_range();
+    let outer = hir::outer_class(db, *sup);
+    // Interface members are implicitly static as well.
+    if data.outer.is_none()
+        || data.flags.is_static()
+        || outer
+            .and_then(|c| class_header(db, c))
+            .is_some_and(|o| o.is_interface())
+    {
+        out.push(error(
+            range,
+            DiagnosticCode::TypeMismatch,
+            base_db::tr!(
+                "父类 `{}` 不需要外层实例，不能限定 `super` 调用",
+                "Superclass `{}` does not require an enclosing instance for a qualified `super` invocation",
+                data.name
+            ),
+        ));
+        return;
+    }
+    let Some(outer) = outer else {
+        return;
+    };
+    let Some(outer_data) = class_header(db, outer) else {
+        return;
+    };
+    if hir::has_versioned_copy(db, outer) {
+        return;
+    }
+    // Do not derive another error from a failed or ambiguous expression.
+    // In particular, the inferred result of an unresolved method invocation
+    // can be a tentative overload result rather than the actual receiver type.
+    if result
+        .diagnostics()
+        .iter()
+        .any(|d| range.contains_range(d.range))
+        || qualifier
+            .syntax()
+            .descendants()
+            .any(|n| n.kind() == SyntaxKind::METHOD_CALL)
+    {
+        return;
+    }
+    let Some(actual) = result.type_of(range) else {
+        return;
+    };
+    let nominal_mismatch = match actual {
+        Ty::Primitive(_) | Ty::Array(_) => true,
+        Ty::Class(actual_class, _)
+            if !hir::has_versioned_copy(db, *actual_class)
+                && hierarchy_is_resolved(db, *actual_class) =>
+        {
+            find_super_keeping_raw(db, platform, actual, outer).is_none()
+        }
+        _ => false,
+    };
+
+    // Only check invariant arguments of a directly written parameterized
+    // top-level enclosing class. Raw receivers are accepted with unchecked
+    // conversion; complex nested projections and type variables stay conservative.
+    let generic_mismatch = || {
+        let n = outer_data.type_params.len();
+        if nominal_mismatch || n == 0 || outer_data.outer.is_some() {
+            return false;
+        }
+        let Some(hir::TypeRef::Path(segments)) = &owner.superclass else {
+            return false;
+        };
+        let Some(written_outer) = segments.iter().rev().nth(1) else {
+            return false;
+        };
+        if written_outer.name != outer_data.name || written_outer.args.len() != n {
+            return false;
+        }
+        let Some(expected) = args
+            .get(data.type_params.len()..)
+            .filter(|args| args.len() == n)
+        else {
+            return false;
+        };
+        let certainly_concrete = |ty: &Ty| {
+            !ty.contains_unknown()
+                && !ty.mentions_params_where(&|_| true)
+                && !contains_wildcard(ty)
+                && ty_hierarchy_is_resolved(db, ty)
+        };
+        let Ty::Class(actual_class, _) = actual else {
+            return false;
+        };
+        if hir::has_versioned_copy(db, *actual_class)
+            || !hierarchy_is_resolved(db, *actual_class)
+            || !expected.iter().all(certainly_concrete)
+        {
+            return false;
+        }
+        let Some(projected) = find_super_keeping_raw(db, platform, actual, outer) else {
+            return false;
+        };
+        let actual_args = projected.type_args();
+        actual_args.len() == n
+            && actual_args.iter().all(certainly_concrete)
+            && actual_args
+                .iter()
+                .zip(expected)
+                .any(|(a, b)| !same_ty(db, platform, a, b))
+    };
+
+    if nominal_mismatch || generic_mismatch() {
+        out.push(error(
+            range,
+            DiagnosticCode::TypeMismatch,
+            base_db::tr!(
+                "限定 `super` 调用需要父类的兼容外层实例 `{}`",
+                "Qualified `super` invocation requires a compatible enclosing instance of `{}`",
+                outer_data.name
+            ),
+        ));
+    }
+}
+
 /// 构造器里重复的显式调用 `this(...)` / `super(...)`（`super(); this();` 里的第二条）；
 /// `this(...)` 链也不能回到自己（javac 的 recursive constructor invocation）。
 fn constructor_invocations(
@@ -8164,6 +8321,7 @@ fn constructor_invocations(
         return;
     };
     if first.is_super() {
+        qualified_super_constructor_receiver(db, method.class, first, result, out);
         return;
     }
     let Some(target) = first.target() else {
