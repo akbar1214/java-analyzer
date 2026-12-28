@@ -1309,6 +1309,7 @@ public class Main {
     let (frame, ..) = client.top_frame(thread);
     for (expr, expected) in [
         ("super.hidden", "21"),
+        ("Child.super.hidden", "21"),
         ("super.inherited", "11"),
         ("super.pkg", "22"),
         ("super.stat", "23"),
@@ -1329,7 +1330,6 @@ public class Main {
         "super.ambiguous",
         "super.secret",
         // Valid Java, but deliberately conservative debugger limitations.
-        "Child.super.hidden",
         "super.interfaceOnly",
         // Direct writes still unsupported in expression/fragment contexts.
         "super.hidden = 99",
@@ -1360,6 +1360,103 @@ public class Main {
         "{}",
         client.output
     );
+    client.finish();
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// Qualified enclosing-super reads use the actual enclosing object and the
+/// lexical superclass, not a hidden field in any runtime subclass.
+#[test]
+fn evaluate_qualified_super_field_reads() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("qualified-super-fields");
+    let source = dir.join("src/demo/Main.java");
+    let text = r#"package demo;
+class Base { public int hidden = 11; public static int stat = 12; }
+class Outer extends Base {
+    public int hidden = 21;
+    public static int stat = 22;
+    class Inner extends Base {
+        public int hidden = 31;
+        Inner() { super.hidden = 13; }
+        class Deep {
+            void stop() {
+                System.out.println(Outer.super.hidden + ":" + Inner.super.hidden + ":"
+                    + Outer.super.stat + ":" + Outer.this.hidden); // outer stop
+            }
+        }
+    }
+    static class StaticNested extends Base {
+        void stop() { System.out.println(StaticNested.super.hidden); } // static nested
+    }
+}
+class RuntimeOuter extends Outer { public int hidden = 41; }
+class RuntimeInner extends Outer.Inner {
+    RuntimeInner(Outer outer) { outer.super(); }
+    public int hidden = 51;
+}
+class Foreign extends Base {}
+public class Main {
+    public static void main(String[] args) {
+        Outer outer = new RuntimeOuter();
+        Outer.Inner inner = new RuntimeInner(outer);
+        inner.new Deep().stop();
+        new Outer.StaticNested().stop();
+    }
+}
+"#;
+    write(&source, text);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Main","projectRoot":dir,
+        "classPaths":[out],"javaExec":java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source},"breakpoints":[
+            {"line":line_of(text,"System.out.println(Outer.super.hidden")},
+            {"line":line_of(text,"// static nested")}
+        ]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, ..) = client.top_frame(thread);
+    for (expr, expected) in [
+        ("Outer.super.hidden", "11"),
+        ("Inner.super.hidden", "13"),
+        ("demo.Outer.super.stat", "12"),
+        ("demo.Outer.Inner.super.hidden", "13"),
+    ] {
+        assert_eq!(client.evaluate(frame, expr), expected, "{expr}");
+    }
+    let hover = client.request(
+        "evaluate",
+        json!({"expression":"Outer.super.hidden","frameId":frame,"context":"hover"}),
+    );
+    assert_eq!(hover["result"], json!("11"));
+    for expr in [
+        "Base.super.hidden",
+        "RuntimeOuter.super.hidden",
+        "Foreign.super.hidden",
+        "Outer.super.hidden = 99",
+    ] {
+        assert!(
+            !evaluate_error(&mut client, frame, expr).is_empty(),
+            "{expr}"
+        );
+    }
+    client.request("continue", json!({"threadId":thread}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, ..) = client.top_frame(thread);
+    assert_eq!(client.evaluate(frame, "StaticNested.super.hidden"), "11");
+    assert!(!evaluate_error(&mut client, frame, "Outer.super.hidden").is_empty());
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_event("terminated");
+    assert!(client.output.contains("11:13:12:21"), "{}", client.output);
     client.finish();
     std::fs::remove_dir_all(dir).ok();
 }
