@@ -3199,6 +3199,59 @@ public class Hot {{
 }
 
 #[test]
+fn function_breakpoint_survives_class_redefinition() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("function-hotswap");
+    let source = dir.join("src/demo/Hot.java");
+    write(&source, &hot_source(r#""old " + n"#, ""));
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Hot","projectRoot":dir,"classPaths":[out],"javaExec":java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    let set = client.request(
+        "setFunctionBreakpoints",
+        json!({"breakpoints":[{"name":"demo.Hot.value(int)"}]}),
+    );
+    let id = set["breakpoints"][0]["id"].as_i64().unwrap();
+    client.request("configurationDone", json!({}));
+    let stop = client.wait_event("stopped");
+    assert_eq!(stop["hitBreakpointIds"], json!([id]));
+    let thread = stop["threadId"].as_i64().unwrap();
+    assert_eq!(client.top_frame(thread).1, "demo.Hot.value");
+    let changed = client.wait_event("breakpoint");
+    assert_eq!(changed["breakpoint"]["verified"], json!(true));
+    std::thread::sleep(Duration::from_millis(50));
+    write(&source, &hot_source(r#""new " + n"#, ""));
+    javac(&jdk, &out, &[&source]);
+    let result = client.request("redefineClasses", json!({}));
+    assert_eq!(
+        result["classes"][0]["status"],
+        json!("redefined"),
+        "{result}"
+    );
+    let changed = client.wait_event("breakpoint");
+    assert_eq!(changed["breakpoint"]["id"], json!(id));
+    assert_eq!(changed["breakpoint"]["verified"], json!(true));
+    client.request("continue", json!({"threadId":thread}));
+    let stop = client.wait_event("stopped");
+    assert_eq!(stop["hitBreakpointIds"], json!([id]));
+    let thread = stop["threadId"].as_i64().unwrap();
+    let (frame, name, _, _) = client.top_frame(thread);
+    assert_eq!(name, "demo.Hot.value");
+    let n: i64 = client.evaluate(frame, "n").parse().unwrap();
+    assert!(n >= 1, "{n}");
+    client.request("setFunctionBreakpoints", json!({"breakpoints":[]}));
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_output(&format!("new {n}"));
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn redefine_changed_classes() {
     let jdk = require_jdk!();
     let dir = temp_dir("hotswap");
