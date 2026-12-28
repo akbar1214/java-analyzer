@@ -184,7 +184,37 @@ fn declaration_annotations(owner: &SyntaxNode) -> Vec<ast::Annotation> {
     annotations
 }
 
-fn varargs_declaration_suppressed(view: &View<'_>, owner: &SyntaxNode) -> bool {
+/// Resolved standard annotations, with an unresolved annotation of the same
+/// simple name treated conservatively. A known shadow declaration never counts.
+fn may_be_standard_annotation(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    annotation: &ast::Annotation,
+    binary_name: &str,
+) -> bool {
+    let Some(name) = annotation.name() else {
+        return false;
+    };
+    let segments = name.segments();
+    if segments.last().map(|name| name.as_str()) != binary_name.rsplit('/').next() {
+        return false;
+    }
+    let scope = sema.type_scope(file, annotation.syntax());
+    match hir::resolve_type_path(db, &scope, &segments) {
+        Some(hir::TypeNs::Class(class)) => class.binary_name(db) == binary_name,
+        None => true,
+        _ => false,
+    }
+}
+
+fn unchecked_context_suppressed(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    owner: &SyntaxNode,
+    allow_safe_varargs: bool,
+) -> bool {
     for node in owner.ancestors().filter(|node| {
         ast::TypeDecl::can_cast(node.kind())
             || matches!(
@@ -196,24 +226,14 @@ fn varargs_declaration_suppressed(view: &View<'_>, owner: &SyntaxNode) -> bool {
             )
     }) {
         for annotation in declaration_annotations(&node) {
-            let Some(name) = annotation.name() else {
-                continue;
-            };
-            let segments = name.segments();
-            let (binary_name, safe_varargs) = match segments.last().map(|name| name.as_str()) {
-                Some("SafeVarargs") if node == *owner => ("java/lang/SafeVarargs", true),
-                Some("SuppressWarnings") => ("java/lang/SuppressWarnings", false),
-                _ => continue,
-            };
-            let scope = view.sema.type_scope(view.file, annotation.syntax());
-            match hir::resolve_type_path(view.db, &scope, &segments) {
-                Some(hir::TypeNs::Class(class)) if class.binary_name(view.db) == binary_name => {}
-                // If the annotation cannot be resolved, it may be the standard annotation.
-                None => return true,
-                _ => continue,
+            if allow_safe_varargs
+                && node == *owner
+                && may_be_standard_annotation(db, sema, file, &annotation, "java/lang/SafeVarargs")
+            {
+                return true;
             }
-            if safe_varargs
-                || annotation.arg_list().is_none_or(|list| {
+            if may_be_standard_annotation(db, sema, file, &annotation, "java/lang/SuppressWarnings")
+                && annotation.arg_list().is_none_or(|list| {
                     list.args().any(|arg| {
                         arg.value_expr()
                             .is_none_or(|expr| may_suppress_unchecked(&expr))
@@ -225,6 +245,10 @@ fn varargs_declaration_suppressed(view: &View<'_>, owner: &SyntaxNode) -> bool {
         }
     }
     false
+}
+
+fn varargs_declaration_suppressed(view: &View<'_>, owner: &SyntaxNode) -> bool {
+    unchecked_context_suppressed(view.db, &view.sema, view.file, owner, true)
 }
 
 /// Explicit method and constructor parameter lists, including abstract methods
@@ -627,15 +651,21 @@ impl Checker<'_> {
         Some(declared)
     }
 
+    fn chosen_info(&self, args: &ast::ArgList) -> Option<(MethodId, bool)> {
+        let info = self.result.call_info(args.syntax().text_range())?;
+        let method = info.chosen?;
+        hierarchy_is_resolved(self.db, method.class)
+            .then_some((method, info.unchecked_varargs_array_candidate))
+    }
+
     fn chosen(&self, args: ast::ArgList) -> Option<MethodId> {
-        let method = self.result.call_info(args.syntax().text_range())?.chosen?;
-        hierarchy_is_resolved(self.db, method.class).then_some(method)
+        self.chosen_info(&args).map(|(method, _)| method)
     }
 
     /// 调用（方法调用或 `new`）里要经过未经检查的转换才能传给形参的实参：(实参, 形参类型)。
     fn unchecked_args(&self, call: &SyntaxNode, depth: u32) -> Vec<(ast::Expr, Ty)> {
         let mut res = Vec::new();
-        let Some((method, args, site_raw)) = self.call_parts(call, depth) else {
+        let Some((method, args, site_raw, _)) = self.call_parts(call, depth) else {
             return res;
         };
         if site_raw {
@@ -663,13 +693,17 @@ impl Checker<'_> {
         res
     }
 
-    /// 调用的方法、实参列表，以及接收者是不是原始类型（静态方法为 false）。
-    fn call_parts(&self, call: &SyntaxNode, depth: u32) -> Option<(MethodId, ast::ArgList, bool)> {
+    /// 调用的方法、实参列表、接收者是不是原始类型（静态方法为 false），以及是否可能有变长参数数组警告。
+    fn call_parts(
+        &self,
+        call: &SyntaxNode,
+        depth: u32,
+    ) -> Option<(MethodId, ast::ArgList, bool, bool)> {
         if let Some(call) = ast::MethodCall::cast(call.clone()) {
             let args = call.arg_list()?;
-            let method = self.chosen(args.clone())?;
+            let (method, varargs_candidate) = self.chosen_info(&args)?;
             if method_is_static(self.db, method)? {
-                return Some((method, args, false));
+                return Some((method, args, false, varargs_candidate));
             }
             if matches!(call.receiver(), Some(ast::Expr::ThisExpr(this)) if this.qualifier().is_some())
                 || matches!(call.receiver(), Some(ast::Expr::SuperExpr(_)))
@@ -677,14 +711,14 @@ impl Checker<'_> {
                 return None;
             }
             let view = self.member_view(call.receiver(), call.syntax(), method.class, depth)?;
-            return Some((method, args, view.is_raw(self.db)));
+            return Some((method, args, view.is_raw(self.db), varargs_candidate));
         }
         let new_expr = ast::NewExpr::cast(call.clone())?;
         if new_expr.qualifier().is_some() {
             return None;
         }
         let args = new_expr.arg_list()?;
-        let method = self.chosen(args.clone())?;
+        let (method, varargs_candidate) = self.chosen_info(&args)?;
         let ast::Type::ClassType(class_ty) = new_expr.ty()? else {
             return None;
         };
@@ -692,7 +726,7 @@ impl Checker<'_> {
         if is_inner(self.db, method.class) {
             return None;
         }
-        Some((method, args, raw))
+        Some((method, args, raw, varargs_candidate))
     }
 
     /// `expr` 传给类型为 `target` 的位置时是否是未经检查的转换；是的话返回原始的源类型。
@@ -820,6 +854,131 @@ impl Checker<'_> {
         }
     }
 
+    /// JLS 15.12.4.2: expanded variable-arity invocation synthesizes an
+    /// array; a non-reifiable element type causes an unchecked warning.
+    /// The inference result proves the phase, and this check only uses
+    /// declared receiver substitutions and explicit method type witnesses.
+    fn varargs_array_creation(
+        &self,
+        node: &SyntaxNode,
+        method: MethodId,
+        info: &hir::CallInfo,
+        anchor: TextRange,
+        out: &mut Vec<Diagnostic>,
+    ) {
+        debug_assert!(info.unchecked_varargs_array_candidate);
+        debug_assert_eq!(info.chosen, Some(method));
+        let Some(candidate) = info
+            .candidates
+            .iter()
+            .find(|candidate| candidate.id == method)
+        else {
+            return;
+        };
+        if candidate.raw {
+            return;
+        }
+        let sig = method_sig(self.db, method);
+        let Some(Ty::Array(element)) = sig.params.last() else {
+            return;
+        };
+        let mut element = element.subst(&candidate.subst);
+        let owner = GenericOwner::Method(method);
+        if element.mentions_params_of(owner) {
+            // Inferred-only method arguments can still change with outer
+            // target typing; report only a written, resolved substitution.
+            let explicit = match ast::Expr::cast(node.clone()) {
+                Some(ast::Expr::MethodCall(call)) => call.type_arg_list(),
+                Some(ast::Expr::NewExpr(new)) => {
+                    new.syntax().children().find_map(ast::TypeArgList::cast)
+                }
+                _ => None,
+            };
+            let Some(explicit) = explicit else {
+                return;
+            };
+            let explicit: Vec<_> = explicit.args().collect();
+            if explicit.len() != sig.n_type_params as usize {
+                return;
+            }
+            let mut subst = Subst::empty();
+            for (idx, ty) in explicit.iter().enumerate() {
+                let ty = self.sema.resolve_type(self.file, ty);
+                if ty.contains_unknown() {
+                    return;
+                }
+                subst.set(
+                    TypeParamId {
+                        owner,
+                        idx: idx as u32,
+                    },
+                    ty,
+                );
+            }
+            element = element.subst(&subst);
+        }
+        if !non_reifiable_varargs_element(self.db, &element)
+            || self.callee_may_be_safe_varargs(method)
+            || unchecked_context_suppressed(self.db, self.sema, self.file, node, false)
+        {
+            return;
+        }
+        let array = Ty::array(element).display(self.db);
+        out.push(warning(
+            anchor,
+            base_db::tr!(
+                "未经检查的泛型数组创建：变长参数类型 `{array}`",
+                "Unchecked generic array creation for varargs type `{array}`"
+            ),
+        ));
+    }
+
+    /// MethodData does not retain binary @SafeVarargs annotations. For now,
+    /// only a real source declaration lets us prove the callee lacks one.
+    fn callee_may_be_safe_varargs(&self, method: MethodId) -> bool {
+        let Some(hir::ClassOrigin::Source { file, .. }) = hir::class_origin(self.db, method.class)
+        else {
+            return true;
+        };
+        // Read the current decl index from class data: MethodRef's equality
+        // intentionally ignores the index to keep signature queries stable.
+        let Some(decl) = hir::class_data(self.db, method.class)
+            .and_then(|data| data.methods.get(method.idx as usize)?.decl)
+        else {
+            return true;
+        };
+        let Some(header) = hir::decl_header(self.db, file, decl) else {
+            return true;
+        };
+        if !matches!(
+            header.kind(),
+            SyntaxKind::METHOD_DECL | SyntaxKind::CONSTRUCTOR_DECL
+        ) {
+            return true;
+        }
+        // The header is a tracked, body-independent result. Most unsafe
+        // declarations have no SafeVarargs spelling at all, so their callers
+        // need not depend on the callee's whole-file parse or source map.
+        if !declaration_annotations(&header).iter().any(|annotation| {
+            annotation
+                .name()
+                .and_then(|name| name.segments().pop())
+                .is_some_and(|name| name == "SafeVarargs")
+        }) {
+            return false;
+        }
+        // For a possible annotation, resolve in its exact source scope:
+        // detached headers do not preserve enclosing/local shadowing.
+        let root = base_db::parse(self.db, file).syntax_node();
+        let Some(owner) = hir::source_map(self.db, file).to_node(decl, &root) else {
+            return true;
+        };
+        let sema = Semantics::new(self.db);
+        declaration_annotations(&owner).iter().any(|annotation| {
+            may_be_standard_annotation(self.db, &sema, file, annotation, "java/lang/SafeVarargs")
+        })
+    }
+
     /// 方法调用 / `new` 上的检查：实参的未经检查的转换、原始类型上的调用。
     fn call_checks(&self, node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
         let anchor = match ast::Expr::cast(node.clone()) {
@@ -830,7 +989,7 @@ impl Checker<'_> {
         let Some(anchor) = anchor else {
             return;
         };
-        let Some((method, _, site_raw)) = self.call_parts(node, 0) else {
+        let Some((method, args, site_raw, varargs_candidate)) = self.call_parts(node, 0) else {
             return;
         };
         if site_raw {
@@ -850,6 +1009,13 @@ impl Checker<'_> {
                 ));
             }
             return;
+        }
+        // The ordinary call path already looked up CallInfo. Only a rare
+        // warning candidate needs its full metadata again here.
+        if varargs_candidate {
+            if let Some(info) = self.result.call_info(args.syntax().text_range()) {
+                self.varargs_array_creation(node, method, info, anchor, out);
+            }
         }
         let unchecked = self.unchecked_args(node, 0);
         if unchecked.is_empty() {

@@ -854,6 +854,21 @@ fn method_ref_arg_target(call: &Call, idx: usize, lower_bounded: Option<TypePara
     call.formal_param_ty(idx).subst(&bindings)
 }
 
+/// An unchecked implicit array warning is impossible for primitives, an
+/// ordinary/raw class, and classes whose written arguments are all unbounded
+/// wildcards. This gate is deliberately cheaper than a full reifiability
+/// proof and keeps the common expanded calls out of the diagnostic path.
+fn potentially_non_reifiable_varargs_element(ty: &Ty) -> bool {
+    match ty {
+        Ty::TypeParam(_) => true,
+        Ty::Array(element) => potentially_non_reifiable_varargs_element(element),
+        Ty::Class(_, args) => args
+            .iter()
+            .any(|arg| !matches!(arg, Ty::Wildcard(Wildcard::Unbounded))),
+        _ => false,
+    }
+}
+
 /// 括号里的 lambda 实参仍然是 lambda（JLS 15.12.2.1），照样参与重载决议、按形参类型推断：
 /// 返回括号里的 lambda，不是 lambda 时原样返回。
 fn unparen_lambda(arg: ast::Expr) -> ast::Expr {
@@ -5053,6 +5068,61 @@ impl InferCtx<'_> {
         let resolution_certain = resolved
             .as_ref()
             .is_some_and(|call| call.applicable && call.ambiguous.is_none() && !call.tentative);
+        // A variable-arity call creates an array even for zero elements.
+        // Keep the selected invocation phase for unchecked diagnostics, but
+        // do not trust it if a poly argument might make fixed arity applicable
+        // or a different overload win once its target type is known.
+        let unchecked_varargs_array_candidate = resolution_certain
+            && report_inapplicable.is_some()
+            && extra_owners.is_empty()
+            && !raw_receiver
+            && resolved.as_ref().is_some_and(|call| {
+                if !call.varargs_expanded {
+                    return false;
+                }
+                let Some(Ty::Array(declared_element)) = call.sig.params.last() else {
+                    return false;
+                };
+                // Most varargs have a reifiable element (Object, String,
+                // primitive, etc.). Inferred-only method type arguments are
+                // not checked yet either. Avoid source lookup and the deeper
+                // argument / receiver proofs for both cases.
+                if !potentially_non_reifiable_varargs_element(declared_element)
+                    || (call.sig.n_type_params != 0
+                        && explicit_type_args.len() != call.sig.n_type_params as usize
+                        && declared_element.mentions_params_of(GenericOwner::Method(call.method)))
+                    || !matches!(
+                        hir_def::class_origin(db, call.method.class),
+                        Some(hir_def::ClassOrigin::Source { .. })
+                    )
+                    || !self.candidate_subst_certain(&call_receiver, call.method)
+                    || !args
+                        .iter()
+                        .all(|arg| matches!(arg, Arg::Ty(ty) if !ty.contains_unknown()))
+                    || (!lambda_shapes_certain
+                        && !arg_exprs.iter().all(|arg| self.type_is_certain(arg)))
+                {
+                    return false;
+                }
+                if args.len() != call.sig.params.len() {
+                    return true;
+                }
+                let (Some(Arg::Ty(last_ty)), Some(last_expr)) = (args.last(), arg_exprs.last())
+                else {
+                    return false;
+                };
+                // An uncertain poly argument may adapt to the fixed array
+                // target. Only ask assignability after its standalone type or
+                // outer result class is proven.
+                if matches!(last_ty, Ty::Null)
+                    || !(self.type_is_certain(last_expr)
+                        || self.fixed_call_result_class(last_ty, last_expr).is_some())
+                {
+                    return false;
+                }
+                let array = Ty::array(call.param_ty(args.len() - 1));
+                !crate::subtype::is_assignable(db, self.platform, last_ty, &array)
+            });
         self.result.calls.insert(
             arg_list.syntax().text_range(),
             CallInfo {
@@ -5060,6 +5130,7 @@ impl InferCtx<'_> {
                 candidates,
                 throws,
                 choice_certain: resolution_certain,
+                unchecked_varargs_array_candidate,
             },
         );
 

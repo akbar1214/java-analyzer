@@ -6,10 +6,13 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
 - **Type checking** is conservative, not a javac equivalent: mismatches are reported only when
   every type involved is known, never through raw types, `var`, implicitly typed lambda parameters
   without a target, members inherited through a raw supertype or unsolved inference variables.
-  `unchecked` warnings skip `var`, diamonds, inferred generic calls, lambda parameters and generic
-  array creation. Non-reifiable varargs are checked in explicit method and constructor parameter
-  lists when the element type is resolved; implicit and compact record constructors are not
-  checked. Module visibility is checked for imports (including
+  `unchecked` warnings skip `var`, diamonds, inferred generic calls and lambda parameters.
+  Non-reifiable varargs are checked in explicit method and constructor parameter lists when the
+  element type is resolved; implicit and compact record constructors are not checked.
+  Generic array creation during definite expanded calls to source methods and constructors is
+  warned about when the element type follows from the declared receiver and written method type
+  arguments; binary callees, inferred-only element types and uncertain invocation phases remain
+  unchecked. Explicit illegal generic array creation is an error. Module visibility is checked for imports (including
   `import module`) and type references in main sources of modules with a `module-info.java`, not
   against automatic modules; a method reference's target interface is not checked, only a
   lambda's. Blank `final`

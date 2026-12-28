@@ -477,6 +477,11 @@ pub struct CallInfo {
     /// (see [`Call::tentative`]). Diagnostics that need a definite callee must check
     /// this, navigation (hover, signature help) is fine with guesses.
     pub choice_certain: bool,
+    /// Candidate for an unchecked generic-array warning: a definite expanded
+    /// source call, with a possibly non-reifiable declared element type.
+    /// This is not general invocation-phase metadata: reifiable, binary,
+    /// incomplete, raw and target-uncertain calls deliberately leave it false.
+    pub unchecked_varargs_array_candidate: bool,
 }
 
 /// 一个体的推断结果，范围都相对于推断时用的子树（见 [`BodySource`]）：体之外的编辑
