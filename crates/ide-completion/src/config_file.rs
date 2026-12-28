@@ -223,18 +223,29 @@ fn yaml_keys(
     limit: usize,
 ) -> CompletionList {
     let element_fields = set.collection_element_properties(db, parent);
+    let indexed = parent.contains('[');
+    if indexed && element_fields.is_empty() {
+        return CompletionList::default();
+    }
+    let parent_canonical = canonical(parent);
+    let depth = if parent.is_empty() {
+        0
+    } else {
+        parent.split('.').count()
+    };
+    // 同一 YAML 文档里的键。不同 profile 可以重复配置同一个键。
+    let Some((doc_start, doc)) = yaml_document(&resource.text, usize::from(range.start())) else {
+        return CompletionList::default();
+    };
+    let keys = spring::yaml_keys(doc);
+    let mut element_scored = Vec::new();
     if !element_fields.is_empty() {
-        // Keep the concrete list index / map key, including map-key spelling.
-        // Only suppress existing sibling fields in this exact element and
-        // YAML document. No nested template or arbitrary map key expansion.
-        let Some((doc_start, doc)) = yaml_document(&resource.text, usize::from(range.start()))
-        else {
-            return CompletionList::default();
-        };
-        let siblings: rustc_hash::FxHashSet<String> = spring::yaml_keys(doc)
-            .into_iter()
+        // Preserve the concrete list index / map key including its spelling.
+        // Only suppress sibling fields in the same element and YAML document.
+        let siblings: rustc_hash::FxHashSet<String> = keys
+            .iter()
             .filter_map(|(key, span)| {
-                let span = span + TextSize::from(doc_start as u32);
+                let span = *span + TextSize::from(doc_start as u32);
                 if span.contains_range(range) || range.contains_range(span) {
                     return None;
                 }
@@ -243,7 +254,7 @@ fn yaml_keys(
             })
             .collect();
         let query = typed.to_lowercase();
-        let scored = element_fields
+        element_scored = element_fields
             .into_iter()
             .filter_map(|field| {
                 if siblings.contains(&canonical(&field.name)) {
@@ -269,22 +280,11 @@ fn yaml_keys(
                 ))
             })
             .collect();
-        return finish(scored, limit, !typed.is_empty());
     }
-    if parent.contains('[') {
-        return CompletionList::default();
+    if indexed {
+        return finish(element_scored, limit, !typed.is_empty());
     }
-    let parent_canonical = canonical(parent);
-    let depth = if parent.is_empty() {
-        0
-    } else {
-        parent.split('.').count()
-    };
-    // 同一 YAML 文档里的键。不同 profile 可以重复配置同一个键。
-    let Some((doc_start, doc)) = yaml_document(&resource.text, usize::from(range.start())) else {
-        return CompletionList::default();
-    };
-    let keys = spring::yaml_keys(doc);
+
     let siblings: rustc_hash::FxHashSet<String> = keys
         .iter()
         .filter_map(|(key, span)| {
@@ -476,6 +476,16 @@ fn yaml_keys(
             item.lookup = lookup;
             item.additional_edits.extend(additional_edit);
             scored.push((score - 10 - if deprecated { 1000 } else { 0 }, item));
+        }
+    }
+    // Static metadata (including explicit children of open maps) takes
+    // priority when both paths suggest the same field.
+    for candidate in element_scored {
+        if !scored
+            .iter()
+            .any(|(_, item)| item.label == candidate.1.label)
+        {
+            scored.push(candidate);
         }
     }
     finish(scored, limit, !typed.is_empty())
