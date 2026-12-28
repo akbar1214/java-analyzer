@@ -337,14 +337,13 @@ fn fixed_value_type(ctx: &AssistCtx<'_>, expr: &ast::Expr) -> bool {
             let results = block.syntax().descendants().filter_map(|n| {
                 let result = if let Some(stmt) = ast::YieldStmt::cast(n.clone()) {
                     stmt.expr()
-                } else if let Some(stmt) = ast::ExprStmt::cast(n.clone()) {
+                } else {
+                    let stmt = ast::ExprStmt::cast(n.clone())?;
                     let case = n.parent().and_then(ast::SwitchCase::cast)?;
                     if !case.is_arrow() {
                         return None;
                     }
                     stmt.expr()
-                } else {
-                    return None;
                 };
                 // Ignore result expressions of nested switches.
                 n.ancestors()
