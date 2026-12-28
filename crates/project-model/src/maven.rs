@@ -13022,6 +13022,242 @@ The following files have been resolved:\n\
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Maven 3.9.9 resolves hard ranges from complete parent/BOM descriptors,
+    /// including inherited dependencies, property overrides, and import order.
+    #[test]
+    fn hard_range_mediates_complete_parent_and_bom_descriptors() {
+        let dir = temp_dir("hard-range-descriptor-models");
+        let repo = dir.join("repo");
+        let dependency = |name: &str, version: Option<&str>| {
+            let v = version.map_or(String::new(), |v| format!("<version>{v}</version>"));
+            format!(
+                "<dependency><groupId>g</groupId><artifactId>{name}</artifactId>{v}</dependency>"
+            )
+        };
+        let deps = |d: &str| format!("<dependencies>{d}</dependencies>");
+        let dm = |d: &str| format!("<dependencyManagement>{}</dependencyManagement>", deps(d));
+        let parent = |name: &str| {
+            format!("<parent><groupId>g</groupId><artifactId>{name}</artifactId><version>1</version><relativePath/></parent>")
+        };
+        let bom = |name: &str| {
+            dependency(name, Some("1")).replace(
+                "</dependency>",
+                "<type>pom</type><scope>import</scope></dependency>",
+            )
+        };
+        let hard = dependency("lib", Some("[1.1,2.0)"));
+        let low = dependency("lib", Some("[1.0,1.2]"));
+        let unversioned = deps(&dependency("lib", None));
+        for v in ["1.0", "1.1", "1.2", "1.3"] {
+            install_version(&repo, "leaf", v, "");
+            install_version(&repo, "lib", v, &deps(&dependency("leaf", Some(v))));
+        }
+        for (name, body) in [
+            ("parent-managed", dm(&hard)),
+            ("parent-inherited", deps(&hard)),
+            (
+                "parent-prop",
+                format!(
+                    "<properties><range>[1.0,1.1]</range></properties>{}",
+                    dm(&dependency("lib", Some("${range}")))
+                ),
+            ),
+            ("bom-hi", dm(&hard)),
+            ("bom-low", dm(&low)),
+            ("bom-nested", dm(&bom("bom-hi"))),
+            ("bom-parent", parent("parent-managed")),
+            ("parent-bom", dm(&bom("bom-hi"))),
+        ] {
+            install_version(
+                &repo,
+                name,
+                "1",
+                &format!("<packaging>pom</packaging>{body}"),
+            );
+        }
+        for (name, body) in [
+            (
+                "managed",
+                format!("{}{unversioned}", parent("parent-managed")),
+            ),
+            ("inherited", parent("parent-inherited")),
+            (
+                "override",
+                format!(
+                    "{}<properties><range>[1.1,2.0)</range></properties>{unversioned}",
+                    parent("parent-prop")
+                ),
+            ),
+            ("bom", format!("{}{unversioned}", dm(&bom("bom-hi")))),
+            ("nested", format!("{}{unversioned}", dm(&bom("bom-nested")))),
+            (
+                "bom-with-parent",
+                format!("{}{unversioned}", dm(&bom("bom-parent"))),
+            ),
+            (
+                "hi-first",
+                format!(
+                    "{}{unversioned}",
+                    dm(&format!("{}{}", bom("bom-hi"), bom("bom-low")))
+                ),
+            ),
+            (
+                "low-first",
+                format!(
+                    "{}{unversioned}",
+                    dm(&format!("{}{}", bom("bom-low"), bom("bom-hi")))
+                ),
+            ),
+            (
+                "own",
+                format!("{}{unversioned}", dm(&format!("{}{hard}", bom("bom-low")))),
+            ),
+            (
+                "inherited-bom",
+                format!("{}{unversioned}", parent("parent-bom")),
+            ),
+        ] {
+            install_version(&repo, name, "1", &body);
+        }
+        let mut errors = Vec::new();
+        for name in [
+            "managed",
+            "inherited",
+            "override",
+            "bom",
+            "nested",
+            "bom-with-parent",
+            "hi-first",
+            "low-first",
+            "own",
+            "inherited-bom",
+        ] {
+            for reverse in [false, true] {
+                // For the low-first BOM, choose a direct version outside its
+                // range so that the graph must select the highest valid 1.2.
+                let direct =
+                    dependency("lib", Some(if name == "low-first" { "1.3" } else { "1.0" }));
+                let indirect = dependency(name, Some("1"));
+                let body = if reverse {
+                    format!("{indirect}{direct}")
+                } else {
+                    format!("{direct}{indirect}")
+                };
+                let (actual, resolver) = resolve_root(&dir, repo.clone(), &deps(&body));
+                let v = if name == "low-first" { "1.2" } else { "1.3" };
+                let expected = [
+                    format!("g:{name}:1"),
+                    format!("g:lib:{v}"),
+                    format!("g:leaf:{v}"),
+                ];
+                if actual != expected
+                    || !resolver.messages.is_empty()
+                    || !resolver.missing.is_empty()
+                {
+                    errors.push(format!("{name} reverse={reverse}: {actual:?}, expected {expected:?}, messages {:?}", resolver.messages));
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
+    }
+
+    #[test]
+    fn hard_range_descriptor_incomplete_or_dynamic_model_is_not_committed() {
+        let dir = temp_dir("hard-range-descriptor-fallback");
+        let repo = dir.join("repo");
+        for version in ["1.0", "1.3"] {
+            install_version(&repo, "lib", version, "");
+        }
+        install_version(&repo, "plain-range", "1", &lib_dep("[1.1,2.0)"));
+        let parent = |name: &str, version: &str| {
+            format!("<parent><groupId>g</groupId><artifactId>{name}</artifactId><version>{version}</version><relativePath/></parent>")
+        };
+        let bom = |name: &str, version: &str| {
+            format!("<dependencyManagement><dependencies><dependency><groupId>g</groupId><artifactId>{name}</artifactId><version>{version}</version><scope>import</scope><type>pom</type></dependency></dependencies></dependencyManagement>")
+        };
+        install_version(&repo, "cycle-a", "1", &bom("cycle-b", "1"));
+        install_version(&repo, "cycle-b", "1", &bom("cycle-a", "1"));
+        install_version(&repo, "parent", "1", "<packaging>pom</packaging>");
+        install_version(&repo, "parent", "2", "<packaging>pom</packaging>");
+        install_version(&repo, "relocated-bom", "1", "<distributionManagement><relocation><artifactId>parent</artifactId></relocation></distributionManagement>");
+        let root = dir.join("app/pom.xml");
+        for (name, body) in [
+            ("missing-parent", parent("absent", "1")),
+            ("missing-bom", bom("absent", "1")),
+            ("cyclic-bom", bom("cycle-a", "1")),
+            ("dynamic-parent", parent("parent", "[1,2]")),
+            ("dynamic-bom", bom("parent", "[1,2]")),
+            ("relocated-bom", bom("relocated-bom", "1")),
+        ] {
+            install_version(&repo, "uncertain", "1", &body);
+            write(&root, &pom("g", "app", "<dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version></dependency><dependency><groupId>g</groupId><artifactId>plain-range</artifactId><version>1</version></dependency><dependency><groupId>g</groupId><artifactId>uncertain</artifactId><version>1</version></dependency>"));
+            let mut resolver = resolver(repo.clone());
+            let effective = resolver.effective(&root, 0).unwrap();
+            assert!(
+                matches!(
+                    range_graph::collect_and_select(&resolver, &effective),
+                    Err(range_graph::GraphError::Incomplete | range_graph::GraphError::Unsupported)
+                ),
+                "{name}"
+            );
+            assert!(resolver.repository_modules.is_empty(), "{name}");
+            assert!(resolver.missing.is_empty(), "{name}");
+            assert!(resolver.messages.is_empty(), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hard_range_descriptor_facts_are_local_to_selected_occurrences() {
+        let dir = temp_dir("hard-range-descriptor-facts");
+        let repo = dir.join("repo");
+        install_version(&repo, "bom-shared", "1", "<packaging>pom</packaging>");
+        for (version, parent, bom, leaf) in [
+            ("1.0", "parent-old", "bom-old", "leaf-old"),
+            ("1.3", "parent-new", "bom-new", "leaf-new"),
+        ] {
+            install_version(&repo, leaf, "1", "");
+            install_version(&repo, bom, "1", &format!("<packaging>pom</packaging><dependencyManagement><dependencies>{}</dependencies></dependencyManagement>", dep(leaf, "")));
+            install_version(&repo, parent, "1", &format!("<packaging>pom</packaging><dependencyManagement><dependencies><dependency><groupId>g</groupId><artifactId>{bom}</artifactId><version>1</version><scope>import</scope><type>pom</type></dependency><dependency><groupId>g</groupId><artifactId>bom-shared</artifactId><version>1</version><scope>import</scope><type>pom</type></dependency></dependencies></dependencyManagement>"));
+            install_version(&repo, "lib", version, &format!("<parent><groupId>g</groupId><artifactId>{parent}</artifactId><version>1</version><relativePath/></parent><dependencies><dependency><groupId>g</groupId><artifactId>{leaf}</artifactId></dependency></dependencies>"));
+        }
+        install_version(&repo, "range", "1", &lib_dep("[1.1,2.0)"));
+        let root = dir.join("app/pom.xml");
+        write(&root, &pom("g", "app", "<dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version></dependency><dependency><groupId>g</groupId><artifactId>range</artifactId><version>1</version></dependency>"));
+        let mut resolver = resolver(repo);
+        let effective = resolver.effective(&root, 0).unwrap();
+        let plan = range_graph::collect_and_select(&resolver, &effective).unwrap();
+        let mut facts: Vec<_> = plan
+            .repository_modules
+            .iter()
+            .map(|coord| coord.artifact.as_str())
+            .collect();
+        facts.sort_unstable();
+        assert_eq!(
+            facts,
+            [
+                "bom-new",
+                "bom-shared",
+                "leaf-new",
+                "lib",
+                "parent-new",
+                "range"
+            ]
+        );
+        assert!(resolver.repository_modules.is_empty());
+        let names: Vec<_> = plan
+            .dependencies
+            .into_iter()
+            .filter_map(|dep| match dep {
+                ResolvedDep::Library { name, .. } => Some(name),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, ["g:range:1", "g:lib:1.3", "g:leaf-new:1"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn incomplete_hard_range_conflict_preserves_warned_best_effort_graph() {
         let dir = temp_dir("hard-range-incomplete-fallback");
