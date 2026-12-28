@@ -102,7 +102,7 @@ fn checked_package_change(
         };
         hir::lookup_class_from(ctx.db, Some(ctx.file), &binary).is_some()
     });
-    if collision {
+    if collision || !preserves_module_packages(ctx, cu, expected) {
         return None;
     }
     let mut change = move_to_package_checked(ctx.db, ctx.file_id, expected).ok()?;
@@ -118,6 +118,76 @@ fn checked_package_change(
         return None;
     }
     Some(change)
+}
+
+/// Moving the last class out of an exported/opened package can invalidate
+/// module-info.java. A named module also cannot contain unnamed-package classes.
+/// Check the source descriptor in this exact compilation context; don't rewrite
+/// module API declarations as an incidental part of a directory quick fix.
+fn preserves_module_packages(
+    ctx: &AssistCtx<'_>,
+    cu: &ast::CompilationUnit,
+    expected: &str,
+) -> bool {
+    if !hir::has_source_modules(ctx.db) || cu.type_decls().next().is_none() {
+        return true;
+    }
+    let Some(entry) = base_db::file_entry(ctx.db, ctx.file_id) else {
+        return true;
+    };
+    if !matches!(
+        entry.kind,
+        base_db::FileKind::Workspace {
+            module: Some(_),
+            ..
+        }
+    ) {
+        return true;
+    }
+    let graph = hir::module_graph(ctx.db, ctx.platform());
+    let mut descriptors = graph
+        .iter()
+        .filter(|info| {
+            info.source
+                .and_then(|file| base_db::file_entry(ctx.db, file.file_id(ctx.db)))
+                .is_some_and(|descriptor| descriptor.kind == entry.kind)
+        })
+        .peekable();
+    if descriptors.peek().is_none() {
+        return true;
+    }
+    if expected.is_empty() {
+        return false;
+    }
+    let Some(package) = cu
+        .package()
+        .and_then(|decl| decl.name())
+        .map(|name| name.segments().join("/"))
+    else {
+        return false;
+    };
+    if !descriptors.any(|info| {
+        info.exports
+            .iter()
+            .chain(&info.opens)
+            .any(|(name, _)| name.as_str() == package)
+    }) {
+        return true;
+    }
+    // Only a class remaining in this module and source-set context establishes
+    // the package for its descriptor. A dependency with the same package name
+    // does not make an empty export in this module valid.
+    hir::package_classes(ctx.db, ctx.platform(), &package)
+        .into_iter()
+        .filter(|name| name.as_str() != "package-info")
+        .any(|name| {
+            let binary = format!("{package}/{name}");
+            hir::lookup_class_from(ctx.db, Some(ctx.file), &binary)
+                .and_then(|class| hir::class_decl_file(ctx.db, class))
+                .filter(|file| *file != ctx.file)
+                .and_then(|file| base_db::file_entry(ctx.db, file.file_id(ctx.db)))
+                .is_some_and(|remaining| remaining.kind == entry.kind)
+        })
 }
 
 /// If the last class leaves its package, an ordinary wildcard import is no longer

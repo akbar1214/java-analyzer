@@ -97,8 +97,9 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   generated ones.
 - **Package-mismatch quick fixes** for an existing package declaration use the checked Move
   refactoring's import and reference rewrites, with the same restrictions. The declaration change
-  is not offered when the destination type name conflicts or the edits would span files outside
-  the requesting window. The separate add-package assist for files without a package declaration
+  is not offered when the destination type name conflicts, an exported/opened package in a named
+  module would lose its last known class, a named module would gain an unnamed-package class, or
+  the edits would span files outside the requesting window. The separate add-package assist for files without a package declaration
   does not update references. The file-move action keeps the package (and its references) unchanged;
   it is offered only when the client supports `RenameFile` resource operations and the target
   directory has no file of the same name.
