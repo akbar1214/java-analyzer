@@ -19,6 +19,7 @@ use super::{
 
 const MAX_OCCURRENCES: usize = 16_384;
 const MAX_DEPTH: usize = 128;
+const MAX_CONSTRAINT_CHECKS: usize = 1_000_000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct ConflictKey {
@@ -234,13 +235,27 @@ impl<T> Graph<T> {
                             .max_by_key(|scope| maven_scope_rank(*scope))
                     })
                     .expect("nonempty conflict group");
-                let accepts = |candidate: NodeId| {
-                    active.iter().all(|&(id, _)| {
-                        self.nodes[id]
-                            .requirement
-                            .accepts(&self.nodes[candidate].version)
+                // Candidate siblings share the same constraint. Deduplicate it
+                // before checking candidates so a wide range does not create
+                // an unnecessarily quadratic pass over identical requirements.
+                let mut seen_specs = FxHashSet::default();
+                let constraints: Vec<_> = active
+                    .iter()
+                    .filter_map(|&(id, _)| {
+                        let requirement = &self.nodes[id].requirement;
+                        let spec = requirement.spec()?;
+                        seen_specs.insert(spec).then_some(requirement)
                     })
+                    .collect();
+                if active.len().saturating_mul(constraints.len()) > MAX_CONSTRAINT_CHECKS {
+                    return Err(SelectError::Limit);
+                }
+                let accepts = |candidate: NodeId| {
+                    constraints
+                        .iter()
+                        .all(|requirement| requirement.accepts(&self.nodes[candidate].version))
                 };
+
                 let winner = active
                     .iter()
                     .map(|&(id, _)| id)
@@ -620,6 +635,20 @@ impl Collector<'_, '_> {
         );
         versions.sort_by(|a, b| compare_versions(a, b).then_with(|| a.cmp(b)));
         versions.dedup();
+        if versions
+            .iter()
+            .any(|version| version.is_empty() || version.contains("${"))
+        {
+            return Err(GraphError::Incomplete);
+        }
+        if versions
+            .windows(2)
+            .any(|pair| compare_versions(&pair[0], &pair[1]) == Ordering::Equal)
+        {
+            // Maven's metadata can contain multiple spellings of an equivalent
+            // version; do not invent a tie-break in the first local collector.
+            return Err(GraphError::Unsupported);
+        }
         if versions.len() > MAX_VERSIONS {
             return Err(GraphError::Selection(SelectError::Limit));
         }

@@ -3561,27 +3561,27 @@ impl Resolver<'_> {
         // ordered result or leaves this streaming result intact. Missing
         // descriptor/artifact side effects from an incomplete streaming walk
         // are not eligible for replacement.
-        if hard_conflict {
-            if self.missing_hits == missing_before && !root.incomplete && !root.invalid {
-                match range_graph::collect_and_select(self, root) {
-                    Ok(plan) => {
-                        self.repository_modules.extend(plan.repository_modules);
-                        return plan.dependencies;
-                    }
-                    Err(range_graph::GraphError::Selection(
-                        range_graph::SelectError::Conflict { key, requirements },
-                    )) => {
-                        self.messages.push(base_db::tr!(
+        if hard_conflict && self.missing_hits == missing_before && !root.incomplete && !root.invalid
+        {
+            match range_graph::collect_and_select(self, root) {
+                Ok(plan) => {
+                    self.repository_modules.extend(plan.repository_modules);
+                    return plan.dependencies;
+                }
+                Err(range_graph::GraphError::Selection(range_graph::SelectError::Conflict {
+                    key,
+                    requirements,
+                })) => {
+                    self.messages.push(base_db::tr!(
                             "Maven 依赖 {}:{} 的版本区间冲突（{}）；使用近似类路径",
                             "Maven dependency {}:{} has conflicting version ranges ({}); using an approximate classpath",
                             key.coord.group, key.coord.artifact, requirements.join(", ")
                         ));
-                    }
-                    Err(error) => tracing::info!(
-                        "Cannot fully mediate Maven hard ranges for {}: {error:?}",
-                        root.artifact
-                    ),
                 }
+                Err(error) => tracing::info!(
+                    "Cannot fully mediate Maven hard ranges for {}: {error:?}",
+                    root.artifact
+                ),
             }
         }
         self.repository_modules.extend(repository_modules);
