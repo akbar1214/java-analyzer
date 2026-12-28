@@ -255,6 +255,8 @@ fn parse_yaml_impl(text: &str, parents: bool, push: &mut impl FnMut(String, Stri
                 for (key, value, span) in entries {
                     push(key, value, span);
                 }
+            } else {
+                block_indent = Some(indent);
             }
             continue;
         }
@@ -290,7 +292,9 @@ fn parse_yaml_impl(text: &str, parents: bool, push: &mut impl FnMut(String, Stri
                     }
                 } else {
                     // An unsupported flow map is one opaque value, never a
-                    // guessed block key beginning with a brace.
+                    // guessed block key beginning with a brace. Do not parse
+                    // indented continuation lines as standalone block keys.
+                    block_indent = Some(indent);
                     push(
                         prefix,
                         yaml_scalar(entry),
@@ -339,6 +343,9 @@ fn parse_yaml_impl(text: &str, parents: bool, push: &mut impl FnMut(String, Stri
                 }
                 continue;
             }
+            // Multi-line flow collections are not parsed. Their indented
+            // continuation must not be mistaken for a separate block map.
+            block_indent = Some(item_indent);
         }
         let value = yaml_value_text(value.trim());
         if value.is_empty() {
@@ -374,7 +381,7 @@ fn flow_mapping(
     parser.mapping(parent, 0)?;
     let rest = parser.rest();
     let tail = rest.trim_start_matches([' ', '\t']);
-    if !tail.is_empty() && !(rest.len() != tail.len() && tail.starts_with('#')) {
+    if !(tail.is_empty() || rest.len() != tail.len() && tail.starts_with('#')) {
         return None;
     }
     Some(parser.entries)
