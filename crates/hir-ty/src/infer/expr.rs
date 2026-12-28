@@ -3483,6 +3483,7 @@ impl InferCtx<'_> {
             _ => super::CallReceiver::Uncertain,
         };
         self.call_receiver = call_receiver.clone();
+        let mut unchecked_return = None;
         match self.finish_call(
             candidates,
             &args,
@@ -3491,6 +3492,7 @@ impl InferCtx<'_> {
             Some(name_range),
             expected,
             expected,
+            Some(&mut unchecked_return),
         ) {
             Some(mut resolved) => {
                 // 通过 super 调用时不适用：javac 只报实参错误，不再按选中方法的返回类型
@@ -3568,12 +3570,16 @@ impl InferCtx<'_> {
                 // 返回类型是代换进来的 `? extends X`（`List<? extends Number>` 上的 `get`）：
                 // 捕获出来的类型变量用作值时就是它的上界。`? super X` 保留成捕获变量：
                 // 上界是 Object，下界是 X，能赋给 Object、不能赋给 X
-                let ty = match resolved.return_ty(db, self.platform, expected) {
-                    Ty::Wildcard(Wildcard::Extends(bound)) => (*bound).clone(),
-                    Ty::Wildcard(Wildcard::Super(lower)) => {
-                        self.capture_lower_bound(&resolved, (*lower).clone())
+                let ty = if let Some(erased) = unchecked_return {
+                    erased
+                } else {
+                    match resolved.return_ty(db, self.platform, expected) {
+                        Ty::Wildcard(Wildcard::Extends(bound)) => (*bound).clone(),
+                        Ty::Wildcard(Wildcard::Super(lower)) => {
+                            self.capture_lower_bound(&resolved, (*lower).clone())
+                        }
+                        ty => ty,
                     }
-                    ty => ty,
                 };
                 // 实参里的菱形匿名类（`body(new ParameterizedTypeReference<>() {})`）：类型实参
                 // 要等返回类型按目标定下来才知道，这里按代入后的形参类型补上
@@ -3642,6 +3648,166 @@ impl InferCtx<'_> {
             }
             None => Ty::Unknown,
         }
+    }
+
+    /// Cheap signature-only screen on the ordinary finish_call path. Keep
+    /// the slower expression/hierarchy proof out of that hot stack frame.
+    #[inline]
+    fn could_need_unchecked_return(&self, call: &Call, has_args: bool) -> bool {
+        fn parameterized_reference(ty: &Ty) -> bool {
+            match ty {
+                Ty::Class(_, args) => !args.is_empty(),
+                Ty::Array(element) => parameterized_reference(element),
+                _ => false,
+            }
+        }
+        // A class without own arguments cannot grow arguments under
+        // substitution. A bare class type parameter (including an array/
+        // varargs element of it) can: use the receiver's actual binding.
+        fn potential_formal(ty: &Ty, subst: &Subst) -> bool {
+            match ty {
+                Ty::Class(_, args) => !args.is_empty(),
+                Ty::Array(element) => potential_formal(element, subst),
+                Ty::TypeParam(param) => subst.get(*param).is_some_and(parameterized_reference),
+                _ => false,
+            }
+        }
+        has_args
+            && !call.sig.params.is_empty()
+            && call.sig.n_type_params == 0
+            && parameterized_reference(&call.sig.ret)
+            && call.applicable
+            && call.ambiguous.is_none()
+            && !call.tentative
+            && !self.suppress_unresolved
+            && !self.extension_methods
+            && call
+                .sig
+                .params
+                .iter()
+                .any(|param| potential_formal(param, &call.receiver_subst))
+    }
+
+    /// JLS 15.12.2.6: when a non-generic invocation requires an unchecked
+    /// argument conversion, its return type is the erasure of the declared
+    /// return after receiver substitution. In particular F<String>.filter(I)
+    /// returns raw I, not I<String>. Merely passing a raw value to Object,
+    /// a raw formal, or an all-unbounded-wildcard formal does not need that
+    /// conversion. Do not guess through generic method inference or overload
+    /// selection, where target typing may still change the selected signature.
+    #[inline(never)]
+    fn unchecked_fixed_return(
+        &self,
+        call: &Call,
+        args: &ast::ArgList,
+        arg_exprs: &[ast::Expr],
+        receiver: &super::CallReceiver,
+    ) -> Option<Ty> {
+        fn potential_raw_argument(ty: &Ty) -> bool {
+            match ty {
+                Ty::Class(_, args) => args.is_empty(),
+                Ty::Array(element) => potential_raw_argument(element),
+                _ => false,
+            }
+        }
+        // Reuse finish_call's already collected expressions, after all
+        // retargeting, instead of walking the argument AST a second time.
+        // Only parenthesized lambdas were unwrapped; neither can establish
+        // a definitely raw ordinary argument.
+        let unchecked = arg_exprs.iter().enumerate().any(|(idx, arg)| {
+            let Some(actual) = self.result.type_of(arg.syntax().text_range()) else {
+                return false;
+            };
+            if !potential_raw_argument(actual) {
+                return false;
+            }
+            let formal = call.formal_param_ty(idx);
+            if !self.requires_unchecked_raw_argument(actual, &formal) {
+                return false;
+            }
+            if !self.type_is_certain(arg) {
+                return false;
+            }
+            if let Some(ast::Expr::MethodCall(inner)) = paren_transparent(arg) {
+                if !inner
+                    .arg_list()
+                    .and_then(|args| self.result.calls.get(&args.syntax().text_range()))
+                    .is_some_and(|info| info.choice_certain && info.throws.is_some())
+                {
+                    return false;
+                }
+            }
+            true
+        });
+        if !unchecked {
+            return None;
+        }
+        let expr = args.syntax().parent().and_then(ast::MethodCall::cast)?;
+        if !self.is_certain_call(&ast::Expr::MethodCall(expr))
+            || !self.candidate_subst_certain(receiver, call.method)
+            || !self.hierarchy_is_reliable(call.method.class)
+            || hir_def::has_versioned_copy(self.db, call.method.class)
+        {
+            return None;
+        }
+        let ret = call.sig.ret.subst(&call.receiver_subst);
+        if ret.contains_unknown() || !self.ty_hierarchy_reliable(&ret) {
+            return None;
+        }
+        Some(ret.erasure(self.db, self.platform))
+    }
+
+    /// Prove actual unchecked conversion, rather than just the presence of a
+    /// raw type somewhere in an argument's generic arguments. A non-generic
+    /// subtype may project to a raw supertype; a typed subtype must not.
+    fn requires_unchecked_raw_argument(&self, actual: &Ty, formal: &Ty) -> bool {
+        if let (Ty::Array(actual), Ty::Array(formal)) = (actual, formal) {
+            return self.requires_unchecked_raw_argument(actual, formal);
+        }
+        let (Ty::Class(actual_class, actual_args), Ty::Class(formal_class, formal_args)) =
+            (actual, formal)
+        else {
+            return false;
+        };
+        // Narrow the proof to raw classes or non-generic subtypes. This
+        // cheap gate avoids extra hierarchy queries on the common fully
+        // parameterized argument path. Parameterized subtypes with a raw
+        // ancestor remain conservative.
+        if !actual_args.is_empty()
+            || formal_args.is_empty()
+            || formal.contains_unknown()
+            || actual.contains_unknown()
+        {
+            return false;
+        }
+        let unbounded = |arg: &Ty| match arg {
+            Ty::Wildcard(Wildcard::Unbounded) => true,
+            Ty::Wildcard(Wildcard::Extends(bound)) => matches!(
+                &**bound,
+                Ty::Class(class, args) if args.is_empty()
+                    && class.binary_name(self.db) == "java/lang/Object"
+            ),
+            _ => false,
+        };
+        if formal_args.iter().all(unbounded) {
+            return false;
+        }
+        let Some(data) = class_header(self.db, *formal_class) else {
+            return false;
+        };
+        // The outer's arguments of an inner class can be omitted in the
+        // source type representation. Do not mistake that for raw conversion.
+        if data.outer.is_some()
+            || data.type_params.len() != formal_args.len()
+            || !self.supertypes_are_certain(*actual_class)
+            || !self.supertypes_are_certain(*formal_class)
+            || hir_def::has_versioned_copy(self.db, *actual_class)
+            || hir_def::has_versioned_copy(self.db, *formal_class)
+        {
+            return false;
+        }
+        crate::subtype::find_super_keeping_raw(self.db, self.platform, actual, *formal_class)
+            .is_some_and(|projected| projected.type_args().is_empty())
     }
 
     /// 成员返回类型代换出来是 `? super X` 时，结果是一个捕获变量（JLS §5.1.10）：上界是类型
@@ -4444,6 +4610,7 @@ impl InferCtx<'_> {
             key,
             None,
             expected,
+            None,
         ) {
             Some(mut resolved) if diamond => {
                 if let Some(expected) = expected.filter(|_| declared_target) {
@@ -4620,6 +4787,7 @@ impl InferCtx<'_> {
         key: Option<TextRange>,
         expected: Option<&Ty>,
         target_ty: Option<&Ty>,
+        unchecked_return: Option<&mut Option<Ty>>,
     ) -> Option<Call> {
         let db = self.db;
         // 先取走：推断实参时里面嵌套的调用会改写这两个字段
@@ -5399,6 +5567,11 @@ impl InferCtx<'_> {
                 key,
                 expected,
             );
+        }
+        if let Some(ret) = unchecked_return {
+            if self.could_need_unchecked_return(&call, !arg_exprs.is_empty()) {
+                *ret = self.unchecked_fixed_return(&call, arg_list, &arg_exprs, &call_receiver);
+            }
         }
         Some(call)
     }

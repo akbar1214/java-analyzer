@@ -6,6 +6,10 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
 - **Type checking** is conservative, not a javac equivalent: mismatches are reported only when
   every type involved is known, never through raw types, `var`, implicitly typed lambda parameters
   without a target, members inherited through a raw supertype or unsolved inference variables.
+  Non-generic invocations with a definitely required unchecked raw-to-parameterized argument
+  conversion use an erased parameterized return type (including array results). Ambiguous
+  overloads, target-dependent generic method inference, parameterized subtypes with raw ancestors,
+  and nested enclosing-type projections remain conservative.
   `unchecked` warnings skip most `var` declarations (except ordinary locals with a reliable
   explicitly typed construction or cast initializer), diamonds, inferred generic calls, lambda parameters and
   generic array creation. Non-reifiable varargs are checked in explicit method and constructor
