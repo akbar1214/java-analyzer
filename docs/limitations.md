@@ -40,9 +40,10 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   fields and `@Nullable` calls use a heuristic. Scope defaults are not inherited by overrides,
   cover only parameters and return values. For library classes, the checker reads defaults from
   the class and its enclosing classes, plus `package-info.class` and `module-info.class` in the
-  same container. A try-with-resources resource is checked against `AutoCloseable` only when its
-  type is a fully resolved class; primitives, arrays, type variables and unresolved hierarchies
-  are not reported.
+  same container. A try-with-resources resource is checked against `AutoCloseable` when its
+  type is a primitive, a known array, a fully resolved class or an in-scope type variable with
+  completely resolved upper bounds. Unresolved hierarchies, out-of-scope inferred type variables
+  and uncertain or cyclic bounds are not reported.
 - **Lombok**: of `lombok.config` only the accessor, logger-name, `stopBubbling`,
   `lombok.builder.className`, `lombok.fieldNameConstants` naming and `lombok.fieldDefaults`
   keys are applied, the last ones only to classes with Lombok annotations;

@@ -5856,7 +5856,12 @@ class Main {
         String s = "x";
         try (s) { }
         try (String a = "x"; String b = "y") { }
+        try (int i = 1) { }
+        try (var i = true) { }
+        try (OnlyClose[] array = null) { }
+        try (AutoCloseable array[] = null) { }
     }
+    <T> void generic(T t) { try (T r = t) { } try (t) { } }
 }
 "#,
         );
@@ -5873,6 +5878,12 @@ class Main {
             "s",
             "String",
             "String",
+            "int",
+            "var",
+            "OnlyClose[]",
+            "AutoCloseable",
+            "T",
+            "t",
         ];
         assert_eq!(mismatches, expected, "{diags:?}");
     }
@@ -6064,8 +6075,8 @@ class Main {
         assert_eq!(unhandled.len(), 3, "{diags:?}");
     }
 
-    /// 实现 `AutoCloseable` 的类型、子类、`Closeable`、`var` 和 null 都接受；未知类型、
-    /// 类型变量、基本类型以及继承链没解析全的类型不下结论（宁可漏报，不误报）。
+    /// 实现 `AutoCloseable` 的类型、子类、`Closeable`、`var` 和 null 都接受；
+    /// 上界能保证 AutoCloseable 的类型变量也合法，未知类型和不确定的上界不下结论。
     #[test]
     fn try_resource_accepts_closeable_and_uncertain_types() {
         let diags = check(
@@ -6093,7 +6104,12 @@ class Main {
     void uncertain() {
         try (Missing m = null) { }
         try (var v = missing()) { }
-        try (int i = 1) { }
+    }
+    <T extends Missing> void uncertainBound(T t) {
+        try (t) {}
+    }
+    <T extends Comparable<Missing>> void uncertainArgument(T t) {
+        try (T r = t) {}
     }
 }
 "#,
