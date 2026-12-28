@@ -14738,6 +14738,16 @@ class StaticContextOnly {
     final int f;
     StaticContextOnly() { Object a = new Object() { static Object x = new Object() { int y = f; }; }; f = 1; }
 }
+class UnrelatedAssignment {
+    final int f;
+    UnrelatedAssignment() { Object a = new Object() { final int f; { f = 1; } }; }
+}
+class LambdaUnrelatedAssignment {
+    final int f;
+    LambdaUnrelatedAssignment() {
+        Object a = new Object() { Runnable r = () -> System.out.println(f); int x; { x = 1; } };
+    }
+}
 "#,
         );
         assert_eq!(
@@ -14745,7 +14755,7 @@ class StaticContextOnly {
                 .iter()
                 .filter(|(code, _)| *code == DiagnosticCode::UninitializedVariable)
                 .count(),
-            2,
+            3,
             "{recovery:?}"
         );
         assert_eq!(
@@ -14753,7 +14763,7 @@ class StaticContextOnly {
                 .iter()
                 .filter(|(code, _)| *code == DiagnosticCode::UninitializedFinalField)
                 .count(),
-            2,
+            4,
             "{recovery:?}"
         );
     }
