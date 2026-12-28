@@ -13,6 +13,8 @@
 //! `@Primary` 和字段 / 形参名收窄；`List<Foo>`、`Set<Foo>`、`Map<String, Foo>`、`Foo[]` 收到全部
 //! 候选。只看工作区里的定义：依赖库里自动配置的 Bean 看不到，所以这里不产生诊断。
 
+mod profiles;
+
 use std::{collections::HashMap, sync::Arc};
 
 use base_db::{workspace, Db, FileId, FileKind, ModuleId, SourceFile, SourceRootKind};
@@ -952,6 +954,9 @@ fn candidates<'a>(db: &dyn Db, point: &InjectionPoint, beans: &'a [Bean]) -> Vec
             visible(&visibility, point, bean) && hir::is_subtype(db, platform, &bean.ty, &target)
         })
         .collect();
+    if let Some(active) = profiles::application_profiles(db, point.file_id, point.module) {
+        found.retain(|bean| !profiles::definitely_inactive(db, &bean.def, &active));
+    }
     if point.by_name {
         let name = point.resource_name.as_ref().unwrap_or(&point.name);
         let named: Vec<&Bean> = found

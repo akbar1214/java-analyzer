@@ -100,8 +100,17 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   references) stay unchanged. The move is offered only when the client supports `RenameFile`
   resource operations and the target directory has no file of the same name.
 - **Spring**: only beans defined in workspace sources are seen (so a missing bean is never
-  reported); `@Profile` / `@Conditional…`, custom qualifiers and XML / programmatic beans are
-  ignored. YAML without anchors or flow syntax; keys below `List<Pojo>` / `Map<String, Pojo>` are
+  reported); by default profiles are unknown and all candidates remain visible. An explicit
+  `[spring] active_profiles = ["dev", "metrics"]` in the imported application's
+  `java-analyzer.toml` filters direct, resolved `@Profile` literals (including arrays and
+  supported boolean expressions) on component classes and factory methods before injection
+  selection; this also covers direct profiles on a factory method's declaring class. An empty list assumes Spring's standard `default`
+  profile. Constants, composed or unresolved annotations, annotations with unknown profile
+  metadata, interface-generated beans, overloaded factory methods, invalid expressions, and ambiguous shared-source
+  application assumptions remain conservative. Profiles are not inferred from
+  runtime config, groups, environment, or `@ActiveProfiles`; AOP, events, and conditional
+  bean registration are not filtered by this setting. Other `@Conditional…`, custom qualifiers
+  and XML / programmatic beans are ignored. YAML without anchors or flow syntax; keys below `List<Pojo>` / `Map<String, Pojo>` are
   not completed or checked. HTTP client interfaces are linked to shared contracts by simple name.
 - **Projects**: Java analysis covers source files, while Gradle scripts are used for project
   import. Eclipse PDE bundle dependencies resolve within a Maven reactor or against the local
