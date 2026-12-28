@@ -937,3 +937,101 @@ fn nested_class_as_the_top_of_a_file_uses_its_declared_name() {
     assert_eq!(names.class_name("q/Inner", &env), "q.Inner");
     assert_eq!(names.imports().count(), 0);
 }
+
+#[test]
+fn synchronized_literal_returns_roundtrip() {
+    let src = r#"
+public class SyncReturn {
+    static int branch(Object lock, boolean choice) {
+        synchronized (lock) {
+            if (choice) return 1;
+            return 2;
+        }
+    }
+    static long longBranch(Object lock, boolean choice) {
+        synchronized (lock) {
+            if (choice) return 1234567890123L;
+            return -2L;
+        }
+    }
+    static Object nullBranch(Object lock, boolean choice) {
+        synchronized (lock) {
+            if (choice) return null;
+            throw new IllegalArgumentException();
+        }
+    }
+    static boolean held(Object lock) {
+        synchronized (lock) {
+            return Thread.holdsLock(lock);
+        }
+    }
+}
+"#;
+    let driver = r#"
+class SyncReturnDriver {
+    public static void main(String[] args) {
+        Object lock = new Object();
+        System.out.println(SyncReturn.branch(lock, true));
+        System.out.println(SyncReturn.branch(lock, false));
+        System.out.println(SyncReturn.longBranch(lock, true));
+        System.out.println(SyncReturn.longBranch(lock, false));
+        System.out.println(SyncReturn.nullBranch(lock, true));
+        System.out.println(SyncReturn.held(lock));
+        try { SyncReturn.nullBranch(lock, false); }
+        catch (IllegalArgumentException e) { System.out.println("exception"); }
+        try { SyncReturn.branch(null, true); }
+        catch (NullPointerException e) { System.out.println("null lock"); }
+        System.out.println(Thread.holdsLock(lock));
+    }
+}
+"#;
+    let Some(javac) = javac() else {
+        return;
+    };
+    let java = javac.with_file_name(format!("java{}", std::env::consts::EXE_SUFFIX));
+    let run = |src: &str| {
+        let classes = compile("SyncReturn.java", &format!("{src}\n{driver}"), false).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "ja-decompiler-run-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, bytes) in classes {
+            std::fs::write(dir.join(format!("{name}.class")), bytes).unwrap();
+        }
+        let output = Command::new(&java)
+            .args(["-cp"])
+            .arg(&dir)
+            .arg("SyncReturnDriver")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let expected = run(src);
+    assert_eq!(
+        expected.lines().collect::<Vec<_>>(),
+        [
+            "1",
+            "2",
+            "1234567890123",
+            "-2",
+            "null",
+            "true",
+            "exception",
+            "null lock",
+            "false",
+        ]
+    );
+    for debug in [true, false] {
+        let text = decompile(src, "SyncReturn", debug).unwrap();
+        assert_eq!(text.matches("synchronized (").count(), 4, "{text}");
+        assert_eq!(run(&text), expected);
+    }
+}
