@@ -950,6 +950,121 @@ fn known_nonnull_field_contract<'db>(db: &'db dyn Db, key: hir::ClassKey<'db>, i
     prove().unwrap_or(false)
 }
 
+/// JSpecify defaults for named source classes and their lexical member classes.
+/// Resolve both scope markers by identity: a same-named application annotation
+/// or a missing annotation dependency is not proof of a non-null contract.
+/// Package/module and local/anonymous-class scopes are deliberately not
+/// inferred here (the latter can be enclosed by an independently marked method).
+#[salsa::tracked]
+fn known_jspecify_class_default<'db>(db: &'db dyn Db, key: hir::ClassKey<'db>) -> bool {
+    let prove = || -> Option<bool> {
+        let mut class = key.id(db);
+        loop {
+            let data = hir::class_header(db, class)?;
+            if !data.is_source
+                || data
+                    .binary_name
+                    .split('$')
+                    .skip(1)
+                    .any(|part| part.starts_with(|ch: char| ch.is_ascii_digit()))
+            {
+                return None;
+            }
+            // Do not combine JSpecify with another scope-default convention:
+            // their rules need not agree about field types.
+            if data.annotations.iter().any(|name| {
+                let name = simple_annotation_name(name);
+                is_scope_annotation(name) && !matches!(name, "NullMarked" | "NullUnmarked")
+            }) {
+                return None;
+            }
+            if data
+                .annotations
+                .iter()
+                .any(|name| matches!(simple_annotation_name(name), "NullMarked" | "NullUnmarked"))
+            {
+                let file = hir::class_decl_file(db, class)?;
+                let node = hir::decl_header(db, file, data.decl?)?;
+                let modifiers = node.children().find_map(ast::ModifierList::cast)?;
+                let mut scope = hir::TypeScope::class_header(db, class);
+                scope.annotation_name = true;
+                let mut marker = None;
+                for annotation in modifiers.annotations() {
+                    let name = annotation.name()?;
+                    let simple = name.name_ref()?.text();
+                    if !matches!(simple.as_str(), "NullMarked" | "NullUnmarked") {
+                        continue;
+                    }
+                    if annotation
+                        .arg_list()
+                        .is_some_and(|args| args.args().next().is_some())
+                    {
+                        return None;
+                    }
+                    let hir::TypeNs::Class(annotation_class) =
+                        hir::resolve_type_path(db, &scope, &name.segments())?
+                    else {
+                        return None;
+                    };
+                    if hir::class_header(db, annotation_class)?.kind != hir::ClassKind::Annotation {
+                        return None;
+                    }
+                    let marked = match &*annotation_class.binary_name(db) {
+                        "org/jspecify/annotations/NullMarked" => true,
+                        "org/jspecify/annotations/NullUnmarked" => false,
+                        _ => return None,
+                    };
+                    if marker.replace(marked).is_some() {
+                        return None;
+                    }
+                }
+                // The nearest annotation overrides every enclosing default.
+                return marker;
+            }
+            class = hir::outer_class(db, class)?;
+        }
+    };
+    prove().unwrap_or(false)
+}
+
+/// A default only constrains the root of a concrete, non-array reference field
+/// without an explicit or otherwise unknown nullness annotation. Do not inspect
+/// field declarations in ordinary, unmarked code.
+#[salsa::tracked]
+fn known_jspecify_default_field_contract<'db>(
+    db: &'db dyn Db,
+    key: hir::ClassKey<'db>,
+    idx: u32,
+) -> bool {
+    let prove = || -> Option<bool> {
+        if !known_jspecify_class_default(db, key) {
+            return None;
+        }
+        let class = key.id(db);
+        let field = FieldId { class, idx };
+        let ty = hir::field_ty(db, field);
+        if !matches!(ty, Ty::Class(..)) || ty.contains_unknown() {
+            return None;
+        }
+        let data = hir::field_data(db, field)?;
+        let file = hir::class_decl_file(db, class)?;
+        let root = base_db::parse(db, file).syntax_node();
+        let variable = hir::source_map(db, file).to_node(data.decl?, &root)?;
+        let decl = ast::FieldDecl::cast(variable.parent()?)?;
+        let modifiers = decl.modifier_list();
+        let has_scope_marker = modifiers.as_ref().is_some_and(|list| {
+            list.annotations()
+                .filter_map(|annotation| annotation.name())
+                .any(|name| is_scope_annotation(simple_annotation_name(&name.text())))
+        });
+        Some(
+            !has_scope_marker
+                && !has_other_null_annotation(modifiers, decl.ty().as_ref().map(|ty| ty.syntax())),
+        )
+    };
+    prove().unwrap_or(false)
+}
+
 struct Analysis<'a> {
     ctx: &'a Ctx<'a>,
     /// 所在的体
@@ -1220,51 +1335,76 @@ impl Analysis<'_> {
         )
     }
 
-    /// An explicit non-null field declaration constrains its initializer and
-    /// later simple assignments. This is a write check, not a new receiver
-    /// alias/field flow fact. Keep array declarations out for now: annotations
-    /// on mixed declarator dimensions are not modeled precisely enough.
+    /// An explicit non-null field declaration or a proven JSpecify lexical
+    /// default constrains its initializer and later simple assignments. This is
+    /// a write check, not a new receiver alias/field flow fact. Keep array
+    /// declarations out for now: mixed declarator dimensions are not modeled
+    /// precisely enough.
     fn check_field_write(&mut self, field: FieldId, value: &SyntaxNode) {
-        if self.state.is_none()
-            || !self
-                .ctx
-                .field_flags(field)
-                .is_some_and(|flags| flags.null_annotation() == NullAnnotation::NotNull)
-            || !matches!(
-                hir::field_ty(self.ctx.db, field),
-                Ty::Class(..) | Ty::TypeParam(_)
-            )
-            || !matches!(
-                self.nullness_of(value),
-                Some(Nullness::Null | Nullness::MaybeNull)
-            )
-            || !known_nonnull_field_contract(
-                self.ctx.db,
-                hir::ClassKey::new(self.ctx.db, field.class),
-                field.idx,
-            )
-        {
+        if self.state.is_none() {
             return;
         }
-        if self.nullness_of(value) == Some(Nullness::MaybeNull)
-            && !self.known_nullable_field_rhs(value)
-        {
+        let Some(flags) = self.ctx.field_flags(field) else {
+            return;
+        };
+        let annotation = flags.null_annotation();
+        if annotation == NullAnnotation::Nullable {
+            return;
+        }
+        let nullness = self.nullness_of(value);
+        if !matches!(nullness, Some(Nullness::Null | Nullness::MaybeNull)) {
+            return;
+        }
+        let key = hir::ClassKey::new(self.ctx.db, field.class);
+        let defaulted = match annotation {
+            NullAnnotation::NotNull
+                if matches!(
+                    hir::field_ty(self.ctx.db, field),
+                    Ty::Class(..) | Ty::TypeParam(_)
+                ) && *known_nonnull_field_contract(self.ctx.db, key, field.idx) =>
+            {
+                false
+            }
+            NullAnnotation::Unknown
+                if *known_jspecify_default_field_contract(self.ctx.db, key, field.idx) =>
+            {
+                true
+            }
+            _ => return,
+        };
+        if nullness == Some(Nullness::MaybeNull) && !self.known_nullable_field_rhs(value) {
             return;
         }
         let name = self.var_name(Var::Field(field));
-        self.check_not_null(
-            value,
-            base_db::tr!(
-                "字段 `{name}` 标注了 @NotNull，却被赋予 null",
-                "Assigning `null` to field `{name}` annotated @NotNull"
-            ),
-            |value| {
+        if defaulted {
+            self.check_not_null(
+                value,
                 base_db::tr!(
-                    "`{value}` 可能是 null，但字段 `{name}` 标注了 @NotNull",
-                    "`{value}` may be null but field `{name}` is annotated @NotNull"
-                )
-            },
-        );
+                    "字段 `{name}` 默认不可为 null（@NullMarked）却被赋予 null",
+                    "Assigning `null` to field `{name}`, which is non-null by default (@NullMarked)"
+                ),
+                |value| {
+                    base_db::tr!(
+                        "`{value}` 可能是 null，但字段 `{name}` 默认不可为 null（@NullMarked）",
+                        "`{value}` may be null but field `{name}` is non-null by default (@NullMarked)"
+                    )
+                },
+            );
+        } else {
+            self.check_not_null(
+                value,
+                base_db::tr!(
+                    "字段 `{name}` 标注了 @NotNull，却被赋予 null",
+                    "Assigning `null` to field `{name}` annotated @NotNull"
+                ),
+                |value| {
+                    base_db::tr!(
+                        "`{value}` 可能是 null，但字段 `{name}` 标注了 @NotNull",
+                        "`{value}` may be null but field `{name}` is annotated @NotNull"
+                    )
+                },
+            );
+        }
     }
 
     /// 目标标了 `@NotNull` 的方法调用（包括继承来的和 `@NullMarked` 一类默认的）或字段引用。
@@ -2547,8 +2687,17 @@ import java.lang.annotation.*;
         assert_eq!(
             violations,
             [
-                "null", "null", "null", "null", "(String)null", "maybe()", "p",
-                "null", "null", "null", "null",
+                "null",
+                "null",
+                "null",
+                "null",
+                "(String)null",
+                "maybe()",
+                "p",
+                "null",
+                "null",
+                "null",
+                "null",
             ],
             "{diags:?}"
         );
