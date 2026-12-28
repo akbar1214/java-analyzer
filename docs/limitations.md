@@ -31,8 +31,9 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
 - **Explicit constructor invocations** must be direct statements of their own constructor body.
   Misplaced ordinary calls are diagnosed, including calls nested in other statements, initializers,
   and lambdas. Unqualified invocations with explicit type arguments (`<T>this(...)` and
-  `<T>super(...)`) use the same placement and constructor-resolution checks. Qualified generic
-  invocations such as `outer.<T>super(...)` are not yet handled by this explicit-invocation parser.
+  `<T>super(...)`) and qualified generic superclass invocations (`outer.<T>super(...)`)
+  use the same placement and constructor-resolution checks. Qualification-specific receiver
+  compatibility and raw-member unchecked warnings remain conservative.
 - **Constructor prologue rules** (statements before `super(...)` / `this(...)`, JDK 25) are checked
   only when the explicit invocation is a direct statement of the constructor body. Nested class
   bodies are skipped, an inner-class instantiation that implicitly captures `this` is not

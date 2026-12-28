@@ -383,6 +383,8 @@ class Main extends Outer.Inner {
                     .any(|n| n.kind() == SyntaxKind::TYPE_ARG_LIST),
                 idx < 2
             );
+            assert_eq!(call.type_arg_list().is_some(), idx < 2);
+            assert_eq!(call.qualified_generic_super_receiver().is_some(), idx < 2);
         }
         assert!(root
             .descendants()
