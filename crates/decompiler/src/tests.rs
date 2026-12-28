@@ -473,12 +473,8 @@ public class CatchStack {
         };
         let env = MapEnv { classes };
         let mut original_stats = DecompileStats::default();
-        let original = decompile_class_text(
-            &env.classes["CatchStack"],
-            &env,
-            &mut original_stats,
-        )
-        .unwrap();
+        let original =
+            decompile_class_text(&env.classes["CatchStack"], &env, &mut original_stats).unwrap();
         assert!(original_stats.failures.is_empty(), "{original}");
         let mut d = crate::ClassDecompiler::new(&env.classes["CatchStack"]).unwrap();
         // Each replacement has the same length and leaves the same exception
