@@ -6828,6 +6828,63 @@ class Outer5 { class Inner { void m(Outer5 this) {} } }
         assert_eq!(found, [("static-context", "this")], "{diags:?}");
     }
 
+    #[test]
+    fn receiver_parameters_reject_illegal_position_and_shape() {
+        use DiagnosticCode::{IllegalModifiers, InvalidDeclaration};
+        for (source, expected) in [
+            ("record R(R this) {}", (InvalidDeclaration, "this")),
+            ("class T { java.util.function.Consumer<T> c = (T this) -> {}; }", (InvalidDeclaration, "this")),
+            ("class T { void m(int n, T this) {} }", (InvalidDeclaration, "this")),
+            ("class T { void m(T this, T this) {} }", (InvalidDeclaration, "this")),
+            ("class T { void m(final T this) {} }", (IllegalModifiers, "final")),
+            ("class T { void m(T ... this) {} }", (InvalidDeclaration, "...")),
+            ("class T { void m(T this[]) {} }", (InvalidDeclaration, "[")),
+            ("class T { class I { I(int n, T T.this) {} } }", (InvalidDeclaration, "this")),
+            ("class T { class I { I(T T.this, T T.this) {} } }", (InvalidDeclaration, "this")),
+            ("class T { class I { I(final T T.this) {} } }", (IllegalModifiers, "final")),
+            ("class T { class I { I(T T.this[]) {} } }", (InvalidDeclaration, "[")),
+            ("import java.lang.annotation.*; @Target(ElementType.TYPE_USE) @interface A {} class T { void m(T @A this) {} }", (InvalidDeclaration, "@A")),
+            ("import java.lang.annotation.*; @Target(ElementType.TYPE_USE) @interface A {} class T { void m(T @A ... this) {} }", (InvalidDeclaration, "...")),
+        ] {
+            let diags = check(source);
+            let actual: Vec<_> = diags
+                .iter()
+                .filter(|(code, _)| matches!(code, IllegalModifiers | InvalidDeclaration))
+                .map(|(code, text)| (*code, text.as_str()))
+                .collect();
+            assert_eq!(actual, [expected], "{source}: {diags:?}");
+        }
+    }
+
+    #[test]
+    fn receiver_parameter_shape_keeps_valid_ordinary_and_annotated_parameters() {
+        let diags = check(
+            r#"
+import java.lang.annotation.*;
+@Target(ElementType.TYPE_USE) @interface A {}
+class T<E> {
+    class Inner<F> {
+        Inner(@A T<E> T.this, final int n, String... values) {}
+        void f(T<E>.@A Inner<F> this, final int n) {}
+    }
+    void f(@A T<E> this, final int n, @A String... values) {}
+    void qualified(T<E> T.this) {}
+    void ordinary(final int n, String... values) {}
+}
+"#,
+        );
+        let actual: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::InvalidDeclaration | DiagnosticCode::IllegalModifiers
+                )
+            })
+            .collect();
+        assert!(actual.is_empty(), "{diags:?}");
+    }
+
     /// #590：合法的接收者参数写法不能被误报。
     #[test]
     fn accepts_legal_receiver_parameters() {
