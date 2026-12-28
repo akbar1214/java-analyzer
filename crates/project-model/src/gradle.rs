@@ -180,6 +180,36 @@ class JavaAnalyzerDirs {
         File file = new File(s)
         (file.isAbsolute() ? file : new File(base, s)).toPath().normalize().toString()
     }
+    // A realized, ordinary task can declare directories with outputs.dir(path). The task
+    // itself may be a source of JavaCompile. Do not ask Gradle for getOutputs().getFiles():
+    // resolving that collection visits annotated getters and evaluates providers. Inspect
+    // only explicit directory registrations of a Gradle-owned DefaultTask in this project.
+    // A custom task, file output, lazy value or changed internal representation is unknown.
+    static List taskOutputDirs(Object generator, Object compile, File projectDir) {
+        String abstractTask = 'org.gradle.api.internal.AbstractTask'
+        String taskOutputs = 'org.gradle.api.internal.tasks.DefaultTaskOutputs'
+        String properties = 'org.gradle.api.internal.FilePropertyContainer'
+        String registration = 'org.gradle.api.internal.tasks.DefaultTaskOutputFilePropertyRegistration'
+        String baseRegistration = 'org.gradle.api.internal.tasks.AbstractTaskFilePropertyRegistration'
+        String staticValue = 'org.gradle.internal.properties.StaticValue'
+        check(isExactly(generator, 'org.gradle.api.DefaultTask'))
+        check(raw(generator, abstractTask, 'project').is(raw(compile, abstractTask, 'project')))
+        Object outputs = raw(generator, abstractTask, 'taskOutputs')
+        check(isExactly(outputs, taskOutputs))
+        Object container = raw(outputs, taskOutputs, 'registeredFileProperties')
+        check(isExactly(container, properties))
+        List<String> dirs = []
+        for (Object prop : items(raw(container, properties, 'properties'))) {
+            check(isExactly(prop, registration))
+            Object kind = raw(prop, registration, 'outputFilePropertyType')
+            check(isExactly(kind, 'org.gradle.internal.properties.OutputFilePropertyType') &&
+                ((Enum) kind).name() == 'DIRECTORY')
+            Object value = raw(prop, baseRegistration, 'value')
+            check(isExactly(value, staticValue))
+            dirs.add(path(raw(value, staticValue, 'value'), projectDir))
+        }
+        dirs
+    }
     // Another project may have made the set: its relative paths start there
     static File baseDir(Object set) {
         Object factory = raw(set, SOURCE_DIRS, 'fileCollectionFactory')
@@ -241,6 +271,12 @@ class JavaAnalyzerDirs {
             if (o.is(javaSet) || otherSet) {
                 declared = items(raw(o, SOURCE_DIRS, 'source'))
                 patterns = [raw(o, SOURCE_DIRS, 'patterns'), raw(o, SOURCE_DIRS, 'filter'), taskFilter]
+            } else if (((Task) task).getName() == 'compileJava' && isExactly(o, 'org.gradle.api.DefaultTask')) {
+                try {
+                    declared = taskOutputDirs(o, task, projectDir)
+                } catch (Throwable ignored) {
+                    continue
+                }
             } else if (isExactly(o, TREE)) {
                 ConfigurableFileTree tree = (ConfigurableFileTree) o
                 // Another project may have made the tree. getDir() evaluates a lazy path, so check it first
@@ -2344,6 +2380,11 @@ mkdir -p "$out" && echo '{"path":":"}' > "$out/root.json"
             (
                 "task-output-string",
                 "def generator = tasks.create('generate'); \
+                 generator.outputs.dir '../old/src/main/java'; source generator",
+            ),
+            (
+                "task-output-test",
+                "}; compileTestJava { def generator = tasks.create('generate'); \
                  generator.outputs.dir '../old/src/main/java'; source generator",
             ),
             (
