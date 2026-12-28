@@ -13578,6 +13578,31 @@ class AV2 { @An(new String()) void m() {} }
         );
     }
 
+    #[test]
+    fn safe_varargs_compact_record_constructors() {
+        let diags = check(
+            r#"
+record Good<T>(T... values) { @SafeVarargs public Good {} }
+record Primitive(int... values) { @SafeVarargs Primitive {} }
+record Qualified<T>(T... values) { @java.lang.SafeVarargs Qualified {} }
+record Bad<T>(T[] values) { @SafeVarargs public Bad {} }
+record Fixed(int value) { @SafeVarargs Fixed {} }
+record NonCanonical<T>(T... values) {
+    @SafeVarargs NonCanonical() { this((T[]) null); }
+}
+record Explicit<T>(T... values) {
+    @SafeVarargs public Explicit(T... values) { this.values = values; }
+}
+class Ordinary { @SafeVarargs Ordinary() {} }
+"#,
+        );
+        let invalid: Vec<_> = diags
+            .into_iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InvalidAnnotation)
+            .collect();
+        assert_eq!(invalid.len(), 4, "{invalid:?}");
+    }
+
     /// #640：`@SafeVarargs` 只能用在变长参数的方法 / 构造器上，实例方法还要 final 或 private。
     #[test]
     fn safe_varargs_declarations() {
