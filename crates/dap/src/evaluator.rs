@@ -30,7 +30,9 @@ use syntax::{
 
 use crate::{
     eval::{self, Lit},
-    fragment::{check_unboxing, fragment_timeout, is_constant, narrows_to, Fragment},
+    fragment::{
+        check_unboxing, fragment_timeout, is_constant, narrows_to, variable_name, Fragment,
+    },
     jdwp::{
         self, event_kind, reply_result, signature_to_type_name, suspend_policy, tag, FieldInfo,
         Invoke, JdwpEvent, MethodInfo, Modifier, Value, Vm,
@@ -694,6 +696,101 @@ impl Session {
             }
         }
         self.read_place(cx, &place)
+    }
+
+    /// An explicit REPL compound write is supported only for a primitive
+    /// frame local. In particular, do not evaluate an object/array receiver
+    /// or a boxed/String left operand, whose read/conversion order differs.
+    pub(crate) fn compound_assign_local(
+        &mut self,
+        cx: &mut Cx,
+        assignment: &ast::AssignExpr,
+        op: SyntaxKind,
+    ) -> anyhow::Result<Val> {
+        let lhs = operand(assignment.lhs())?;
+        let unsupported = || {
+            trs!(
+                "复合赋值只支持基本类型的栈帧局部变量",
+                "Compound assignment is supported only for primitive frame locals"
+            )
+        };
+        let name = variable_name(&lhs).with_context(unsupported)?;
+        let locals = self
+            .visible_locals(&cx.vm, &cx.frame)?
+            .with_context(unsupported)?;
+        let local = locals
+            .iter()
+            .rev()
+            .find(|local| local.name == name)
+            .with_context(unsupported)?;
+        anyhow::ensure!(is_primitive_signature(&local.signature), unsupported());
+        let target = local.signature.as_bytes()[0];
+        let bit = matches!(op, SyntaxKind::AMP | SyntaxKind::PIPE | SyntaxKind::CARET);
+        let shift = matches!(op, SyntaxKind::SHL | SyntaxKind::SHR | SyntaxKind::USHR);
+        // Impossible from the known left type alone: reject before RHS
+        // effects, rather than running a Java-invalid operation.
+        anyhow::ensure!(
+            (target != b'Z' || bit) && (!matches!(target, b'F' | b'D') || !(bit || shift)),
+            trs!(
+                "运算符与局部变量类型不兼容",
+                "Operator is incompatible with the local type"
+            )
+        );
+        let rhs = operand(assignment.rhs())?;
+        // The evaluator's conditional promotion handles definite numeric
+        // int/long/float/double branches. Do not silently guess a mixed
+        // or target-dependent conditional's result type in a program write.
+        for conditional in rhs
+            .syntax()
+            .descendants()
+            .filter_map(ast::ConditionalExpr::cast)
+        {
+            anyhow::ensure!(
+                conditional
+                    .then_expr()
+                    .is_some_and(|expr| self.conditional_numeric_tag(cx, &expr).is_some())
+                    && conditional
+                        .else_expr()
+                        .is_some_and(|expr| self.conditional_numeric_tag(cx, &expr).is_some()),
+                trs!(
+                    "无法确定条件表达式的类型",
+                    "Cannot determine the conditional expression type"
+                )
+            );
+        }
+        let place = Place::Local {
+            slot: local.slot,
+            signature: local.signature.clone(),
+        };
+        let Val::Jdwp(left, _) = self.read_place(cx, &place)? else {
+            bail!(incomplete())
+        };
+        anyhow::ensure!(eval::primitive_tag(&left) == Some(target), incomplete());
+        // JLS 15.26.2: remember the old value, evaluate RHS once, then
+        // binary promotion followed by a narrowing conversion back.
+        let right = self.eval_value(cx, &rhs)?;
+        let right_tag = match &right {
+            Val::Jdwp(value, None) => eval::primitive_tag(value),
+            Val::Jdwp(_, Some(signature)) if is_primitive_signature(signature) => {
+                Some(signature.as_bytes()[0])
+            }
+            Val::Jdwp(_, Some(signature)) => eval::unboxed_tag(signature),
+            _ => None,
+        }
+        .context(trs!(
+            "右侧操作数必须有基本类型或包装类型",
+            "Right operand must have a primitive or wrapper type"
+        ))?;
+        check_unboxing(&right, &rhs)?;
+        let right = self.primitive(cx, &right)?.context(incomplete())?;
+        anyhow::ensure!(eval::primitive_tag(&right) == Some(right_tag), incomplete());
+        let result = eval::binary(op, left, right).map_err(anyhow::Error::msg)?;
+        let value = eval::convert_primitive(result, target).map_err(anyhow::Error::msg)?;
+        // A RHS call may have refreshed frame IDs; use the current frame
+        // but the slot and signature captured before evaluating the RHS.
+        cx.vm
+            .set_frame_value(cx.frame.thread, cx.frame.frame, local.slot, &value)?;
+        Ok(Val::Jdwp(value, Some(local.signature.clone())))
     }
 
     /// `this` 或 `Outer.this`。

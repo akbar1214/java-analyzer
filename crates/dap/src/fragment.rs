@@ -1,7 +1,7 @@
 //! 代码片段求值：`evaluate` 请求（悬停除外）里的声明、块、`if`、循环、`break` / `continue`、
 //! `return` 和表达式语句。条件断点、日志断点和悬停只接受单个表达式，不走这里。
 //!
-//! - 单个表达式仍然走 `Session::eval_text`（显式 REPL 简单赋值除外）；不能当作单表达式解析的文本才按片段解析。
+//! - 单个表达式仍然走 `Session::eval_text`（显式 REPL 赋值除外）；不能当作单表达式解析的文本才按片段解析。
 //! - 执行之前先检查整个片段（`Checker`）：有不支持的语法、或者给片段以外的变量赋值时，什么都不执行就报错。
 //! - 片段的局部变量存在调试器这边，只在这次求值里有效，遮蔽栈帧里的同名变量。
 //! - 整个片段共用一个时限，语句之间、每次循环、每次调用方法都检查。
@@ -509,15 +509,17 @@ impl Checker {
     }
 }
 
-/// Accept only an outer simple `=` assignment, optionally parenthesized.
-fn simple_program_assignment(mut expr: ast::Expr) -> Option<ast::AssignExpr> {
+/// Accept only an outer assignment, optionally parenthesized. The
+/// evaluator restricts compound writes to primitive frame locals.
+fn program_assignment(mut expr: ast::Expr) -> Option<ast::AssignExpr> {
     while let ast::Expr::ParenExpr(paren) = expr {
         expr = paren.expr()?;
     }
     let ast::Expr::AssignExpr(assignment) = expr else {
         return None;
     };
-    (assignment.op_token()?.kind() == SyntaxKind::EQ).then_some(assignment)
+    let op = assignment.op_token()?.kind();
+    (op == SyntaxKind::EQ || compound_operator(op).is_some()).then_some(assignment)
 }
 
 fn is_final(modifiers: Option<ast::ModifierList>) -> bool {
@@ -552,7 +554,7 @@ fn assigned(expr: &ast::Expr) -> Option<Option<ast::Expr>> {
 }
 
 /// `x` 或 `(x)` 里的名字。
-fn variable_name(expr: &ast::Expr) -> Option<String> {
+pub(crate) fn variable_name(expr: &ast::Expr) -> Option<String> {
     match expr {
         ast::Expr::ParenExpr(paren) => variable_name(&paren.expr()?),
         ast::Expr::NameExpr(name) => Some(name.name_ref()?.text().to_string()),
@@ -618,7 +620,12 @@ impl Session {
         checker
             .expression(assignment.rhs())
             .map_err(anyhow::Error::msg)?;
-        self.assign_in_program(cx, assignment)
+        let op = assignment.op_token().context(incomplete())?.kind();
+        if let Some(binary) = compound_operator(op) {
+            self.compound_assign_local(cx, assignment, binary)
+        } else {
+            self.assign_in_program(cx, assignment)
+        }
     }
 
     /// 求值一个表达式或者一个代码片段。
@@ -643,7 +650,7 @@ impl Session {
             }
             Ok(expr) => {
                 if repl {
-                    if let Some(assignment) = simple_program_assignment(expr) {
+                    if let Some(assignment) = program_assignment(expr) {
                         return self.eval_repl_assignment(cx, &assignment);
                     }
                 }
@@ -657,7 +664,7 @@ impl Session {
                         .trim_end()
                         .strip_suffix(';')
                         .and_then(|text| eval::parse(text).ok())
-                        .and_then(simple_program_assignment)
+                        .and_then(program_assignment)
                     {
                         return self.eval_repl_assignment(cx, &assignment);
                     }

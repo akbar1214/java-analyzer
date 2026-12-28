@@ -178,9 +178,12 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   class opens as a decompiled stub; about 0.4% of JDK method bodies cannot be decompiled.
 - **Debugger**: does not build the project; evaluation does not support lambdas or anonymous classes,
   code fragments assign only to their own local variables. The explicit debug console (`repl`)
-  accepts one simple `=` assignment to a program local, field or array element. It uses debugger
+  accepts one simple `=` assignment to a program local, field or array element, or a compound
+  assignment to a primitive program local with primitive/known-wrapper operands. It uses debugger
   write semantics (JDWP does not expose final-local modifiers), rejects final fields, and does not
-  enable compound or nested program assignments, increments, or writes in watches and hover.
+  enable compound writes to fields, arrays, boxed or String locals, nested program assignments,
+  increments, or writes in watches and hover. Compound writes reject conditional expressions
+  whose numeric types cannot be established without evaluating the branches.
   It invokes methods only on threads stopped by a breakpoint, step or exception, and aborts calls
   and code fragments after 5 seconds
   (a call stuck in native code or in an empty loop may not be abortable). Hot swap is triggered manually and, as in the JVM, cannot add or
