@@ -154,7 +154,9 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   still reported as unresolved unless the POMs clearly add the directory before the compilation: for
   example not when an execution of `build-helper-maven-plugin` is only managed, has
   `<inherited>false`, is declared in several POMs, configures more than `<sources>` or runs in a
-  late phase, or when the plugin itself has a `<configuration>`. They are also reported when
+  late phase, or when plugin-level configuration is not a plain `<sources>` list on a single
+  `org.codehaus.mojo:build-helper-maven-plugin` declaration with no execution-level configuration.
+  They are also reported when
   `maven-compiler-plugin` excludes them, although `javac` can still find an excluded class through
   its source path, when its `<includes>` and `<excludes>` belong to one execution or differ between
   POMs, and for packagings other than `jar`, `war`, `ejb`, `maven-plugin` and `bundle`.
