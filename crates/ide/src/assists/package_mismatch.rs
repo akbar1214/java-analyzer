@@ -251,12 +251,13 @@ fn remove_vanished_package_wildcards(
     removals.sort_by_key(|(file, range)| (*file, range.start(), range.end()));
     removals.dedup();
     for (file, range) in removals {
-        let edits = if let Some((_, edits)) = change.edits.iter_mut().find(|(id, _)| *id == file) {
-            edits
+        let index = if let Some(index) = change.edits.iter().position(|(id, _)| *id == file) {
+            index
         } else {
             change.edits.push((file, Vec::new()));
-            &mut change.edits.last_mut()?.1
+            change.edits.len() - 1
         };
+        let edits = &mut change.edits[index].1;
         let mut replacement = String::new();
         let mut overlap = false;
         edits.retain(|edit| {
