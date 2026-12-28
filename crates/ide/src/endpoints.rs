@@ -459,7 +459,7 @@ fn type_endpoints(decl: &ast::TypeDecl, file_id: FileId, out: &mut Vec<Endpoint>
     }
 }
 
-/// 契约接口相关的类型：继承关系按简单名记，跨文件在 `contract_endpoints` 里连起来。
+/// 契约接口相关的类型：语法形状用于预筛选，跨文件链接时解析 Java 类型。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Role {
     /// 带 Spring MVC / JAX-RS 映射、没有 `@FeignClient` 的接口
@@ -488,13 +488,22 @@ struct MethodShape {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct SuperName {
+    name: String,
+    /// Only unqualified references without an explicit matching import can
+    /// use the incomplete-model fallback. Never guess a qualified edge.
+    allow_fallback: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct TypeShape {
     name: String,
+    declaration: syntax::SyntaxNodePtr,
     role: Role,
-    /// `extends` 子句里的简单名：类是父类，接口是父接口
-    extends: Vec<String>,
-    /// `implements` 子句里的简单名
-    implements: Vec<String>,
+    /// `extends`：类是父类，接口是父接口
+    extends: Vec<SuperName>,
+    /// `implements` 的接口
+    implements: Vec<SuperName>,
     /// 类型上的 `@RequestMapping` / `@Path`
     prefixes: Option<Vec<String>>,
     methods: Vec<MethodShape>,
@@ -502,8 +511,17 @@ struct TypeShape {
 
 impl TypeShape {
     /// `extends` 和 `implements` 里写到的类型（契约匹配用）。
-    fn supers(&self) -> impl Iterator<Item = &String> {
+    fn supers(&self) -> impl Iterator<Item = &SuperName> {
         self.extends.iter().chain(&self.implements)
+    }
+
+    fn contract_links(&self) -> impl Iterator<Item = &SuperName> {
+        let extends = if self.is_class() {
+            &[][..]
+        } else {
+            &self.extends[..]
+        };
+        extends.iter().chain(&self.implements)
     }
 
     fn is_class(&self) -> bool {
@@ -511,7 +529,7 @@ impl TypeShape {
     }
 }
 
-fn type_shape(decl: &ast::TypeDecl) -> Option<TypeShape> {
+fn type_shape(decl: &ast::TypeDecl, explicit_imports: &FxHashSet<SmolStr>) -> Option<TypeShape> {
     let class_annotations = annotations(decl.syntax());
     let find = |wanted: &str| {
         class_annotations
@@ -532,7 +550,14 @@ fn type_shape(decl: &ast::TypeDecl) -> Option<TypeShape> {
             clause
                 .children()
                 .filter_map(ast::ClassType::cast)
-                .filter_map(|t| t.name_ref().map(|n| n.text().to_string())),
+                .filter_map(|t| {
+                    let name = t.name_ref()?.text();
+                    Some(SuperName {
+                        allow_fallback: t.qualifier().is_none()
+                            && !explicit_imports.contains(&name),
+                        name: name.to_string(),
+                    })
+                }),
         );
     }
     let prefixes = find("RequestMapping")
@@ -598,6 +623,7 @@ fn type_shape(decl: &ast::TypeDecl) -> Option<TypeShape> {
     };
     Some(TypeShape {
         name,
+        declaration: syntax::SyntaxNodePtr::new(decl.syntax()),
         role,
         extends,
         implements,
@@ -630,10 +656,16 @@ fn file_shapes(db: &dyn Db, file: SourceFile, scan: Scan) -> Arc<Vec<TypeShape>>
         Scan::SingleFile => base_db::parse(db, file),
     }
     .syntax_node();
+    let explicit_imports: FxHashSet<SmolStr> = root
+        .children()
+        .filter_map(ast::ImportDecl::cast)
+        .filter(|import| !import.is_on_demand() && !import.is_module())
+        .filter_map(|import| import.name()?.segments().last().cloned())
+        .collect();
     Arc::new(
         root.descendants()
             .filter_map(ast::TypeDecl::cast)
-            .filter_map(|decl| type_shape(&decl))
+            .filter_map(|decl| type_shape(&decl, &explicit_imports))
             .collect(),
     )
 }
@@ -661,76 +693,237 @@ fn endpoint_key(e: &Endpoint) -> EndpointKey {
 ///
 /// 继承：具体控制器沿父类链找到带映射的方法，用具体类的类级前缀生成端点。覆写不带映射时
 /// 继承父类的映射，带映射时替换它，重载各算一个。
-fn contract_endpoints(shapes: &[FileShapes], out: &mut Vec<Endpoint>) {
-    let mut contracts: FxHashMap<&str, Vec<(FileId, &TypeShape)>> = Default::default();
-    let mut types: FxHashMap<&str, Vec<(FileId, &TypeShape)>> = Default::default();
-    for (file_id, _, file_shapes) in shapes {
+/// Resolve only shapes in the route prefilter, and only during workspace
+/// endpoint discovery. `file_shapes` itself stays syntax-only for the
+/// ordinary hover/navigation gates and the incremental shape cache.
+struct ResolvedShape<'a> {
+    file_id: FileId,
+    module: Option<ModuleId>,
+    shape: &'a TypeShape,
+    class: Option<hir::ClassId>,
+    supers: Vec<(hir::ClassId, SmolStr)>,
+}
+
+impl ResolvedShape<'_> {
+    fn key(&self) -> (FileId, syntax::SyntaxNodePtr) {
+        (self.file_id, self.shape.declaration)
+    }
+
+    fn has_resolved_name(&self, name: &str) -> bool {
+        self.supers
+            .iter()
+            .any(|(_, resolved)| resolved.as_str() == name)
+    }
+}
+
+fn resolve_route_shapes<'a>(db: &dyn Db, shapes: &'a [FileShapes]) -> Vec<ResolvedShape<'a>> {
+    let files = workspace(db).files(db);
+    let mut resolved = Vec::new();
+    for (file_id, module, file_shapes) in shapes {
+        let source = files.get(*file_id).map(|entry| entry.source);
+        // The related-route prefilter has already lowered item trees. Reuse
+        // the declaration map to find exact identities (including local /
+        // nested classes), without keeping or re-parsing an AST per shape.
+        let source_map = source.map(|file| hir::source_map(db, file));
         for shape in file_shapes.iter() {
-            match shape.role {
-                Role::Contract => contracts
-                    .entry(shape.name.as_str())
-                    .or_default()
-                    .push((*file_id, shape)),
-                Role::Base | Role::Implementation => {
-                    types
-                        .entry(shape.name.as_str())
-                        .or_default()
-                        .push((*file_id, shape));
-                }
-                Role::Feign { .. } => {}
-            }
+            db.unwind_if_revision_cancelled();
+            let class = source.zip(source_map.as_ref()).and_then(|(file, map)| {
+                let decl = map
+                    .decls_in(shape.declaration.text_range())
+                    .find_map(|(idx, ptr)| (ptr == shape.declaration).then_some(idx))?;
+                let binary = hir::class_at_decl(db, file, decl)?;
+                Some(hir::class_in_file(db, file, &binary))
+            });
+            let supers = class
+                .filter(|_| shape.supers().next().is_some())
+                .map(|class| {
+                    hir::direct_supers(db, class)
+                        .iter()
+                        .map(|id| {
+                            let name = hir::class_header(db, *id)
+                                .map(|header| header.name.clone())
+                                .unwrap_or_else(|| {
+                                    let binary = id.binary_name(db);
+                                    SmolStr::new(
+                                        binary.rsplit(['/', '$']).next().unwrap_or(&binary),
+                                    )
+                                });
+                            (*id, name)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            resolved.push(ResolvedShape {
+                file_id: *file_id,
+                module: *module,
+                shape,
+                class,
+                supers,
+            });
         }
     }
-    // Feign 客户端：契约里的每个映射方法都是一个客户端端点，位置在契约的方法声明上
-    for (_, module, file_shapes) in shapes {
-        for shape in file_shapes.iter() {
-            let Role::Feign { service, base } = &shape.role else {
-                continue;
-            };
-            for (contract_file, contract) in shape
-                .supers()
-                .filter_map(|name| contracts.get(name.as_str()))
-                .flatten()
-            {
-                let contract_prefixes = contract
-                    .prefixes
-                    .clone()
-                    .unwrap_or_else(|| vec![String::new()]);
-                let prefixes: Vec<String> = shape
-                    .prefixes
-                    .clone()
-                    .unwrap_or(contract_prefixes)
-                    .iter()
-                    .map(|p| join_path(base, p))
-                    .collect();
-                let side = Side::Client {
-                    service: service.clone(),
-                };
-                for cm in contract.methods.iter().filter(|m| !m.verbs.is_empty()) {
-                    push_endpoints(
-                        out,
-                        *contract_file,
-                        *module,
-                        side.clone(),
-                        &shape.name,
-                        cm,
-                        cm,
-                        &prefixes,
-                        cm.literals.clone(),
-                    );
+    resolved
+}
+
+struct RouteShapeIndex<'a, 's> {
+    by_class: FxHashMap<hir::ClassId, &'a ResolvedShape<'s>>,
+    by_name: FxHashMap<&'s str, Vec<&'a ResolvedShape<'s>>>,
+    unique_fallback: FxHashSet<&'s str>,
+}
+
+impl<'a, 's> RouteShapeIndex<'a, 's> {
+    fn new(db: &dyn Db, shapes: &'a [ResolvedShape<'s>]) -> Self {
+        let mut by_class = FxHashMap::default();
+        let mut by_name: FxHashMap<&str, Vec<&ResolvedShape<'s>>> = FxHashMap::default();
+        for shape in shapes {
+            if let Some(class) = shape.class {
+                by_class.entry(class).or_insert(shape);
+            }
+            by_name
+                .entry(shape.shape.name.as_str())
+                .or_default()
+                .push(shape);
+        }
+        // Only unresolved, unqualified links with one possible shape need
+        // the old incomplete-model heuristic. Also count declarations that
+        // were not route shapes, so an unrelated ordinary same-named class
+        // or interface cannot silently turn into a route contract.
+        let mut fallback_counts = FxHashMap::<&str, usize>::default();
+        for shape in shapes {
+            for link in shape.shape.supers() {
+                if link.allow_fallback
+                    && !shape.has_resolved_name(&link.name)
+                    && by_name
+                        .get(link.name.as_str())
+                        .is_some_and(|candidates| candidates.len() == 1)
+                {
+                    fallback_counts.entry(link.name.as_str()).or_default();
                 }
+            }
+        }
+        if !fallback_counts.is_empty() {
+            for (_, file) in workspace(db).files(db).workspace_files() {
+                db.unwind_if_revision_cancelled();
+                for class in &hir::item_tree(db, file).classes {
+                    if let Some(count) = fallback_counts.get_mut(class.name.as_str()) {
+                        *count += 1;
+                    }
+                }
+            }
+        }
+        let unique_fallback = fallback_counts
+            .into_iter()
+            .filter_map(|(name, count)| (count <= 1).then_some(name))
+            .collect();
+        Self {
+            by_class,
+            by_name,
+            unique_fallback,
+        }
+    }
+
+    fn fallback(
+        &self,
+        shape: &ResolvedShape<'s>,
+        link: &SuperName,
+    ) -> Option<&'a ResolvedShape<'s>> {
+        if !link.allow_fallback
+            || shape.has_resolved_name(&link.name)
+            || !self.unique_fallback.contains(link.name.as_str())
+        {
+            return None;
+        }
+        self.by_name.get(link.name.as_str())?.first().copied()
+    }
+
+    fn contracts(&self, shape: &ResolvedShape<'s>) -> Vec<&'a ResolvedShape<'s>> {
+        let mut contracts = Vec::new();
+        let mut seen = FxHashSet::default();
+        for candidate in shape
+            .supers
+            .iter()
+            .filter_map(|(id, _)| self.by_class.get(id).copied())
+            .chain(
+                shape
+                    .shape
+                    .contract_links()
+                    .filter_map(|link| self.fallback(shape, link)),
+            )
+        {
+            if candidate.shape.role == Role::Contract && seen.insert(candidate.key()) {
+                contracts.push(candidate);
+            }
+        }
+        contracts
+    }
+
+    fn parent(&self, shape: &ResolvedShape<'s>) -> Option<&'a ResolvedShape<'s>> {
+        let parent = shape.shape.extends.first()?;
+        shape
+            .supers
+            .iter()
+            .filter(|(_, name)| name.as_str() == parent.name)
+            .filter_map(|(id, _)| self.by_class.get(id).copied())
+            .find(|candidate| candidate.shape.is_class())
+            .or_else(|| {
+                self.fallback(shape, parent)
+                    .filter(|candidate| candidate.shape.is_class())
+            })
+    }
+}
+
+fn contract_endpoints(db: &dyn Db, shapes: &[FileShapes], out: &mut Vec<Endpoint>) {
+    let resolved = resolve_route_shapes(db, shapes);
+    let index = RouteShapeIndex::new(db, &resolved);
+    // Feign 客户端：契约里的每个映射方法都是一个客户端端点，位置在契约的方法声明上
+    for record in &resolved {
+        let shape = record.shape;
+        let Role::Feign { service, base } = &shape.role else {
+            continue;
+        };
+        for contract in index.contracts(record) {
+            let contract_prefixes = contract
+                .shape
+                .prefixes
+                .clone()
+                .unwrap_or_else(|| vec![String::new()]);
+            let prefixes: Vec<String> = shape
+                .prefixes
+                .clone()
+                .unwrap_or(contract_prefixes)
+                .iter()
+                .map(|p| join_path(base, p))
+                .collect();
+            let side = Side::Client {
+                service: service.clone(),
+            };
+            for cm in contract
+                .shape
+                .methods
+                .iter()
+                .filter(|m| !m.verbs.is_empty())
+            {
+                push_endpoints(
+                    out,
+                    contract.file_id,
+                    record.module,
+                    side.clone(),
+                    &shape.name,
+                    cm,
+                    cm,
+                    &prefixes,
+                    cm.literals.clone(),
+                );
             }
         }
     }
     // 具体控制器：父类链上继承的方法
     let mut inherited = Vec::new();
-    for (file_id, module, file_shapes) in shapes {
-        for shape in file_shapes
-            .iter()
-            .filter(|s| s.role == Role::Implementation)
-        {
-            inherited_endpoints(&types, &contracts, shape, *file_id, *module, &mut inherited);
-        }
+    for shape in resolved
+        .iter()
+        .filter(|s| s.shape.role == Role::Implementation)
+    {
+        inherited_endpoints(&index, shape, &mut inherited);
     }
     if inherited.is_empty() {
         return;
@@ -749,27 +942,20 @@ fn contract_endpoints(shapes: &[FileShapes], out: &mut Vec<Endpoint>) {
     out.extend(kept);
 }
 
-/// 父类链：自己、父类、祖父类……（按简单名，防环），连同每个声明所在的文件。
-fn class_chain<'a>(
-    types: &FxHashMap<&str, Vec<(FileId, &'a TypeShape)>>,
-    shape: &'a TypeShape,
-    file_id: FileId,
-) -> Vec<(FileId, &'a TypeShape)> {
-    let mut chain = vec![(file_id, shape)];
-    let mut seen: FxHashSet<&str> = FxHashSet::default();
-    seen.insert(shape.name.as_str());
+/// 父类链：自己、父类、祖父类……（按声明身份防环），连同每个声明所在的文件。
+fn class_chain<'a, 's>(
+    index: &RouteShapeIndex<'a, 's>,
+    shape: &'a ResolvedShape<'s>,
+) -> Vec<&'a ResolvedShape<'s>> {
+    let mut chain = vec![shape];
+    let mut seen = FxHashSet::default();
+    seen.insert(shape.key());
     let mut current = shape;
-    while let Some(parent) = current.extends.first() {
-        let Some(&(next_file, next)) = types
-            .get(parent.as_str())
-            .and_then(|shapes| shapes.iter().find(|(_, s)| s.is_class()))
-        else {
-            break;
-        };
-        if !seen.insert(next.name.as_str()) {
+    while let Some(next) = index.parent(current) {
+        if !seen.insert(next.key()) {
             break;
         }
-        chain.push((next_file, next));
+        chain.push(next);
         current = next;
     }
     chain
@@ -777,31 +963,29 @@ fn class_chain<'a>(
 
 /// 具体控制器 `shape` 从父类链继承的端点：父类上带映射的方法、覆写继承的映射、契约的映射。
 fn inherited_endpoints(
-    types: &FxHashMap<&str, Vec<(FileId, &TypeShape)>>,
-    contracts: &FxHashMap<&str, Vec<(FileId, &TypeShape)>>,
-    shape: &TypeShape,
-    file_id: FileId,
-    module: Option<ModuleId>,
+    index: &RouteShapeIndex<'_, '_>,
+    shape: &ResolvedShape<'_>,
     out: &mut Vec<Endpoint>,
 ) {
-    let chain = class_chain(types, shape, file_id);
+    let chain = class_chain(index, shape);
+    let module = shape.module;
     // 最近的类级 `@RequestMapping`：子类优先，然后父类
-    let prefix = chain.iter().find_map(|(_, s)| s.prefixes.clone());
+    let prefix = chain
+        .iter()
+        .find_map(|record| record.shape.prefixes.clone());
     // 链上任一类型实现的契约
     let implemented: Vec<&TypeShape> = chain
         .iter()
-        .flat_map(|(_, s)| s.supers())
-        .filter_map(|name| contracts.get(name.as_str()))
-        .flatten()
-        .map(|(_, contract)| *contract)
+        .flat_map(|record| index.contracts(record))
+        .map(|contract| contract.shape)
         .collect();
     if chain.len() == 1 && implemented.is_empty() {
         return;
     }
     // 每个签名只处理链上最近的声明：更近的覆写挡住更远的同名同参数方法
     let mut seen: FxHashSet<(SmolStr, usize)> = FxHashSet::default();
-    for (depth, (decl_file, current)) in chain.iter().enumerate() {
-        for method in &current.methods {
+    for (depth, current) in chain.iter().enumerate() {
+        for method in &current.shape.methods {
             if !seen.insert((method.name.clone(), method.params)) {
                 continue;
             }
@@ -811,7 +995,7 @@ fn inherited_endpoints(
             }
             let inherited = chain[depth + 1..]
                 .iter()
-                .flat_map(|(_, a)| a.methods.iter())
+                .flat_map(|a| a.shape.methods.iter())
                 .find(|m| {
                     m.name == method.name && m.params == method.params && !m.verbs.is_empty()
                 });
@@ -819,10 +1003,10 @@ fn inherited_endpoints(
                 let prefixes = prefix.clone().unwrap_or_else(|| vec![String::new()]);
                 push_endpoints(
                     out,
-                    *decl_file,
+                    current.file_id,
                     module,
                     Side::Server,
-                    &shape.name,
+                    &shape.shape.name,
                     method,
                     method,
                     &prefixes,
@@ -832,10 +1016,10 @@ fn inherited_endpoints(
                 let prefixes = prefix.clone().unwrap_or_else(|| vec![String::new()]);
                 push_endpoints(
                     out,
-                    *decl_file,
+                    current.file_id,
                     module,
                     Side::Server,
-                    &shape.name,
+                    &shape.shape.name,
                     method,
                     mapping,
                     &prefixes,
@@ -856,10 +1040,10 @@ fn inherited_endpoints(
                     let prefixes = prefix.clone().unwrap_or(contract_prefixes);
                     push_endpoints(
                         out,
-                        *decl_file,
+                        current.file_id,
                         module,
                         Side::Server,
-                        &shape.name,
+                        &shape.shape.name,
                         method,
                         cm,
                         &prefixes,
@@ -1107,7 +1291,7 @@ fn combine_endpoints(db: &dyn Db, scope: WindowScope) -> Vec<Endpoint> {
                 shapes.push((file_id, file_module(db, file_id), file_shapes));
             }
         }
-        contract_endpoints(&shapes, &mut res);
+        contract_endpoints(db, &shapes, &mut res);
     }
     res
 }
@@ -1947,7 +2131,7 @@ class Other implements Runnable { public void run() {} }
             }
         }
         let mut all = Vec::new();
-        contract_endpoints(&shapes, &mut all);
+        contract_endpoints(&fx.db, &shapes, &mut all);
         assert_eq!(all.len(), 5, "{all:?}");
         assert_eq!(*found, all);
     }
