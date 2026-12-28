@@ -774,7 +774,7 @@ struct RouteShapeIndex<'a, 's> {
 impl<'a, 's> RouteShapeIndex<'a, 's> {
     fn new(db: &dyn Db, shapes: &'a [ResolvedShape<'s>]) -> Self {
         let mut by_class = FxHashMap::default();
-        let mut by_name: FxHashMap<&str, Vec<&ResolvedShape<'s>>> = FxHashMap::default();
+        let mut by_name: FxHashMap<&'s str, Vec<&'a ResolvedShape<'s>>> = FxHashMap::default();
         for shape in shapes {
             if let Some(class) = shape.class {
                 by_class.entry(class).or_insert(shape);
@@ -788,7 +788,7 @@ impl<'a, 's> RouteShapeIndex<'a, 's> {
         // the old incomplete-model heuristic. Also count declarations that
         // were not route shapes, so an unrelated ordinary same-named class
         // or interface cannot silently turn into a route contract.
-        let mut fallback_counts = FxHashMap::<&str, usize>::default();
+        let mut fallback_counts = FxHashMap::<&'s str, usize>::default();
         for shape in shapes {
             for link in shape.shape.supers() {
                 if link.allow_fallback
@@ -862,7 +862,7 @@ impl<'a, 's> RouteShapeIndex<'a, 's> {
         shape
             .supers
             .iter()
-            .filter(|(_, name)| name.as_str() == parent.name)
+            .filter(|(_, name)| name.as_str() == parent.name.as_str())
             .filter_map(|(id, _)| self.by_class.get(id).copied())
             .find(|candidate| candidate.shape.is_class())
             .or_else(|| {
@@ -962,9 +962,9 @@ fn class_chain<'a, 's>(
 }
 
 /// 具体控制器 `shape` 从父类链继承的端点：父类上带映射的方法、覆写继承的映射、契约的映射。
-fn inherited_endpoints(
-    index: &RouteShapeIndex<'_, '_>,
-    shape: &ResolvedShape<'_>,
+fn inherited_endpoints<'a, 's>(
+    index: &RouteShapeIndex<'a, 's>,
+    shape: &'a ResolvedShape<'s>,
     out: &mut Vec<Endpoint>,
 ) {
     let chain = class_chain(index, shape);
