@@ -12,6 +12,7 @@ class Main extends Base {
     Main(double x) { super((java.util.function.Supplier<Inner>) () -> new /*@f*/Inner()); }
     Main(char x) { super(new Object() { class Own {} Object o = new /*@g*/Own(); }); }
     Main(byte x) { super(null); Object o = new /*@h*/Inner(); }
+    Main(short x) { class Inner {} Object o = new /*@shadow*/Inner(); super(o); }
 }
 class Outer {
     class Other {}

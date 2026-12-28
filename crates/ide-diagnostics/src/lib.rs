@@ -14519,6 +14519,7 @@ class Main extends Base {
     Main(double x) { super((java.util.function.Supplier<Inner>) () -> new Inner()); }
     Main(char x) { super(new Object() { class Own {} Object o = new Own(); }); }
     Main(byte x) { super(null); Object o = new Inner(); }
+    Main(short x) { class Inner {} Object o = new Inner(); super(o); }
 }
 
 class Outer {
