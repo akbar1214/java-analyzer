@@ -4263,6 +4263,38 @@ fn assist_inline_variable() {
 }
 
 #[test]
+fn assist_inline_variable_preserves_static_type_and_target_typing() {
+    for source in [
+        "class Main { String pick(Object o) { return \"Object\"; } String pick(String s) { return \"String\"; } String f() { Object v$0 = \"x\"; return pick(v); } }",
+        "class Main { int pick(long x) { return 1; } int pick(int x) { return 2; } int f() { long v$0 = 1; return pick(v); } }",
+        "class Main { int pick(byte x) { return 1; } int pick(int x) { return 2; } int f() { byte v$0 = 1; return pick(v); } }",
+        "class Main { int pick(double x) { return 1; } int pick(float x) { return 2; } int f() { double v$0 = 1.0f; return pick(v); } }",
+        "class Main { boolean f() { Integer v$0 = 1000; return v == Integer.valueOf(1000); } }",
+        "class Main { int pick(String x) { return 1; } int pick(Integer x) { return 2; } int f() { String v$0 = null; return pick(v); } }",
+        "class Main { String f() { Object v$0 = 1; return v.getClass().getName(); } }",
+        "class Main { int pick(Object x) { return 1; } int pick(Main x) { return 2; } int f() { Object v$0 = new Main(); return pick(v); } }",
+        "class Box<T> {} class Main { static <T> Box<T> make() { return null; } Object f() { Box<String> v$0 = make(); return v; } }",
+        "class Box<T> {} class Main { Object f() { Box<String> v$0 = new Box<>(); return v; } }",
+        "class Box<T> {} class Main { Object f() { Box<String> v$0 = new Box< /* inferred */ >(); return v; } }",
+        "class Box<T> {} class Main { static <T> Box<T> make() { return null; } Object f() { Box<String> v$0 = (make()); return v; } }",
+    ] {
+        let fx = fixture(source);
+        assert!(assist(&fx, "inline_variable").is_none(), "{source}");
+    }
+    for source in [
+        "class Main { int pick(int x) { return 1; } int pick(long x) { return 2; } int f() { int v$0 = 1; return pick(v); } }",
+        "class Main { String f() { String v$0 = \"x\"; return v; } }",
+        "class Main { String f() { var v$0 = \"x\"; return v; } }",
+        "class Main { int f() { int v$0 = 1 + 2; return v * v; } }",
+        "class Box<T> {} class Main { Object f() { Box<String> v$0 = new Box<String>(); return v; } }",
+        "class Box<T> {} class Main { static <T> Box<T> make() { return null; } Object f() { Box<String> v$0 = Main.<String>make(); return v; } }",
+    ] {
+        let fx = fixture(source);
+        assert!(assist(&fx, "inline_variable").is_some(), "{source}");
+    }
+}
+
+#[test]
 fn assist_inline_variable_keeps_side_effects_once() {
     // 有副作用的初值用了两次、或者用在条件分支里：不能内联
     for body in [
