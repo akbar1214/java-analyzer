@@ -836,6 +836,67 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn disk_cache_feature_controls_filesystem_io() {
+        use std::{io::Write, process::Command};
+        const CHILD: &str = "JA_DISK_CACHE_FEATURE_TEST_ROOT";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = std::path::PathBuf::from(root);
+            let jar = root.join("classes.jar");
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&jar).unwrap());
+            zip.start_file("p/C.class", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(&simple_class_bytes("p/C")).unwrap();
+            zip.finish().unwrap();
+
+            let build = || ClassPath::build(vec![Arc::new(JarContainer::new(jar.clone()))]);
+            let first = build();
+            assert_eq!(first.summaries().len(), 1);
+            assert!(first.load("p/C").is_some());
+            let second = build();
+            assert_eq!(first.summaries(), second.summaries());
+            let index = root.join("cache/java-analyzer/index");
+            if cfg!(feature = "disk-cache") {
+                assert!(!first.same_files(&second));
+                assert!(second.same_files(&build()));
+                assert_eq!(
+                    std::fs::read_dir(index)
+                        .unwrap()
+                        .filter_map(Result::ok)
+                        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "idx"))
+                        .count(),
+                    1
+                );
+            } else {
+                assert!(first.same_files(&second));
+                assert!(!root.join("cache").exists());
+            }
+            return;
+        }
+        let root =
+            std::env::temp_dir().join(format!("ja-disk-cache-feature-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::disk_cache_feature_controls_filesystem_io",
+                "--nocapture",
+            ])
+            .env(CHILD, &root)
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(root);
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     #[test]
     fn same_files_follows_the_disk() {
         let dir = std::env::temp_dir().join(format!("ja-same-files-{}", std::process::id()));
