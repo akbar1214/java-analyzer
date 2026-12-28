@@ -479,6 +479,8 @@ enum Role {
 struct MethodShape {
     name: SmolStr,
     params: usize,
+    private_method: bool,
+    static_method: bool,
     full_range: TextRange,
     focus_range: TextRange,
     /// 方法自己带的映射（`verbs` 为空表示没有）
@@ -568,9 +570,16 @@ fn type_shape(decl: &ast::TypeDecl, explicit_imports: &FxHashSet<SmolStr>) -> Op
     for method in body.syntax().children().filter_map(ast::MethodDecl::cast) {
         let Some(name) = method.name() else { continue };
         let mapping = mvc_mapping(&annotations(method.syntax()), true);
+        let modifiers = method.syntax().children().find_map(ast::ModifierList::cast);
         methods.push(MethodShape {
             name: SmolStr::new(name.text()),
             params: method.param_list().map_or(0, |l| l.params().count()),
+            private_method: modifiers
+                .as_ref()
+                .is_some_and(|m| m.has(SyntaxKind::PRIVATE_KW)),
+            static_method: modifiers
+                .as_ref()
+                .is_some_and(|m| m.has(SyntaxKind::STATIC_KW)),
             full_range: method.syntax().text_range(),
             focus_range: name.syntax().text_range(),
             verbs: mapping.verbs,
@@ -959,7 +968,7 @@ fn contract_endpoints(
         .iter()
         .filter(|s| s.shape.role == Role::Implementation)
     {
-        inherited_endpoints(&index, shape, &mut inherited);
+        inherited_endpoints(db, &index, shape, &mut inherited);
     }
     if inherited.is_empty() {
         return;
@@ -997,8 +1006,118 @@ fn class_chain<'a, 's>(
     chain
 }
 
+/// Exact source declaration identity, using the already lowered declaration map.
+fn route_method_ids(
+    db: &dyn Db,
+    record: &ResolvedShape<'_>,
+) -> FxHashMap<TextRange, hir::MethodId> {
+    let Some(class) = record.class else {
+        return FxHashMap::default();
+    };
+    let Some(data) = hir::class_data(db, class) else {
+        return FxHashMap::default();
+    };
+    let Some(file) = workspace(db)
+        .files(db)
+        .get(record.file_id)
+        .map(|entry| entry.source)
+    else {
+        return FxHashMap::default();
+    };
+    let map = hir::source_map(db, file);
+    data.methods
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, method)| {
+            let ptr = map.get(method.decl?)?;
+            Some((
+                ptr.text_range(),
+                hir::MethodId {
+                    class,
+                    idx: idx as u32,
+                },
+            ))
+        })
+        .collect()
+}
+
+/// An inherited implementation may satisfy a contract introduced by the
+/// concrete controller, not by the class declaring that method. Compare its
+/// parameters as seen from the controller before using Java override rules.
+fn route_overrides(
+    db: &dyn Db,
+    root: hir::ClassId,
+    method: hir::MethodId,
+) -> FxHashSet<hir::MethodId> {
+    use ide_db::overrides::{self, OverrideSource};
+    let matches = if root == method.class {
+        overrides::overridden_methods(db, method)
+    } else {
+        let Some(decl) = hir::method_data(db, method) else {
+            return FxHashSet::default();
+        };
+        if decl.flags.visibility() == hir::Visibility::Package {
+            let same_package = |class: hir::ClassId| {
+                let binary = class.binary_name(db);
+                binary
+                    .rsplit_once('/')
+                    .map(|(package, _)| package.to_owned())
+            };
+            if same_package(root) != same_package(method.class) {
+                return FxHashSet::default();
+            }
+        }
+        let root_ty = hir::this_ty(db, root);
+        let platform = hir::Platform::of_class(db, root);
+        let Some(args) = hir::all_super_tys(db, platform, &root_ty)
+            .into_iter()
+            .find_map(|ty| {
+                if let hir::Ty::Class(class, args) = ty {
+                    (class == method.class).then_some(args)
+                } else {
+                    None
+                }
+            })
+        else {
+            return FxHashSet::default();
+        };
+        let subst = hir::Subst::for_class(db, platform, method.class, &args);
+        let erase = overrides::raw_inherited_from_ty(db, &root_ty).contains(&method.class);
+        let signature = hir::method_sig(db, method);
+        let params: Vec<_> = signature
+            .params
+            .iter()
+            .map(|param| overrides::erase_if(db, platform, param.subst(&subst), erase))
+            .collect();
+        overrides::overridden_methods_of(
+            db,
+            &OverrideSource {
+                root: &root_ty,
+                class: root,
+                root_is_self: true,
+                name: &decl.name,
+                params: &params,
+                n_type_params: decl.type_params.len(),
+                method: Some(method),
+                is_anonymous: false,
+            },
+        )
+    };
+    matches
+        .methods
+        .into_iter()
+        .map(|m| m.method)
+        .filter(|id| *id != method)
+        .collect()
+}
+
+fn same_arity_method(a: &MethodShape, b: &MethodShape) -> bool {
+    a.name == b.name && a.params == b.params
+}
+
 /// 具体控制器 `shape` 从父类链继承的端点：父类上带映射的方法、覆写继承的映射、契约的映射。
 fn inherited_endpoints<'a, 's>(
+    db: &dyn Db,
     index: &RouteShapeIndex<'a, 's>,
     shape: &'a ResolvedShape<'s>,
     out: &mut Vec<Endpoint>,
@@ -1009,46 +1128,99 @@ fn inherited_endpoints<'a, 's>(
     let prefix = chain
         .iter()
         .find_map(|record| record.shape.prefixes.clone());
-    // 链上任一类型实现的契约
-    let implemented: Vec<&TypeShape> = chain
+    let implemented: Vec<_> = chain
         .iter()
         .flat_map(|record| index.contracts(record))
-        .map(|contract| contract.shape)
         .collect();
     if chain.len() == 1 && implemented.is_empty() {
         return;
     }
-    // 每个签名只处理链上最近的声明：更近的覆写挡住更远的同名同参数方法
-    let mut seen: FxHashSet<(SmolStr, usize)> = FxHashSet::default();
+    // Ordinary inheritance with no potentially overriding declaration needs
+    // no signature or source-method queries at all.
+    let method_ids = std::cell::OnceCell::<FxHashMap<_, _>>::new();
+    let id = |record: &ResolvedShape<'_>, method: &MethodShape| {
+        method_ids
+            .get_or_init(|| {
+                chain
+                    .iter()
+                    .copied()
+                    .chain(implemented.iter().copied())
+                    .map(|record| (record.key(), route_method_ids(db, record)))
+                    .collect()
+            })
+            .get(&record.key())?
+            .get(&method.full_range)
+            .copied()
+    };
+    let resolved_ancestors = std::cell::OnceCell::new();
+    // Only an actual overriding declaration hides an ancestor method: same
+    // arity overloads must remain independent route targets.
+    let mut covered = FxHashSet::default();
     for (depth, current) in chain.iter().enumerate() {
         for method in &current.shape.methods {
-            if !seen.insert((method.name.clone(), method.params)) {
+            if covered.contains(&(current.key(), method.full_range)) {
                 continue;
+            }
+            let ancestors = &chain[depth + 1..];
+            let candidates = ancestors.iter().copied().chain(implemented.iter().copied());
+            let has_candidate = !method.private_method
+                && candidates.clone().any(|record| {
+                    record.shape.methods.iter().any(|candidate| {
+                        !candidate.private_method
+                            && method.static_method == candidate.static_method
+                            && same_arity_method(method, candidate)
+                    })
+                });
+            let matched = if has_candidate {
+                shape
+                    .class
+                    .zip(id(current, method))
+                    .map(|(root, own)| route_overrides(db, root, own))
+                    .unwrap_or_default()
+            } else {
+                FxHashSet::default()
+            };
+            let matches = |record: &ResolvedShape<'_>, candidate: &MethodShape| {
+                if method.private_method
+                    || candidate.private_method
+                    || method.static_method != candidate.static_method
+                    || !same_arity_method(method, candidate)
+                {
+                    return false;
+                }
+                if id(record, candidate).is_some_and(|id| matched.contains(&id)) {
+                    return true;
+                }
+                // The existing unique-source incomplete type heuristic can
+                // still pair parameterless methods: no unresolved parameter
+                // types can silently turn them into different overloads.
+                method.params == 0
+                    && record.class.is_none_or(|class| {
+                        resolved_ancestors
+                            .get_or_init(|| shape.class.map(|class| hir::all_supers(db, class)))
+                            .as_ref()
+                            .is_none_or(|known| !known.contains(&class))
+                    })
+            };
+            let mut inherited = None;
+            for record in ancestors {
+                for candidate in &record.shape.methods {
+                    if matches(record, candidate) {
+                        covered.insert((record.key(), candidate.full_range));
+                        if inherited.is_none() && !candidate.verbs.is_empty() {
+                            inherited = Some(candidate);
+                        }
+                    }
+                }
             }
             // 自己声明的映射由 `type_endpoints` 处理
             if depth == 0 && !method.verbs.is_empty() {
                 continue;
             }
-            let inherited = chain[depth + 1..]
-                .iter()
-                .flat_map(|a| a.shape.methods.iter())
-                .find(|m| {
-                    m.name == method.name && m.params == method.params && !m.verbs.is_empty()
-                });
-            if !method.verbs.is_empty() {
-                let prefixes = prefix.clone().unwrap_or_else(|| vec![String::new()]);
-                push_endpoints(
-                    out,
-                    current.file_id,
-                    module,
-                    Side::Server,
-                    &shape.shape.name,
-                    method,
-                    method,
-                    &prefixes,
-                    Vec::new(),
-                );
-            } else if let Some(mapping) = inherited {
+            if !method.verbs.is_empty() || inherited.is_some() {
+                let mapping = inherited
+                    .filter(|_| method.verbs.is_empty())
+                    .unwrap_or(method);
                 let prefixes = prefix.clone().unwrap_or_else(|| vec![String::new()]);
                 push_endpoints(
                     out,
@@ -1063,16 +1235,19 @@ fn inherited_endpoints<'a, 's>(
                 );
             } else {
                 for contract in &implemented {
-                    let Some(cm) = contract.methods.iter().find(|m| {
-                        m.name == method.name && m.params == method.params && !m.verbs.is_empty()
-                    }) else {
+                    let Some(cm) = contract
+                        .shape
+                        .methods
+                        .iter()
+                        .find(|m| matches(contract, m) && !m.verbs.is_empty())
+                    else {
                         continue;
                     };
                     let contract_prefixes = contract
+                        .shape
                         .prefixes
                         .clone()
                         .unwrap_or_else(|| vec![String::new()]);
-                    // 类自己的 `@RequestMapping` 优先，没有时用接口上的
                     let prefixes = prefix.clone().unwrap_or(contract_prefixes);
                     push_endpoints(
                         out,
