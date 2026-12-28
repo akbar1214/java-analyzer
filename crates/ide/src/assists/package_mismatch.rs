@@ -105,19 +105,9 @@ fn checked_package_change(
     if collision || !preserves_module_packages(ctx, cu, expected) {
         return None;
     }
-    let mut change = move_to_package_checked(ctx.db, ctx.file_id, expected).ok()?;
+    let mut change = move_to_package_checked(ctx.db, ctx.window, ctx.file_id, expected).ok()?;
     remove_vanished_package_wildcards(ctx, cu, &mut change)?;
-    // A shared daemon may see references in other windows. A partial rename would
-    // leave them broken; withhold the action instead of exposing their edits.
-    if change.edits.is_empty()
-        || change
-            .edits
-            .iter()
-            .any(|(file_id, _)| !ctx.window.has_file(ctx.db, *file_id))
-    {
-        return None;
-    }
-    Some(change)
+    (!change.edits.is_empty()).then_some(change)
 }
 
 /// Moving the last class out of an exported/opened package can invalidate
@@ -202,8 +192,11 @@ fn remove_vanished_package_wildcards(
         return Some(());
     }
     let package = cu.package()?.name()?.segments().join("/");
-    let references =
-        ide_db::search::find_references(ctx.db, &hir::Definition::Package(package.as_str().into()));
+    let references = ide_db::search::find_references(
+        ctx.db,
+        ctx.window,
+        &hir::Definition::Package(package.as_str().into()),
+    );
     let mut removals = Vec::new();
     for reference in references {
         let file = base_db::source_file(ctx.db, reference.file_id)?;

@@ -255,7 +255,7 @@ pub fn workspace_edit(
     snap: &Snapshot,
     change: &ide::SourceChange,
 ) -> anyhow::Result<lsp_types::WorkspaceEdit> {
-    workspace_edit_impl(snap, change, false)
+    workspace_edit_impl(snap, change, false, None)
 }
 
 /// A refactoring that would leave the original source invalid without the new file.
@@ -264,13 +264,25 @@ pub fn workspace_edit_with_required_create(
     snap: &Snapshot,
     change: &ide::SourceChange,
 ) -> anyhow::Result<lsp_types::WorkspaceEdit> {
-    workspace_edit_impl(snap, change, true)
+    workspace_edit_impl(snap, change, true, None)
+}
+
+/// Optional cleanup for a checked Move. The versioned source edit and
+/// deletion are last, so a failed destination edit or stale source version
+/// cannot be followed by deleting the original file.
+pub fn workspace_edit_with_optional_delete(
+    snap: &Snapshot,
+    change: &ide::SourceChange,
+    delete_source: Option<(ide::FileId, i32)>,
+) -> anyhow::Result<lsp_types::WorkspaceEdit> {
+    workspace_edit_impl(snap, change, false, delete_source)
 }
 
 fn workspace_edit_impl(
     snap: &Snapshot,
     change: &ide::SourceChange,
     require_create: bool,
+    delete_source: Option<(ide::FileId, i32)>,
 ) -> anyhow::Result<lsp_types::WorkspaceEdit> {
     let mut per_file: Vec<(Url, Vec<lsp_types::TextEdit>)> = Vec::new();
     for (file_id, edits) in &change.edits {
@@ -306,13 +318,32 @@ fn workspace_edit_impl(
         .collect();
     let use_renames = !renames.is_empty() && snap.config.rename_file_ops;
     let use_creates = !creates.is_empty() && snap.config.create_file_ops;
+    let delete = delete_source
+        .filter(|_| {
+            snap.config.delete_file_ops
+                && per_file.len() == change.edits.len()
+                && change.file_creates.is_empty()
+                && change.file_renames.is_empty()
+        })
+        .and_then(|(file, version)| {
+            let uri = snap.url(file)?;
+            per_file
+                .iter()
+                .any(|(edited, _)| *edited == uri)
+                .then_some((uri, version))
+        });
+    if let Some((uri, _)) = &delete {
+        // Stable partition: every other text edit is applied before the
+        // version-checked removal and the final resource operation.
+        per_file.sort_by_key(|(edited, _)| edited == uri);
+    }
     if require_create && (!use_creates || creates.len() != change.file_creates.len()) {
         anyhow::bail!(base_db::trs!(
             "无法为重构新建文件",
             "Cannot create the new file required by the refactoring"
         ));
     }
-    if !use_renames && !use_creates {
+    if !use_renames && !use_creates && delete.is_none() {
         return Ok(lsp_types::WorkspaceEdit {
             changes: Some(per_file.into_iter().collect()),
             document_changes: None,
@@ -320,11 +351,11 @@ fn workspace_edit_impl(
         });
     }
     let mut existing_file_edits = per_file.into_iter().map(|(uri, edits)| {
+        let version = delete
+            .as_ref()
+            .and_then(|(deleted, version)| (*deleted == uri).then_some(*version));
         lsp_types::DocumentChangeOperation::Edit(lsp_types::TextDocumentEdit {
-            text_document: lsp_types::OptionalVersionedTextDocumentIdentifier {
-                uri,
-                version: None,
-            },
+            text_document: lsp_types::OptionalVersionedTextDocumentIdentifier { uri, version },
             edits: edits.into_iter().map(lsp_types::OneOf::Left).collect(),
         })
     });
@@ -372,6 +403,18 @@ fn workspace_edit_impl(
                 ))
             }),
     );
+    if let Some((uri, _)) = delete {
+        operations.push(lsp_types::DocumentChangeOperation::Op(
+            lsp_types::ResourceOp::Delete(lsp_types::DeleteFile {
+                uri,
+                options: Some(lsp_types::DeleteFileOptions {
+                    recursive: Some(false),
+                    ignore_if_not_exists: Some(false),
+                    annotation_id: None,
+                }),
+            }),
+        ));
+    }
     Ok(lsp_types::WorkspaceEdit {
         changes: None,
         document_changes: Some(lsp_types::DocumentChanges::Operations(operations)),

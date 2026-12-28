@@ -248,7 +248,7 @@ pub fn load_project(
         jdk_home: given(&settings.jdk_home),
         maven_use_cli: full,
         gradle_allow_run: full,
-        excluded_folders: Vec::new(),
+        ..Default::default()
     };
     project_model::load_projects(&[root.to_path_buf()], &options)
 }
@@ -264,7 +264,7 @@ fn module_of_main_class(graph: &ProjectGraph, main_class: &str) -> Option<(Modul
             .iter()
             .find(|dir| dir.path.join(&class_file).is_file())
         {
-            return Some((ModuleId(i as u32), dir.kind == SourceRootKind::Test));
+            return Some((ModuleId(i as u32), dir.kind.is_test()));
         }
     }
     for (i, module) in graph.modules.iter().enumerate() {
@@ -273,7 +273,7 @@ fn module_of_main_class(graph: &ProjectGraph, main_class: &str) -> Option<(Modul
             .iter()
             .find(|root| root.path.join(&source_file).is_file())
         {
-            return Some((ModuleId(i as u32), root.kind == SourceRootKind::Test));
+            return Some((ModuleId(i as u32), root.kind.is_test()));
         }
     }
     None
@@ -1067,6 +1067,7 @@ mod tests {
             encoding: encoding.map(str::to_owned),
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
+            spring_active_profiles: None,
             transitive_dependencies: false,
         };
         let graph = |a: Option<&str>, b: Option<&str>| ProjectGraph {
@@ -1147,6 +1148,7 @@ mod tests {
                     encoding: None,
                     replaced_jars: Vec::new(),
                     repackaged_jars: Vec::new(),
+                    spring_active_profiles: None,
                     transitive_dependencies: false,
                 },
                 ModuleData {
@@ -1169,6 +1171,7 @@ mod tests {
                     encoding: None,
                     replaced_jars: Vec::new(),
                     repackaged_jars: Vec::new(),
+                    spring_active_profiles: None,
                     transitive_dependencies: false,
                 },
             ],
