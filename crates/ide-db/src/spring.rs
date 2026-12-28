@@ -203,7 +203,7 @@ pub fn parse_properties(text: &str, push: &mut impl FnMut(String, String, TextRa
 }
 
 /// YAML 的常见子集：按缩进嵌套的映射、`- ` 列表项（展开成 `key[0]`）、`---` 分隔的多个文档、
-/// `|` / `>` 块标量。锚点、流式写法（`{a: 1}`）不展开。
+/// `|` / `>` 块标量，以及单行流式映射。锚点、流式列表和多行流式集合不展开。
 pub fn parse_yaml(text: &str, push: &mut impl FnMut(String, String, TextRange)) {
     parse_yaml_impl(text, false, push)
 }
@@ -250,6 +250,14 @@ fn parse_yaml_impl(text: &str, parents: bool, push: &mut impl FnMut(String, Stri
             stack.pop();
         }
         let parent = stack.last().map(|(_, k, _)| k.clone()).unwrap_or_default();
+        if content.starts_with('{') {
+            if let Some(entries) = flow_mapping(content, line_start + indent, &parent, parents) {
+                for (key, value, span) in entries {
+                    push(key, value, span);
+                }
+            }
+            continue;
+        }
 
         let (mut key_start, mut entry) = (line_start + indent, content);
         let mut prefix = parent.clone();
@@ -275,6 +283,22 @@ fn parse_yaml_impl(text: &str, parents: bool, push: &mut impl FnMut(String, Stri
             key_start += skipped;
             item_indent = indent + skipped;
             entry = rest.trim_start();
+            if entry.starts_with('{') {
+                if let Some(entries) = flow_mapping(entry, key_start, &prefix, parents) {
+                    for (key, value, span) in entries {
+                        push(key, value, span);
+                    }
+                } else {
+                    // An unsupported flow map is one opaque value, never a
+                    // guessed block key beginning with a brace.
+                    push(
+                        prefix,
+                        yaml_scalar(entry),
+                        range(key_start, key_start + entry.len()),
+                    );
+                }
+                continue;
+            }
             match split_yaml_entry(entry) {
                 Some(_) => {
                     // `- name: x`：后面同缩进的行属于这一项
@@ -301,6 +325,21 @@ fn parse_yaml_impl(text: &str, parents: bool, push: &mut impl FnMut(String, Stri
         };
         let key_offset = entry.find(key).unwrap_or(0);
         let key_range = range(key_start + key_offset, key_start + key_offset + key.len());
+        let raw_value = value.trim_start();
+        if raw_value.starts_with('{') {
+            // Use the raw text: an inline quoted scalar can contain a hash,
+            // which is not the start of a comment on the outer mapping.
+            let value_start = key_start + entry.len() - raw_value.len();
+            if let Some(entries) = flow_mapping(raw_value, value_start, &full, parents) {
+                if parents {
+                    push(full, String::new(), key_range);
+                }
+                for (key, value, span) in entries {
+                    push(key, value, span);
+                }
+                continue;
+            }
+        }
         let value = yaml_value_text(value.trim());
         if value.is_empty() {
             if parents {
@@ -313,6 +352,193 @@ fn parse_yaml_impl(text: &str, parents: bool, push: &mut impl FnMut(String, Stri
         } else {
             push(full, yaml_scalar(value), key_range);
         }
+    }
+}
+
+/// Parse a complete single-line flow mapping as one transaction. Unsupported
+/// YAML constructs remain opaque; in particular no partially parsed keys are
+/// emitted from incomplete edits, aliases, tags, or flow sequences.
+fn flow_mapping(
+    text: &str,
+    base: usize,
+    parent: &str,
+    parents: bool,
+) -> Option<Vec<(String, String, TextRange)>> {
+    let mut parser = FlowMapping {
+        text,
+        base,
+        pos: 0,
+        parents,
+        entries: Vec::new(),
+    };
+    parser.mapping(parent, 0)?;
+    let rest = parser.rest();
+    let tail = rest.trim_start_matches([' ', '\t']);
+    if !tail.is_empty() && !(rest.len() != tail.len() && tail.starts_with('#')) {
+        return None;
+    }
+    Some(parser.entries)
+}
+
+struct FlowMapping<'a> {
+    text: &'a str,
+    base: usize,
+    pos: usize,
+    parents: bool,
+    entries: Vec<(String, String, TextRange)>,
+}
+
+impl<'a> FlowMapping<'a> {
+    fn rest(&self) -> &'a str {
+        &self.text[self.pos..]
+    }
+
+    fn skip_space(&mut self) {
+        self.pos += self.rest().len() - self.rest().trim_start_matches([' ', '\t']).len();
+    }
+
+    fn take(&mut self, byte: u8) -> bool {
+        if self.text.as_bytes().get(self.pos) == Some(&byte) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn mapping(&mut self, parent: &str, depth: usize) -> Option<()> {
+        if depth >= 32 || !self.take(b'{') {
+            return None;
+        }
+        self.skip_space();
+        if self.take(b'}') {
+            return Some(());
+        }
+        let mut keys = rustc_hash::FxHashSet::default();
+        loop {
+            let (key, key_range) = self.key()?;
+            if !keys.insert(key) {
+                return None;
+            }
+            let full = if parent.is_empty() {
+                key.to_owned()
+            } else {
+                format!("{parent}.{key}")
+            };
+            self.skip_space();
+            if self.rest().starts_with('{') {
+                if self.parents {
+                    self.entries.push((full.clone(), String::new(), key_range));
+                }
+                self.mapping(&full, depth + 1)?;
+            } else {
+                let value = self.scalar()?;
+                self.entries.push((full, value, key_range));
+            }
+            self.skip_space();
+            if self.take(b'}') {
+                return Some(());
+            }
+            if !self.take(b',') {
+                return None;
+            }
+            self.skip_space();
+            // YAML permits a trailing comma in a flow mapping.
+            if self.take(b'}') {
+                return Some(());
+            }
+        }
+    }
+
+    fn key(&mut self) -> Option<(&'a str, TextRange)> {
+        let start = self.pos;
+        let rest = self.rest();
+        let quoted = rest.starts_with(['"', '\'']);
+        let (key, key_start) = if quoted {
+            let end = yaml_closing_quote(rest)?;
+            self.pos += end + 1;
+            self.skip_space();
+            if !self.take(b':') {
+                return None;
+            }
+            (&rest[1..end], start + 1)
+        } else {
+            let colon = rest.find(':')?;
+            self.pos += colon + 1;
+            // Unquoted keys require separation at the mapping value.
+            if !self.rest().starts_with([' ', '\t', ',', '}']) {
+                return None;
+            }
+            let key = rest[..colon].trim_end();
+            // Plain scalar keys with YAML's implicit non-string types cannot
+            // be interpreted by their raw spelling as a property segment.
+            if !key
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphabetic() || c == '_')
+                || ["true", "false", "yes", "no", "on", "off", "null"]
+                    .iter()
+                    .any(|word| key.eq_ignore_ascii_case(word))
+            {
+                return None;
+            }
+            (key, start)
+        };
+        // Keep to directly representable property names, without escaped or
+        // complex YAML keys (including merge keys).
+        if key.is_empty()
+            || !key
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return None;
+        }
+        Some((
+            key,
+            range(self.base + key_start, self.base + key_start + key.len()),
+        ))
+    }
+
+    fn scalar(&mut self) -> Option<String> {
+        let rest = self.rest();
+        if rest.starts_with(['"', '\'']) {
+            let end = yaml_closing_quote(rest)?;
+            let raw = &rest[..=end];
+            if raw.starts_with('"') {
+                let mut chars = raw[1..end].chars();
+                while let Some(c) = chars.next() {
+                    if c == '\\'
+                        && !chars
+                            .next()
+                            .is_some_and(|next| matches!(next, 'n' | 't' | '"' | '\\' | '/' | ' '))
+                    {
+                        // Leave escapes not understood by the scalar decoder
+                        // opaque rather than report a wrong value.
+                        return None;
+                    }
+                }
+            }
+            self.pos += end + 1;
+            return Some(yaml_scalar(raw));
+        }
+        let end = rest.find([',', '}'])?;
+        let raw = rest[..end].trim_end();
+        if raw.starts_with(['[', '{', '&', '*', '!', '|', '>', '?', '@', '`'])
+            || raw.contains(['[', ']', '{'])
+            || raw
+                .match_indices(':')
+                .any(|(i, _)| raw[i + 1..].is_empty() || raw[i + 1..].starts_with([' ', '\t']))
+            || yaml_value_text(raw) != raw
+        {
+            return None;
+        }
+        self.pos += end;
+        // Spring flattens null mapping values to empty strings.
+        Some(if raw.eq_ignore_ascii_case("null") || raw == "~" {
+            String::new()
+        } else {
+            yaml_scalar(raw)
+        })
     }
 }
 
@@ -881,6 +1107,9 @@ fn yaml_cursor(text: &str, offset: usize) -> Option<ConfigCursor> {
     let entry_col = indent + item_prefix;
     let entry_start = line_start + entry_col;
     let entry = &content[item_prefix..];
+    if entry.starts_with('{') {
+        return None;
+    }
     let dash = if item_prefix > 0 {
         format!("{}- ", " ".repeat(indent))
     } else {
@@ -918,6 +1147,11 @@ fn yaml_cursor(text: &str, offset: usize) -> Option<ConfigCursor> {
         let replacement = format!("{dash}{}: x", &entry[..sep]);
         let key = yaml_key_with_line(text, line_start, line_end, &replacement, entry_start)?;
         let after = &entry[sep + 1..];
+        if after.trim_start().starts_with('{') {
+            // The cursor's parent and replacement span are not modeled for
+            // inline mappings. Do not replace the whole map as a scalar.
+            return None;
+        }
         let lead = after.len() - after.trim_start().len();
         let value = yaml_value_text(after.trim_start());
         let value_start = entry_start + sep + 1 + lead;
