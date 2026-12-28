@@ -10,8 +10,9 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   array creation and varargs declarations. Module visibility is checked for imports (including
   `import module`) and type references in main sources of modules with a `module-info.java`, not
   against automatic modules; a method reference's target interface is not checked, only a
-  lambda's. Blank `final`
-  fields read inside lambdas and local / anonymous classes are not checked. Supertype kinds in
+  lambda's. Blank `final` fields declared in named classes are checked for reads in lambdas and
+  anonymous-class field / initializer bodies; fields declared in local / anonymous classes and
+  more complex construction contexts remain unchecked. Supertype kinds in
   `extends` / `implements` are checked (a class in `implements`, a class in an interface's
   `extends`, an interface in a class's `extends`, extending an enum or a final class), but
   `implements` with an annotation type has no dedicated diagnostic: javac requires the missing

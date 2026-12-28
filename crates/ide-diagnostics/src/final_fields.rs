@@ -10,7 +10,7 @@
 //! 只报确定的：
 //! - 字段在初值、初始化块、构造器之外（方法、lambda、匿名类 / 局部类、别的类）被赋值过，
 //!   或者用 `this.x` 之外的限定形式赋值的，不判断；
-//! - 确定赋值沿用局部变量的保守分析（拿不准就算已赋值），lambda、匿名类 / 局部类里的读取、
+//! - 确定赋值沿用局部变量的保守分析（拿不准就算已赋值），局部类及匿名类的方法体里的读取、
 //!   `return` 前是否已赋值不检查；构造器有序言（`super(...)` 之前的语句）的类不检查读取；
 //! - 用了 Lombok 的类只检查没有静态初始化块时哪里都没有赋值的静态字段，记录类、接口、匿名类和局部类不检查。
 
@@ -593,7 +593,7 @@ fn field_is_static(db: &dyn Db, field: FieldId) -> bool {
 }
 
 /// 名字引用 `range` 处是不是确定赋值规则（JLS §16）里对字段的读取：简单名 `x`，实例字段
-/// 还有 `this.x`。`other.x`、`Outer.this.x`、`Foo.X` 不算。
+/// 还有 `this.x`（匿名类初始化中静态字段也算）。`other.x`、`Outer.this.x`、`Foo.X` 不算。
 fn counts_as_read(root: &SyntaxNode, range: TextRange, is_static: bool) -> bool {
     let start = match root.covering_element(range) {
         syntax::NodeOrToken::Node(node) => Some(node),
@@ -609,14 +609,58 @@ fn counts_as_read(root: &SyntaxNode, range: TextRange, is_static: bool) -> bool 
     let Some(parent) = name.parent() else {
         return false;
     };
-    match parent.kind() {
-        SyntaxKind::NAME_EXPR => true,
-        SyntaxKind::FIELD_ACCESS if !is_static => ast::FieldAccess::cast(parent).is_some_and(|access| {
+    let simple = parent.kind() == SyntaxKind::NAME_EXPR;
+    let this_access = parent.kind() == SyntaxKind::FIELD_ACCESS
+        && ast::FieldAccess::cast(parent).is_some_and(|access| {
             access.name_ref().is_some_and(|n| n.syntax() == &name)
                 && matches!(access.receiver(), Some(ast::Expr::ThisExpr(this)) if this.qualifier().is_none())
-        }),
-        _ => false,
+        });
+    if !simple && !this_access {
+        return false;
     }
+    // Static simple-name reads need no enclosing-instance check.
+    if simple && is_static {
+        return true;
+    }
+    let in_anonymous = name
+        .ancestors()
+        .find(|n| n.kind() == SyntaxKind::CLASS_BODY)
+        .is_some_and(|body| {
+            body.parent()
+                .is_some_and(|p| p.kind() == SyntaxKind::NEW_EXPR)
+        });
+    if !in_anonymous {
+        return !is_static;
+    }
+    let static_member = |n: SyntaxNode| match n.kind() {
+        SyntaxKind::FIELD_DECL | SyntaxKind::METHOD_DECL => has_modifier(&n, SyntaxKind::STATIC_KW),
+        SyntaxKind::INITIALIZER_BLOCK => {
+            ast::InitializerBlock::cast(n).is_some_and(|b| b.is_static())
+        }
+        _ => false,
+    };
+    if !is_static {
+        // A static member on the way to the enclosing named class cannot
+        // read its instance field. The static-context check already reports
+        // that error; do not add an uninitialized-variable diagnostic.
+        let static_boundary = name
+            .ancestors()
+            .take_while(|n| {
+                n.kind() != SyntaxKind::CLASS_BODY
+                    || n.parent().is_some_and(|p| p.kind() == SyntaxKind::NEW_EXPR)
+            })
+            .any(static_member);
+        if static_boundary {
+            return false;
+        }
+    }
+    // An unqualified this expression is valid only in an instance member of
+    // the immediate anonymous class, even when the referenced field is static.
+    !this_access
+        || !name
+            .ancestors()
+            .take_while(|n| n.kind() != SyntaxKind::CLASS_BODY)
+            .any(static_member)
 }
 
 /// blank final 字段在一定赋值之前被读取。

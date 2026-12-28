@@ -537,7 +537,7 @@ fn is_simple_reference(expr: &ast::Expr) -> bool {
 ///   之后两条路径都赋过值才算确定赋值（JLS §16.1）；
 /// - `switch` 之后的状态取各出口路径（每个分支、贯穿、`break`、`yield`）的交集；
 /// - 循环之后的状态只看进入循环之前（`while (true)` 之后算已赋值），不看循环里的 `break`；
-/// - lambda、匿名类 / 局部类里的读取不检查。
+/// - 局部变量不检查 lambda、匿名类 / 局部类里的读取；blank final 字段还检查 lambda 和匿名类的初始化。
 ///
 /// 也用来检查构造器是否给 blank final 字段赋了值：这时 `refs` 里是字段的简单名和 `this.x`
 /// 的名字。
@@ -623,6 +623,17 @@ impl DefiniteAssignment<'_, '_> {
                 }
                 self.assigned = saved;
             }
+            // Anonymous field/initializer bodies are checked at creation time,
+            // after the constructor arguments. Their methods and declarations
+            // of local/member classes are not executed here.
+            SyntaxKind::CLASS_BODY
+                if self.reportable.is_some()
+                    && node
+                        .parent()
+                        .is_some_and(|p| p.kind() == SyntaxKind::NEW_EXPR) =>
+            {
+                self.anonymous_initializers(node);
+            }
             SyntaxKind::LAMBDA_EXPR | SyntaxKind::CLASS_BODY => {}
             SyntaxKind::NAME_REF => {
                 if self.refs.contains(&node.text_range()) {
@@ -677,6 +688,72 @@ impl DefiniteAssignment<'_, '_> {
                 for child in node.children() {
                     self.expr(&child);
                 }
+            }
+        }
+    }
+
+    /// Check an anonymous class's immediate initialization without leaking
+    /// its local jumps or assignments into the enclosing flow. Only the
+    /// javac-style recovery state caused by an uninitialized read may escape.
+    fn anonymous_initializers(&mut self, node: &SyntaxNode) {
+        let Some(reportable) = self.reportable else {
+            return;
+        };
+        if self.assigned
+            || !reportable
+                .iter()
+                .any(|range| node.text_range().contains_range(*range))
+        {
+            return;
+        }
+        let Some(body) = ast::ClassBody::cast(node.clone()) else {
+            return;
+        };
+        let mut nested = DefiniteAssignment {
+            view: self.view,
+            // A qualified or otherwise ineligible read cannot initialize the
+            // variable for recovery and hide a later eligible read in the body.
+            refs: reportable,
+            reportable: Some(reportable),
+            assigned: self.assigned,
+            bad_reads: Vec::new(),
+            returns: Vec::new(),
+            labeled_breaks: Vec::new(),
+            jumps: Vec::new(),
+        };
+        // Static initializers are checked first, then instance initializers,
+        // preserving declaration order within each phase.
+        for static_phase in [true, false] {
+            for member in body.members() {
+                match member {
+                    ast::Member::FieldDecl(field)
+                        if field
+                            .modifier_list()
+                            .is_some_and(|m| m.has(SyntaxKind::STATIC_KW))
+                            == static_phase =>
+                    {
+                        for init in field.declarators().filter_map(|d| d.initializer()) {
+                            nested.expr(init.syntax());
+                        }
+                    }
+                    ast::Member::InitializerBlock(block) if block.is_static() == static_phase => {
+                        if let Some(body) = block.body() {
+                            nested.expr(body.syntax());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // javac suppresses subsequent missing-assignment diagnostics after
+        // an initializer read has definitely failed. A deferred lambda or a
+        // conditional read does not establish that recovery on every path.
+        if nested.assigned && !nested.bad_reads.is_empty() {
+            self.assigned = true;
+        }
+        for range in nested.bad_reads {
+            if !self.bad_reads.contains(&range) {
+                self.bad_reads.push(range);
             }
         }
     }
