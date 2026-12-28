@@ -247,6 +247,37 @@ fn decompiles_constructor_arguments_with_earlier_effects() {
     check_constructor_roundtrip("CtorEarlier", src, driver, "835:8C35\n945:9C45\n57:57\n");
 }
 
+/// The branches assign a real parameter, not merely forwarding a stack
+/// temporary. Retain the conservative fallback instead of moving those
+/// assignments outside the conditional or emitting statements before this().
+#[test]
+fn constructor_argument_real_local_updates_fail_closed() {
+    let src = r#"public class CtorLocalUpdate {
+ final int value;
+ CtorLocalUpdate(int n, boolean b) { this(b ? ++n : --n); }
+ CtorLocalUpdate(int n) { value = n; }
+}
+"#;
+    let Some(classes) = compile("CtorLocalUpdate.java", src, true) else {
+        return;
+    };
+    let env = MapEnv { classes };
+    let mut stats = DecompileStats::default();
+    let text = decompile_class_text(&env.classes["CtorLocalUpdate"], &env, &mut stats).unwrap();
+    assert_eq!(stats.methods, 2, "{text}");
+    assert_eq!(stats.decompiled, 1, "{text}");
+    assert_eq!(
+        stats.failures.get("不能将构造器参数还原到首条构造器调用"),
+        Some(&1),
+        "{:?}:\n{text}",
+        stats.failures
+    );
+    assert!(
+        text.contains("CtorLocalUpdate(int n, boolean b) { /* 无法反编译："),
+        "{text}"
+    );
+}
+
 fn check_constructor_roundtrip(class: &str, src: &str, driver: &str, expected: &str) {
     let file = format!("{class}.java");
     let Some(classes) = compile(&file, &format!("{src}\n{driver}"), true) else {
