@@ -1915,6 +1915,28 @@ app:
     }
 
     #[test]
+    fn yaml_scalar_alias_list_ranges_exclude_trailing_comments() {
+        let text = "app:\n  list:\n    - &item 'one # two' # anchor comment\n    - *item # alias comment\n";
+        let got = collect(text, true);
+        assert_eq!(
+            got[0],
+            (
+                "app.list[0]".to_owned(),
+                "one # two".to_owned(),
+                "&item 'one # two'".to_owned()
+            )
+        );
+        assert_eq!(
+            got[1],
+            (
+                "app.list[1]".to_owned(),
+                "one # two".to_owned(),
+                "*item".to_owned()
+            )
+        );
+    }
+
+    #[test]
     fn yaml_scalar_aliases_do_not_guess_forward_complex_or_cross_document_targets() {
         for text in [
             "one: &a hi\n--- # next\ncopy: *a\n",
