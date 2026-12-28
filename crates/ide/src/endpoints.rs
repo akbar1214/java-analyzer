@@ -716,7 +716,11 @@ impl ResolvedShape<'_> {
     }
 }
 
-fn resolve_route_shapes<'a>(db: &dyn Db, shapes: &'a [FileShapes]) -> Vec<ResolvedShape<'a>> {
+fn resolve_route_shapes<'a>(
+    db: &dyn Db,
+    shapes: &'a [FileShapes],
+    candidate_names: &FxHashSet<&str>,
+) -> Vec<ResolvedShape<'a>> {
     let files = workspace(db).files(db);
     let mut resolved = Vec::new();
     for (file_id, module, file_shapes) in shapes {
@@ -735,7 +739,11 @@ fn resolve_route_shapes<'a>(db: &dyn Db, shapes: &'a [FileShapes]) -> Vec<Resolv
                 Some(hir::class_in_file(db, file, &binary))
             });
             let supers = class
-                .filter(|_| shape.supers().next().is_some())
+                .filter(|_| {
+                    shape
+                        .supers()
+                        .any(|link| candidate_names.contains(link.name.as_str()))
+                })
                 .map(|class| {
                     hir::direct_supers(db, class)
                         .iter()
@@ -873,7 +881,24 @@ impl<'a, 's> RouteShapeIndex<'a, 's> {
 }
 
 fn contract_endpoints(db: &dyn Db, shapes: &[FileShapes], out: &mut Vec<Endpoint>) {
-    let resolved = resolve_route_shapes(db, shapes);
+    // Keep normal controllers and unrelated inheritance entirely on the
+    // old syntax-only path. Simple names are only a conservative candidate
+    // prefilter; every actual link below resolves Java class identity.
+    let candidate_names: FxHashSet<&str> = shapes
+        .iter()
+        .flat_map(|(_, _, shapes)| shapes.iter())
+        .filter(|shape| !matches!(shape.role, Role::Feign { .. }))
+        .map(|shape| shape.name.as_str())
+        .collect();
+    if !shapes
+        .iter()
+        .flat_map(|(_, _, shapes)| shapes.iter())
+        .flat_map(TypeShape::supers)
+        .any(|link| candidate_names.contains(link.name.as_str()))
+    {
+        return;
+    }
+    let resolved = resolve_route_shapes(db, shapes, &candidate_names);
     let index = RouteShapeIndex::new(db, &resolved);
     // Feign 客户端：契约里的每个映射方法都是一个客户端端点，位置在契约的方法声明上
     for record in &resolved {
