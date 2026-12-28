@@ -223,7 +223,8 @@ fn parse_yaml_impl(text: &str, parents: bool, push: &mut impl FnMut(String, Stri
     let mut list_counts: Vec<(String, usize)> = Vec::new();
     let mut block_indent: Option<usize> = None;
     // Ordinary YAML never allocates or checks the anchor table per scalar.
-    let mut anchors = text.contains('&').then(rustc_hash::FxHashMap::default);
+    let mut anchors = text.contains('&').then(ScalarAliases::default);
+    let mut opaque_collection = false;
     let mut offset = 0;
     for raw in text.split_inclusive('\n') {
         let line_start = offset;
@@ -235,19 +236,26 @@ fn parse_yaml_impl(text: &str, parents: bool, push: &mut impl FnMut(String, Stri
             if content.is_empty() || indent > block {
                 // In an opaque multi-line collection an anchor may shadow a
                 // previously known scalar. Never carry that stale value on.
-                if let Some(anchors) = anchors.as_mut() {
-                    forget_opaque_anchors(content, anchors);
+                if opaque_collection {
+                    if let Some(anchors) = anchors.as_mut() {
+                        forget_opaque_anchors(content, anchors);
+                    }
                 }
                 continue;
             }
             block_indent = None;
+            opaque_collection = false;
         }
         if content.is_empty() || content.starts_with('#') {
             continue;
         }
         if indent == 0 && yaml_document_marker(content) {
             if let Some(anchors) = anchors.as_mut() {
-                anchors.clear();
+                anchors.reset();
+                let tail = content[3..].trim_start_matches([' ', '\t']);
+                if !tail.starts_with('#') {
+                    forget_opaque_anchors(tail, anchors);
+                }
             }
             // A document boundary can also carry an inline root value; the
             // existing YAML subset only models standalone boundary lines.
@@ -279,6 +287,7 @@ fn parse_yaml_impl(text: &str, parents: bool, push: &mut impl FnMut(String, Stri
                 }
             } else {
                 block_indent = Some(indent);
+                opaque_collection = true;
             }
             continue;
         }
@@ -327,6 +336,7 @@ fn parse_yaml_impl(text: &str, parents: bool, push: &mut impl FnMut(String, Stri
                     // guessed block key beginning with a bracket. Do not parse
                     // indented continuation lines as standalone block keys.
                     block_indent = Some(indent);
+                    opaque_collection = true;
                     push(
                         prefix,
                         yaml_scalar(entry),
@@ -342,7 +352,7 @@ fn parse_yaml_impl(text: &str, parents: bool, push: &mut impl FnMut(String, Stri
                 }
                 None => {
                     if let Some(anchors) = anchors.as_mut() {
-                        forget_opaque_anchors(entry, anchors);
+                        forget_unmodeled_value_anchors(entry, anchors);
                     }
                     if !entry.is_empty() {
                         let value = yaml_scalar(entry);
@@ -369,7 +379,9 @@ fn parse_yaml_impl(text: &str, parents: bool, push: &mut impl FnMut(String, Stri
         let key_range = range(key_start + key_offset, key_start + key_offset + key.len());
         let raw_value = value.trim_start();
         if let Some(anchors) = anchors.as_mut() {
-            forget_opaque_anchors(key, anchors);
+            if !entry.starts_with(['"', '\'']) {
+                forget_opaque_anchors(key, anchors);
+            }
             // YAML merge keys are not ordinary scalar properties. Their
             // collection aliases remain opaque to this narrow decoder.
             if key != "<<" {
@@ -380,7 +392,7 @@ fn parse_yaml_impl(text: &str, parents: bool, push: &mut impl FnMut(String, Stri
                     continue;
                 }
             }
-            forget_opaque_anchors(raw_value, anchors);
+            forget_unmodeled_value_anchors(raw_value, anchors);
         }
         if raw_value.starts_with(['{', '[']) {
             // Use the raw text: an inline quoted scalar can contain a hash,
@@ -400,6 +412,7 @@ fn parse_yaml_impl(text: &str, parents: bool, push: &mut impl FnMut(String, Stri
             // Multi-line flow collections are not parsed. Their indented
             // continuation must not be mistaken for a separate block map.
             block_indent = Some(item_indent);
+            opaque_collection = true;
         }
         let value = yaml_value_text(value.trim());
         if value.is_empty() {
@@ -425,11 +438,40 @@ fn yaml_document_marker(content: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
 }
 
+#[derive(Default)]
+struct ScalarAliases<'a> {
+    values: rustc_hash::FxHashMap<&'a str, String>,
+    // Unsupported anchor syntax may make the remaining block parser lines
+    // ambiguous: apparent declarations can be text inside an opaque scalar.
+    blocked: bool,
+}
+
+impl ScalarAliases<'_> {
+    fn reset(&mut self) {
+        self.values.clear();
+        self.blocked = false;
+    }
+
+    fn block(&mut self) {
+        self.values.clear();
+        self.blocked = true;
+    }
+}
+
 /// An unsupported anchor may redefine *any* known name (e.g. inside a flow
-/// collection). Discard earlier knowledge instead of returning a stale value.
-fn forget_opaque_anchors(text: &str, anchors: &mut rustc_hash::FxHashMap<&str, String>) {
+/// collection). Discard earlier knowledge and don't reinterpret the rest of
+/// the document as known anchors: it may be opaque scalar content.
+fn forget_opaque_anchors(text: &str, anchors: &mut ScalarAliases<'_>) {
     if text.contains('&') {
-        anchors.clear();
+        anchors.block();
+    }
+}
+
+fn forget_unmodeled_value_anchors(raw: &str, anchors: &mut ScalarAliases<'_>) {
+    // A literal ampersand in an ordinary plain or quoted scalar cannot
+    // declare an anchor. Flow collections and tagged nodes can do so.
+    if raw.starts_with(['{', '[', '!', '&', '?']) {
+        forget_opaque_anchors(raw, anchors);
     }
 }
 
@@ -462,8 +504,11 @@ fn yaml_scalar_alias<'a>(
     raw: &'a str,
     remaining: &str,
     indent: usize,
-    anchors: &mut rustc_hash::FxHashMap<&'a str, String>,
+    anchors: &mut ScalarAliases<'a>,
 ) -> Option<String> {
+    if anchors.blocked {
+        return None;
+    }
     if raw.starts_with('&') {
         let decoded = yaml_anchor_token(raw, '&').and_then(|(name, value)| {
             if yaml_has_scalar_continuation(remaining, indent) {
@@ -473,12 +518,12 @@ fn yaml_scalar_alias<'a>(
         });
         if let Some((name, value)) = decoded {
             // A later anchor with the same name is the new target.
-            anchors.insert(name, value.clone());
+            anchors.values.insert(name, value.clone());
             Some(value)
         } else {
             // Complex/tagged/unsupported or unfinished anchors can shadow
             // known scalar anchors. Never resolve an old target afterwards.
-            anchors.clear();
+            anchors.block();
             None
         }
     } else if raw.starts_with('*') {
@@ -488,7 +533,7 @@ fn yaml_scalar_alias<'a>(
         {
             return None;
         }
-        anchors.get(name).cloned()
+        anchors.values.get(name).cloned()
     } else {
         None
     }
