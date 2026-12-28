@@ -117,6 +117,160 @@ fn reifiable(db: &dyn Db, ty: &Ty) -> bool {
     }
 }
 
+/// A declaration warning needs a definite non-reifiable element type (JLS 8.4.1,
+/// 8.8.1). Unlike unchecked-conversion checks, a bounded wildcard does not become
+/// reifiable merely because its class parameter has a bound. The arguments also
+/// include parameterized enclosing classes for non-static inner types.
+fn non_reifiable_varargs_element(db: &dyn Db, ty: &Ty) -> bool {
+    match ty {
+        Ty::TypeParam(_) => true,
+        Ty::Array(element) => non_reifiable_varargs_element(db, element),
+        Ty::Class(class, args)
+            if !args.is_empty()
+                && !ty.contains_unknown()
+                && hir::class_header(db, *class)
+                    .is_some_and(|header| args.len() >= header.type_params.len()) =>
+        {
+            args.iter().any(|arg| match arg {
+                Ty::Wildcard(Wildcard::Unbounded) => false,
+                Ty::Wildcard(Wildcard::Extends(bound)) => !bound
+                    .as_class()
+                    .is_some_and(|class| class.binary_name(db) == "java/lang/Object"),
+                _ => true,
+            })
+        }
+        _ => false,
+    }
+}
+
+/// An unknown suppression value may be a constant expression such as
+/// `"un" + "checked"`: avoid an unchecked warning rather than guessing.
+fn may_suppress_unchecked(expr: &ast::Expr) -> bool {
+    match expr {
+        ast::Expr::Literal(literal) => literal.token().is_none_or(|token| {
+            token.kind() != SyntaxKind::STRING_LITERAL
+                || token.text().contains('\\')
+                || matches!(token.text(), "\"unchecked\"" | "\"all\"")
+        }),
+        ast::Expr::ParenExpr(paren) => paren
+            .expr()
+            .is_none_or(|inner| may_suppress_unchecked(&inner)),
+        ast::Expr::ArrayInitializer(array) => {
+            array.exprs().any(|item| may_suppress_unchecked(&item))
+        }
+        _ => true,
+    }
+}
+
+/// Declaration annotations normally live in a modifier list; a generic method's
+/// annotations after the type parameter list are parsed on its return type.
+fn declaration_annotations(owner: &SyntaxNode) -> Vec<ast::Annotation> {
+    let mut annotations: Vec<_> = owner
+        .children()
+        .find_map(ast::ModifierList::cast)
+        .into_iter()
+        .flat_map(|list| list.annotations())
+        .collect();
+    if let Some(return_ty) =
+        ast::MethodDecl::cast(owner.clone()).and_then(|method| method.return_type())
+    {
+        annotations.extend(
+            return_ty
+                .syntax()
+                .descendants()
+                .filter_map(ast::Annotation::cast),
+        );
+    }
+    annotations
+}
+
+fn varargs_declaration_suppressed(view: &View<'_>, owner: &SyntaxNode) -> bool {
+    for node in owner.ancestors().filter(|node| {
+        ast::TypeDecl::can_cast(node.kind())
+            || matches!(
+                node.kind(),
+                SyntaxKind::METHOD_DECL
+                    | SyntaxKind::CONSTRUCTOR_DECL
+                    | SyntaxKind::FIELD_DECL
+                    | SyntaxKind::LOCAL_VAR_DECL
+            )
+    }) {
+        for annotation in declaration_annotations(&node) {
+            let Some(name) = annotation.name() else {
+                continue;
+            };
+            let segments = name.segments();
+            let (binary_name, safe_varargs) = match segments.last().map(|name| name.as_str()) {
+                Some("SafeVarargs") if node == *owner => ("java/lang/SafeVarargs", true),
+                Some("SuppressWarnings") => ("java/lang/SuppressWarnings", false),
+                _ => continue,
+            };
+            let scope = view.sema.type_scope(view.file, annotation.syntax());
+            match hir::resolve_type_path(view.db, &scope, &segments) {
+                Some(hir::TypeNs::Class(class)) if class.binary_name(view.db) == binary_name => {}
+                // If the annotation cannot be resolved, it may be the standard annotation.
+                None => return true,
+                _ => continue,
+            }
+            if safe_varargs
+                || annotation.arg_list().is_none_or(|list| {
+                    list.args().any(|arg| {
+                        arg.value_expr()
+                            .is_none_or(|expr| may_suppress_unchecked(&expr))
+                    })
+                })
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Explicit method and constructor parameter lists, including abstract methods
+/// and explicit canonical record constructors. Record headers / implicit or
+/// compact constructors and lambda parameters are not handled here.
+pub(crate) fn varargs_declaration_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
+    // An ellipsis may also be written using Java Unicode escapes.
+    if !view.text().contains("...") && !view.text().contains("\\u") {
+        return;
+    }
+    for node in view.nodes() {
+        let params = match node.kind() {
+            SyntaxKind::METHOD_DECL => {
+                ast::MethodDecl::cast(node.clone()).and_then(|method| method.param_list())
+            }
+            SyntaxKind::CONSTRUCTOR_DECL => {
+                ast::ConstructorDecl::cast(node.clone()).and_then(|ctor| ctor.param_list())
+            }
+            _ => continue,
+        };
+        let Some(param) = params
+            .and_then(|list| list.params().last())
+            .filter(|param| param.is_varargs())
+        else {
+            continue;
+        };
+        let (Some(ty), Some(name)) = (param.ty(), param.name()) else {
+            continue;
+        };
+        let resolved = view.sema.resolve_type(view.file, &ty);
+        if !non_reifiable_varargs_element(view.db, &resolved)
+            || varargs_declaration_suppressed(view, &node)
+        {
+            continue;
+        }
+        let display = resolved.display(view.db);
+        out.push(warning(
+            name.syntax().text_range(),
+            base_db::tr!(
+                "不可具体化的变长参数类型 `{display}` 可能导致堆污染",
+                "Possible heap pollution from non-reifiable varargs type `{display}`"
+            ),
+        ));
+    }
+}
+
 /// 参数化的目标类型：泛型类带着（不全是无界通配符的）类型实参。非静态内部类不看
 /// （外层类的类型实参也算在内，这里不建模）。
 fn parameterized_target(db: &dyn Db, ty: &Ty) -> Option<ClassId> {

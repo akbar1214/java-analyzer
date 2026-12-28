@@ -2670,6 +2670,9 @@ fn checked_groups(view: &View<'_>, groups: &mut Groups) {
 
 /// 要看整个文件的检查项：字段在各个体里的用法、配置文件里的属性。`view` 是整个文件。
 fn file_inspections(view: &View<'_>, out: &mut Vec<Diagnostic>) {
+    timing::timed("unchecked::varargs_declaration_diagnostics", || {
+        unchecked::varargs_declaration_diagnostics(view, out)
+    });
     timing::timed("final_fields::uninitialized_final_fields", || {
         final_fields::uninitialized_final_fields(view, out)
     });
@@ -15151,7 +15154,7 @@ class Main {
 }
 "#,
         ));
-        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(diags, [(DiagnosticCode::Unchecked, "items".into())]);
     }
 
     /// The upper bound the argument gives still has to be met: a target type outside it is
@@ -15186,6 +15189,7 @@ class Main2 {
         assert_eq!(
             reported,
             [
+                (DiagnosticCode::Unchecked, "items"),
                 (DiagnosticCode::TypeMismatch, "Sets2.of(comparator)"),
                 (DiagnosticCode::TypeMismatch, "Sets2.of(comparator)"),
                 (
@@ -16056,7 +16060,7 @@ class Constrained {
 }
 "#,
         );
-        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(diags, [(DiagnosticCode::Unchecked, "ks".into())]);
     }
 
     /// 上一条的反面，javac 都拒绝：显式写出了类型实参；捕获变量确定不满足 `K1` 代换后的声明上界。
@@ -23946,7 +23950,7 @@ class Main {
 }
 "#,
         ));
-        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(diags, [(DiagnosticCode::Unchecked, "a".into())]);
     }
 
     /// #580：目标类型要求的类型实参和构造器实参冲突时仍要报告，不能靠目标类型把错误吞掉。
