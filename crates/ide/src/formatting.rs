@@ -1847,6 +1847,97 @@ mod tests {
     }
 
     #[test]
+    fn explicit_keep_line_breaks_false_joins_only_fitting_argument_and_parameter_lists() {
+        let input = "class A {\n    void f(\n        int a,\n        int b\n    ) {\n        g(\n            a,\n            b\n        );\n    }\n}\n";
+        let expected = "class A {\n    void f(int a, int b) {\n        g(a, b);\n    }\n}\n";
+        let options =
+            editorconfig("[*.java]\nmax_line_length = 80\nij_java_keep_line_breaks = false\n");
+        check_with(&options, input, expected);
+
+        // This is explicitly opt-in: an absent setting or absent width must
+        // leave the existing line-preserving behavior unchanged.
+        let default = margin(80);
+        let preserved = apply(
+            input,
+            format(&CompilationUnit::parse(input), input, None, &default),
+        );
+        assert!(preserved.contains("void f(\n"), "{preserved}");
+        let no_width =
+            editorconfig("[*.java]\nij_java_keep_line_breaks = false\nmax_line_length = off\n");
+        let without_margin = apply(
+            input,
+            format(&CompilationUnit::parse(input), input, None, &no_width),
+        );
+        assert!(without_margin.contains("void f(\n"), "{without_margin}");
+    }
+
+    #[test]
+    fn list_join_preserves_comments_blank_lines_text_blocks_nested_breaks_and_margin() {
+        let input = method(concat!(
+            "        g(a, // keep\n",
+            "                b);\n",
+            "        g(a,\n\n",
+            "                b);\n",
+            "        g(a +\n",
+            "                b,\n",
+            "                c);\n",
+            "        g(\"\"\"\n",
+            "                content\n",
+            "                \"\"\",\n",
+            "                b);\n",
+            "        someVeryLongMethodName(\n",
+            "                extraordinarilyLongArgumentName,\n",
+            "                anotherLongArgumentName);\n",
+        ));
+        let ordinary = margin(60);
+        let options =
+            editorconfig("[*.java]\nmax_line_length = 60\nij_java_keep_line_breaks = false\n");
+        let expected = apply(
+            &input,
+            format(&CompilationUnit::parse(&input), &input, None, &ordinary),
+        );
+        check_with(&options, &input, &expected);
+    }
+
+    #[test]
+    fn list_join_respects_spacing_crlf_tabs_and_explicit_list_wrap_preferences() {
+        let input = "class A {\r\n\tvoid f(\r\n\t\tint a,\r\n\t\tint b\r\n\t) {\r\n\t\tg(\r\n\t\t\ta,\r\n\t\t\tb\r\n\t\t);\r\n\t}\r\n}\r\n";
+        let options = editorconfig("[*.java]\nindent_style = tab\nindent_size = 4\nmax_line_length = 80\nij_java_keep_line_breaks = false\nij_java_space_after_comma = false\nij_java_space_within_method_parentheses = true\n");
+        let expected = "class A {\r\n\tvoid f( int a,int b ) {\r\n\t\tg(a,b);\r\n\t}\r\n}\r\n";
+        check_with(&options, input, expected);
+
+        let forced = editorconfig("[*.java]\nindent_style = tab\nindent_size = 4\nmax_line_length = 80\nij_java_keep_line_breaks = false\nij_java_call_parameters_wrap = split_into_lines\nij_java_method_parameters_new_line_after_left_paren = true\n");
+        let formatted = apply(
+            input,
+            format(&CompilationUnit::parse(input), input, None, &forced),
+        );
+        assert!(formatted.contains("void f(\r\n"), "{formatted}");
+        assert!(formatted.contains("g(\r\n"), "{formatted}");
+    }
+
+    #[test]
+    fn list_join_does_not_change_range_formatting_or_malformed_source() {
+        let input = method("        g(\n            a,\n            b\n        );\n");
+        let ordinary = margin(80);
+        let options =
+            editorconfig("[*.java]\nmax_line_length = 80\nij_java_keep_line_breaks = false\n");
+        let range = Some(TextRange::new(0.into(), TextSize::from(input.len() as u32)));
+        let parse = CompilationUnit::parse(&input);
+        assert_eq!(
+            format(&parse, &input, range, &options),
+            format(&parse, &input, range, &ordinary),
+        );
+
+        let invalid = method("        g(\n            a,\n            b\n        ;\n");
+        let parse = CompilationUnit::parse(&invalid);
+        assert!(!parse.errors().is_empty());
+        assert_eq!(
+            format(&parse, &invalid, None, &options),
+            format(&parse, &invalid, None, &ordinary),
+        );
+    }
+
+    #[test]
     fn wraps_long_argument_lists_filling_each_line() {
         check_with(
             &margin(50),
