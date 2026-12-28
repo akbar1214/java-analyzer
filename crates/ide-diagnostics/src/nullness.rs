@@ -2472,6 +2472,89 @@ class Main {
     }
 
     #[test]
+    fn jspecify_class_default_field_writes() {
+        let diags = nullness(
+            r#"
+//- /Contracts.java
+import org.jspecify.annotations.*;
+import java.lang.annotation.*;
+@NullMarked class Contracts<T> {
+    String init = null;
+    static String global = "";
+    Box<@Nullable String> container = null;
+    @Nullable String optional = null;
+    @ParametricNullness String parametric = null;
+    T typeVariable = null;
+    String[] array = null;
+    String scalar = null, mixedArray[] = null;
+    @Nullable static String maybe() { return null; }
+    void assign(Contracts<T> other, @Nullable String p) {
+        init = null;
+        other.init = (String)null;
+        global = maybe();
+        other.init = p;
+        if (p != null) other.init = p;
+        other.init = "";
+        optional = null;
+        parametric = null;
+        typeVariable = null;
+        array[0] = null;
+    }
+    @NullUnmarked void unmarkedWriter() { init = null; }
+    @NullUnmarked void local() { class Local { String own = null; } }
+    static class Nested { String init = null; }
+    @NullUnmarked static class Legacy {
+        String init = null;
+        @NullMarked static class Again { String init = null; }
+    }
+}
+class Box<T> {}
+class Unmarked extends Contracts<String> {
+    String own = null;
+    void write(Contracts<String> marked) { marked.init = null; }
+}
+class Fake {
+    @interface NullMarked {}
+    @NullMarked static class Nested { String own = null; }
+}
+class Unresolved {
+    @org.missing.NullMarked static class Nested { String own = null; }
+}
+class Conflicting {
+    @org.jspecify.annotations.NullMarked @NullUnmarked
+    static class Nested { String own = null; }
+}
+@Target(ElementType.TYPE_USE) @interface ParametricNullness {}
+//- /org/jspecify/annotations/NullMarked.java
+package org.jspecify.annotations;
+import java.lang.annotation.*;
+@Target({ElementType.TYPE, ElementType.METHOD}) public @interface NullMarked {}
+//- /org/jspecify/annotations/NullUnmarked.java
+package org.jspecify.annotations;
+import java.lang.annotation.*;
+@Target({ElementType.TYPE, ElementType.METHOD}) public @interface NullUnmarked {}
+//- /org/jspecify/annotations/Nullable.java
+package org.jspecify.annotations;
+import java.lang.annotation.*;
+@Target(ElementType.TYPE_USE) public @interface Nullable {}
+"#,
+        );
+        let violations: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::NullabilityViolation)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            violations,
+            [
+                "null", "null", "null", "null", "(String)null", "maybe()", "p",
+                "null", "null", "null", "null",
+            ],
+            "{diags:?}"
+        );
+    }
+
+    #[test]
     fn explicit_nonnull_reference_field_writes() {
         let diags = nullness(
             r#"
