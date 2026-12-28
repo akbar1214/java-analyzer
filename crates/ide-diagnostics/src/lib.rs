@@ -14563,6 +14563,26 @@ class Main extends Base {
         assert_eq!(found, ["Inner", "Inner", "Inner"], "{diags:?}");
     }
 
+    #[test]
+    fn constructor_prologue_incomplete_inner_creation() {
+        let diags = check(
+            r#"
+class Base { Base(Object x) {} }
+class Main extends Base {
+    class Inner {}
+    Main() { super(new Inner( }
+    Main(int x) { super(new Unknown()); }
+}
+"#,
+        );
+        assert!(
+            !diags
+                .iter()
+                .any(|(code, _)| *code == DiagnosticCode::ConstructorPrologue),
+            "{diags:?}"
+        );
+    }
+
     /// #458：序言里的赋值参与 blank final 的重复赋值分析（`this(...)` 之后算可能已赋值）。
     #[test]
     fn blank_final_assignments_in_constructor_prologue() {
