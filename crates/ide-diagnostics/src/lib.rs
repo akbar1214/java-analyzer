@@ -13742,9 +13742,78 @@ class Shadow {
                 "wrongKey",
                 "outerArgument",
                 "enclosingArgument",
+                "record",
                 "abstractParam",
                 "shadowed",
             ]
+        );
+    }
+
+    #[test]
+    fn unchecked_record_varargs_declarations() {
+        let diagnostics = check(
+            r#"
+import java.util.List;
+record Implicit<T>(T... values) {}
+record ImplicitList(List<String>... values) {}
+record Compact<T>(T... values) { Compact {} }
+record CompactList(List<String>... values) { CompactList {} }
+record Explicit<T>(T... values) { Explicit(T... values) { this.values = values; } }
+record ExplicitQualified(List<String>... values) {
+    ExplicitQualified(java.util.List<String>... values) { this.values = values; }
+}
+record SafeCompact<T>(T... values) { @SafeVarargs SafeCompact {} }
+record SafeExplicit<T>(T... values) {
+    @SafeVarargs SafeExplicit(T... values) { this.values = values; }
+}
+@SuppressWarnings("unchecked") record Suppressed<T>(T... values) {}
+record ScopedSuppressed<T>(T... values) { @SuppressWarnings("unchecked") ScopedSuppressed {} }
+record Reifiable(List<?>... values) {}
+record Primitive(int... values) {}
+record Raw(List... values) {}
+record ArrayType(List<String>[]... values) {}
+record Bound(List<? extends Number>... values) {}
+record NonCanonical<T>(T... values) {
+    @SafeVarargs NonCanonical(int ignored, T... values) { this(values); }
+}
+record SameArity<T>(T... values) { SameArity(int ignored) { this((T[]) null); } }
+record ComponentSuppressed<T>(@SuppressWarnings("unchecked") T... values) {}
+record CompactWrong<T>(T... values) { @SuppressWarnings("varargs") CompactWrong {} }
+record NotSuppressed<T>(T... values) { NotSuppressed {} }
+@SafeVarargs record InvalidHeader<T>(T... values) {}
+class Shadow {
+    @interface SafeVarargs {}
+    record ShadowCompact<T>(T... values) { @SafeVarargs ShadowCompact {} }
+}
+//- /SafeVarargs.java
+package java.lang;
+public @interface SafeVarargs {}
+"#,
+        );
+        let warnings: Vec<_> = diagnostics
+            .into_iter()
+            .filter(|(code, _)| *code == DiagnosticCode::Unchecked)
+            .map(|(_, span)| span)
+            .collect();
+        assert_eq!(
+            warnings,
+            [
+                "record",
+                "record",
+                "Compact",
+                "CompactList",
+                "values",
+                "values",
+                "record",
+                "record",
+                "record",
+                "record",
+                "record",
+                "CompactWrong",
+                "NotSuppressed",
+                "record",
+                "ShadowCompact"
+            ],
         );
     }
 
