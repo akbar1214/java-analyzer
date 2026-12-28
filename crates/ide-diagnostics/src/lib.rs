@@ -10870,6 +10870,100 @@ class Main {
     }
 
     #[test]
+    fn blank_final_reads_in_initialization_captures() {
+        let diags = check(
+            r#"
+class LambdaBefore {
+    final int before;
+    LambdaBefore() {
+        Runnable r = () -> { int v = before; };
+        before = 1;
+    }
+}
+class LambdaThisBefore {
+    final int thisBefore;
+    LambdaThisBefore() {
+        Runnable r = () -> { int v = this.thisBefore; };
+        thisBefore = 1;
+    }
+}
+class LambdaAfter {
+    final int after;
+    LambdaAfter() {
+        after = 1;
+        Runnable r = () -> { int v = after; };
+    }
+}
+class FieldLambda {
+    final int fieldBefore;
+    Runnable r = () -> { int v = fieldBefore; };
+    FieldLambda() { fieldBefore = 1; }
+}
+class StaticLambda {
+    static final int STATIC_BEFORE;
+    static Runnable r = () -> { int v = STATIC_BEFORE; };
+    static { STATIC_BEFORE = 1; }
+}
+class AnonymousBefore {
+    final int anonBefore;
+    AnonymousBefore() {
+        Object o = new Object() { int v = anonBefore; };
+        anonBefore = 1;
+    }
+}
+class AnonymousAfter {
+    final int anonAfter;
+    AnonymousAfter() {
+        anonAfter = 1;
+        Object o = new Object() { int v = anonAfter; };
+    }
+}
+class LocalClass {
+    final int localField;
+    LocalClass() {
+        class Local { int v = localField; }
+        Local l = new Local();
+        localField = 1;
+    }
+}
+class AnonymousMethod {
+    final int methodField;
+    AnonymousMethod() {
+        Runnable r = new Runnable() {
+            public void run() { int v = methodField; }
+        };
+        methodField = 1;
+    }
+}
+class QualifiedOther {
+    final int otherField;
+    QualifiedOther(QualifiedOther other) {
+        Runnable r = () -> { int v = other.otherField; };
+        otherField = 1;
+    }
+}
+"#,
+        );
+        let mut reads: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UninitializedVariable)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        reads.sort_unstable();
+        assert_eq!(
+            reads,
+            [
+                "STATIC_BEFORE",
+                "anonBefore",
+                "before",
+                "fieldBefore",
+                "thisBefore"
+            ],
+            "{diags:?}"
+        );
+    }
+
+    #[test]
     fn repeated_assignment_to_blank_finals() {
         let diags = check(
             r#"
