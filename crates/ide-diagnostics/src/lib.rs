@@ -23329,6 +23329,19 @@ void main() { class A {} }
             )),
             "{clean:?}"
         );
+        // Java 21 in the analyzer does not enable compact-source preview.
+        // Leave its unsupported syntax to the language-level diagnostic.
+        let older = check_fixture(test_fixture::fixture_with_level(
+            "void main() {} class A {} class A {}",
+            21,
+        ));
+        assert!(
+            !older.iter().any(|(code, _)| matches!(
+                code,
+                DiagnosticCode::DuplicateClass | DiagnosticCode::DuplicateVariable
+            )),
+            "{older:?}"
+        );
     }
 
     /// 紧凑源文件的构造器报错文案和 javac 的 `invalid method declaration; return type required` 对应。
