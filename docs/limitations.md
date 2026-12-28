@@ -101,11 +101,11 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   resource operations and the target directory has no file of the same name.
 - **Spring**: only beans defined in workspace sources are seen (so a missing bean is never
   reported); `@Profile` / `@Conditional…`, custom qualifiers and XML / programmatic beans are
-  ignored. YAML supports block syntax and single-line flow mappings with scalar values and nested
-  maps for key navigation and diagnostics. Scalar values use simple decoding, not general YAML
-  type coercion. Anchors, flow sequences, multi-line flow collections and completion inside flow
-  mappings are not supported; keys below `List<Pojo>` / `Map<String, Pojo>` are not completed or
-  checked. HTTP client interfaces are linked to shared contracts by simple name.
+  ignored. YAML supports block syntax and single-line flow mappings and sequences with scalar values
+  and nested collections for key navigation and diagnostics. Scalar values use simple decoding, not
+  general YAML type coercion. Anchors, implicit flow-sequence mappings, multi-line flow collections
+  and completion inside flow collections are not supported; keys below `List<Pojo>` /
+  `Map<String, Pojo>` are not completed or checked. HTTP client interfaces are linked to shared contracts by simple name.
 - **Projects**: Java analysis covers source files, while Gradle scripts are used for project
   import. Eclipse PDE bundle dependencies resolve within a Maven reactor or against the local
   p2 cache. Generated sources are not split into main and test, so main code can see classes
