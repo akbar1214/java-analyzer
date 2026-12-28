@@ -139,6 +139,16 @@ pub(super) fn inline_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         return;
     }
 
+    // The declaration fixes the static type and performs the assignment
+    // conversion once. Substituting the initializer directly must not
+    // remove widening, narrowing, boxing or target-type inference.
+    if data.ty.contains_unknown()
+        || ctx.sema.type_of_expr(ctx.file, &init).as_ref() != Some(&data.ty)
+        || !super::intentions::initializer_is_standalone(ctx, &init)
+    {
+        return;
+    }
+
     let refs = references_in_file(
         ctx.db,
         ctx.file,
