@@ -2421,6 +2421,100 @@ mod tests {
     }
 
     #[test]
+    fn boolean_accessor_names_follow_no_is_prefix() {
+        // Signatures independently checked with Lombok 1.18.48 and javap.
+        let parse = |config: &super::LombokConfig| {
+            let root = CompilationUnit::parse(
+                r#"@lombok.Getter @lombok.Setter @lombok.With @lombok.AllArgsConstructor class A {
+                    boolean isReady;
+                    boolean is1;
+                    Boolean isBoxed;
+                    boolean enabled;
+                    boolean islower;
+                    @lombok.experimental.Accessors(prefix = "m") boolean mIsRunning;
+                    @lombok.experimental.Accessors(fluent = true) boolean isFluent;
+                }"#,
+            )
+            .tree();
+            let (tree, _) = crate::lower::lower_file_with(&root, || "A.java".into(), config);
+            let mut methods: Vec<_> = tree.classes[0]
+                .methods
+                .iter()
+                .filter(|m| !m.is_constructor)
+                .map(|m| format!("{}/{}", m.name, m.params.len()))
+                .collect();
+            methods.sort();
+            methods
+        };
+        let default = [
+            "getIsBoxed/0",
+            "is1/0",
+            "isEnabled/0",
+            "isFluent/0",
+            "isFluent/1",
+            "isIslower/0",
+            "isReady/0",
+            "isRunning/0",
+            "set1/1",
+            "setEnabled/1",
+            "setIsBoxed/1",
+            "setIslower/1",
+            "setReady/1",
+            "setRunning/1",
+            "with1/1",
+            "withEnabled/1",
+            "withFluent/1",
+            "withIsBoxed/1",
+            "withIslower/1",
+            "withReady/1",
+            "withRunning/1",
+        ];
+        let configured = [
+            "getEnabled/0",
+            "getIs1/0",
+            "getIsBoxed/0",
+            "getIsReady/0",
+            "getIsRunning/0",
+            "getIslower/0",
+            "isFluent/0",
+            "isFluent/1",
+            "setEnabled/1",
+            "setIs1/1",
+            "setIsBoxed/1",
+            "setIsReady/1",
+            "setIsRunning/1",
+            "setIslower/1",
+            "withEnabled/1",
+            "withIs1/1",
+            "withIsBoxed/1",
+            "withIsFluent/1",
+            "withIsReady/1",
+            "withIsRunning/1",
+            "withIslower/1",
+        ];
+        let mut config = super::LombokConfig::default();
+        assert_eq!(parse(&config), default);
+        config.apply_file("lombok.getter.noIsPrefix = true");
+        assert_eq!(parse(&config), configured);
+        config.apply_file("clear LOMBOK.GETTER.NOISPREFIX");
+        assert_eq!(parse(&config), default);
+        config.apply_file("lombok.getter.noIsPrefix = true");
+        config.apply_file(r#"lombok.getter.noIsPrefix = "true""#);
+        assert_eq!(parse(&config), default);
+    }
+
+    #[test]
+    fn alternate_boolean_wither_blocks_generation() {
+        let methods = methods_of(
+            "@lombok.With @lombok.AllArgsConstructor class A { boolean isReady; A withIsReady(boolean value) { return this; } }",
+            "A",
+        );
+        // Lombok checks the alternate spelling, even though it would normally
+        // generate withReady(boolean).
+        assert_eq!(methods, ["<init>/1", "withIsReady/1"]);
+    }
+
+    #[test]
     fn is_prefix_followed_by_connector_punctuation() {
         // Lombok 1.18.46 生成 `is‿x()` 和 `set‿x(boolean)`（javap）。
         let methods = methods_of(
