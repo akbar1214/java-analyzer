@@ -7993,7 +7993,7 @@ mod tests {
     fn source_ownership_and_encoding_agree_on_overlapping_roots() {
         use base_db::{
             ModuleId, ProjectGraph,
-            SourceRootKind::{Generated, Main, Test},
+            SourceRootKind::{Generated, GeneratedTest, Main, Test},
         };
 
         let module = |dir: &str, encoding: &str, roots: &[(&str, SourceRootKind)]| {
@@ -8027,6 +8027,9 @@ mod tests {
                         ("/workspace/app/src/test", Test),
                         ("/workspace/app/src/generated", Generated),
                         ("/workspace/app/src/generated", Test),
+                        ("/workspace/app/src/generated/tests", GeneratedTest),
+                        ("/workspace/app/src/explicit", Main),
+                        ("/workspace/app/src/explicit", GeneratedTest),
                     ],
                 ),
                 module(
@@ -8043,6 +8046,7 @@ mod tests {
             ..ProjectGraph::default()
         };
         let encodings = vfs::SourceEncodings::new(graph.source_root_encodings());
+        let index = graph.source_root_index();
         for (path, owner, kind) in [
             (
                 "/workspace/app/src/example/client/Item.java",
@@ -8054,6 +8058,16 @@ mod tests {
                 "/workspace/app/src/generated/Generated.java",
                 ModuleId(1),
                 Generated,
+            ),
+            (
+                "/workspace/app/src/generated/tests/TestGenerated.java",
+                ModuleId(1),
+                GeneratedTest,
+            ),
+            (
+                "/workspace/app/src/explicit/ExplicitMain.java",
+                ModuleId(1),
+                Main,
             ),
             (
                 "/workspace/app/src/nested/java/Nested.java",
@@ -8070,6 +8084,7 @@ mod tests {
             let path = Path::new(path);
             let (module, root) = graph.source_root_of(path).unwrap();
             assert_eq!((module, root.kind), (owner, kind), "{}", path.display());
+            assert_eq!(index.get(path), Some(&(owner, kind)), "{}", path.display());
             assert_eq!(
                 encodings.for_path(path),
                 graph
