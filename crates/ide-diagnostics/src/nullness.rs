@@ -2241,6 +2241,61 @@ class Main {
     }
 
     #[test]
+    fn explicit_nonnull_reference_field_writes() {
+        let diags = nullness(
+            r#"
+import java.lang.annotation.*;
+@Target(ElementType.TYPE_USE) @interface NonNull {}
+@Target(ElementType.TYPE_USE) @interface Nullable {}
+class FieldContracts {
+    @NonNull String init = null;
+    @NonNull String required = "";
+    static @NonNull String global = "";
+    @NonNull String maybeInit = maybe();
+    @Nullable String optional;
+    String unspecified;
+    @NonNull String[] elements;
+    String @NonNull [] outer;
+    static @Nullable String maybe() { return null; }
+    static String unknown() { return null; }
+    FieldContracts(@Nullable String p) { required = p; }
+    void write(FieldContracts holder, @Nullable String p) {
+        required = null;
+        this.required = p;
+        holder.required = (String)null;
+        holder.required = maybe();
+        FieldContracts.global = null;
+        if (p != null) holder.required = p;
+        holder.required = unknown();
+        required = "";
+        optional = null;
+        unspecified = null;
+        elements = null;
+        outer = null; // outer array contracts left out of narrow first pass
+        elements[0] = null; // element contracts also unchanged
+        required += p;
+    }
+}
+"#,
+        );
+        assert_eq!(
+            diags,
+            [
+                "null",
+                "maybe()",
+                "p",
+                "null",
+                "p",
+                "(String)null",
+                "maybe()",
+                "null"
+            ]
+            .map(|text| (DiagnosticCode::NullabilityViolation, text.to_string())),
+            "{diags:?}"
+        );
+    }
+
+    #[test]
     fn record_component_annotations_reach_the_generated_members() {
         for annotation in [
             "jakarta.annotation.Nullable",
