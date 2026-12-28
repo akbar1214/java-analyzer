@@ -38,9 +38,12 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   `Outer.this` is accepted as an already constructed enclosing instance. Unqualified creation
   of a resolved non-static member class declared by the class under construction or one of
   its supertypes is diagnosed, including anonymous creations with a resolved base-class
-  type and direct constructor arguments at older language levels. Implicit captures through
-  local classes, anonymous creations with a synthetic or unresolved inferred type, or
-  creations inside nested class bodies are not yet reported.
+  type and direct constructor arguments at older language levels. Within a single resolved
+  anonymous class body in an explicit constructor argument, the same check distinguishes
+  captures from creations that can use the anonymous instance itself. Implicit captures through
+  local classes, anonymous creations with a synthetic or unresolved inferred type, and more
+  complex nested/static class contexts remain unchecked, as do nested-body creations in
+  pre-invocation statements.
 - **Nullness** tracks locals, parameters and `@Nullable` fields of `this` within a method; other
   fields and `@Nullable` calls use a heuristic. Scope defaults are not inherited by overrides,
   cover only parameters and return values. For library classes, the checker reads defaults from

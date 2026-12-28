@@ -8340,6 +8340,17 @@ fn constructor_prologue(
     }
     // 显式调用的实参也在序言里：`super(f)` 读字段同样非法，`super((f = 1))` 可以赋值
     if let Some(args) = args {
+        if has_new_expr {
+            check_nested_prologue_inner_creations(
+                db,
+                sema,
+                file,
+                class,
+                result,
+                out,
+                args.syntax(),
+            );
+        }
         if flexible {
             walk_prologue(
                 db,
@@ -8380,41 +8391,124 @@ fn check_prologue_inner_creation(
     out: &mut Vec<Diagnostic>,
     node: &SyntaxNode,
 ) {
-    let Some(new) = ast::NewExpr::cast(node.clone()) else {
+    let Some(outer) = prologue_required_outer(db, result, node) else {
         return;
     };
-    if new.qualifier().is_some() {
-        return;
+    // Use class identity, independent of inferred type arguments or same-named
+    // class-file copies. The enclosing-instance rule is about the class itself.
+    if is_subclass_of(db, class, outer) {
+        report_prologue_inner_creation(node, out);
     }
-    let Some(args) = new.arg_list() else {
-        return;
-    };
+}
+
+fn report_prologue_inner_creation(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+    if let Some(ty) = ast::NewExpr::cast(node.clone()).and_then(|new| new.ty()) {
+        report_prologue_reference(ty.syntax().text_range(), "this", out);
+    }
+}
+
+/// Only a resolved non-static member type requires a particular enclosing
+/// class. Keep local classes, qualified construction and uncertain syntax out.
+fn prologue_required_outer(
+    db: &dyn Db,
+    result: &InferenceResult,
+    node: &SyntaxNode,
+) -> Option<ClassId> {
+    let new = ast::NewExpr::cast(node.clone())?;
+    if new.qualifier().is_some() {
+        return None;
+    }
+    let args = new.arg_list()?;
     if !args
         .syntax()
         .children_with_tokens()
         .any(|n| n.kind() == SyntaxKind::R_PAREN)
     {
-        return;
+        return None;
     }
     let Some(Ty::Class(inner, _)) = result.type_of(node.text_range()) else {
-        return;
+        return None;
     };
-    let Some(data) = class_header(db, *inner) else {
-        return;
-    };
+    let data = class_header(db, *inner)?;
     if data.flags.is_static() || data.flags.contains(Modifiers::LOCAL_CLASS) {
-        return;
+        return None;
     }
-    let Some(outer) = hir::outer_class(db, *inner) else {
-        return;
-    };
-    // Use class identity, independent of inferred type arguments or same-named
-    // class-file copies. The enclosing-instance rule is about the class itself.
-    if !is_subclass_of(db, class, outer) {
-        return;
-    }
-    if let Some(ty) = new.ty() {
-        report_prologue_reference(ty.syntax().text_range(), "this", out);
+    hir::outer_class(db, *inner)
+}
+
+/// Check a single lexical anonymous class between the creation and the
+/// explicit constructor invocation. A nested instance of the required outer class
+/// (including a subclass) supplies its own enclosing instance and is legal.
+/// More complicated lexical nests or static boundaries remain conservative.
+fn check_nested_prologue_inner_creations(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    class: ClassId,
+    result: &InferenceResult,
+    out: &mut Vec<Diagnostic>,
+    root: &SyntaxNode,
+) {
+    for node in root
+        .descendants()
+        .filter(|n| n.kind() == SyntaxKind::NEW_EXPR)
+    {
+        let Some(outer) = prologue_required_outer(db, result, &node) else {
+            continue;
+        };
+        if !is_subclass_of(db, class, outer) {
+            continue;
+        }
+        let mut anonymous = None;
+        let mut uncertain = false;
+        for ancestor in node.ancestors().skip(1).take_while(|n| n != root) {
+            match ancestor.kind() {
+                SyntaxKind::METHOD_DECL | SyntaxKind::FIELD_DECL
+                    if has_static_modifier(&ancestor) =>
+                {
+                    uncertain = true;
+                    break;
+                }
+                SyntaxKind::INITIALIZER_BLOCK if is_static_initializer(&ancestor) => {
+                    uncertain = true;
+                    break;
+                }
+                SyntaxKind::CONSTRUCTOR_DECL | SyntaxKind::ENUM_CONSTANT => {
+                    uncertain = true;
+                    break;
+                }
+                SyntaxKind::CLASS_BODY => {
+                    let Some(creation) = ancestor
+                        .parent()
+                        .filter(|p| p.kind() == SyntaxKind::NEW_EXPR)
+                    else {
+                        uncertain = true;
+                        break;
+                    };
+                    if anonymous.is_some()
+                        || prologue_required_outer(db, result, &creation)
+                            .is_some_and(|required| is_subclass_of(db, class, required))
+                    {
+                        uncertain = true;
+                        break;
+                    }
+                    anonymous = sema.anonymous_class_of_body(file, &ancestor);
+                    if anonymous.is_none() {
+                        uncertain = true;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(receiver) = anonymous.filter(|_| !uncertain) {
+            if hierarchy_is_resolved(db, receiver)
+                && !is_subclass_of(db, receiver, outer)
+                && !lombok_involved(db, receiver)
+            {
+                report_prologue_inner_creation(&node, out);
+            }
+        }
     }
 }
 
