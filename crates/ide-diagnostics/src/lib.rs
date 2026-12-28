@@ -14501,6 +14501,42 @@ class Outer {
         assert_eq!(found, ["this"], "{diags:?}");
     }
 
+    #[test]
+    fn constructor_prologue_implicit_inner_instantiation() {
+        let diags = check(
+            r#"
+class Base { Base(Object x) {} }
+
+class Main extends Base {
+    class Inner {}
+    static class Nested {}
+    Main() { super(new Inner()); }
+    Main(int x) { this(new Inner()); }
+    Main(Object x) { super(x); }
+    Main(long x) { Object o = new Inner(); super(o); }
+    Main(Main other) { super(other.new Inner()); }
+    Main(boolean x) { super(new Nested()); }
+    Main(double x) { super((java.util.function.Supplier<Inner>) () -> new Inner()); }
+    Main(char x) { super(new Object() { class Own {} Object o = new Own(); }); }
+    Main(byte x) { super(null); Object o = new Inner(); }
+}
+
+class Outer {
+    class Other {}
+    class Child extends Base {
+        Child() { super(new Other()); }
+    }
+}
+"#,
+        );
+        let found: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::ConstructorPrologue)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(found, ["Inner", "Inner", "Inner", "Inner"], "{diags:?}");
+    }
+
     /// #458：序言里的赋值参与 blank final 的重复赋值分析（`this(...)` 之后算可能已赋值）。
     #[test]
     fn blank_final_assignments_in_constructor_prologue() {
