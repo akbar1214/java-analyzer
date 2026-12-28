@@ -11216,6 +11216,130 @@ public class Handles {
         );
     }
 
+    /// A single-static import is outside every class body. It must name at
+    /// least one accessible static member; a subclass declared later in the
+    /// compilation unit cannot grant protected or private access to the import.
+    #[test]
+    fn static_imports_require_accessible_members_in_import_context() {
+        let mut fixture = String::from(
+            r#"
+//- /api/Base.java
+package api;
+public class Base {
+    public static int pubF;
+    protected static int protF;
+    static int pkgF;
+    private static int privF;
+    public static void pubM() {}
+    protected static void protM() {}
+    static void pkgM() {}
+    private static void privM() {}
+    public static class PubT {}
+    protected static class ProtT {}
+    static class PkgT {}
+    private static class PrivT {}
+    private static int mixed;
+    public static void mixed() {}
+    public static int mixed2;
+    private static void mixed2() {}
+    public static void overload(int x) {}
+    private static void overload(String x) {}
+}
+//- /api/SameSub.java
+package api;
+public class SameSub extends Base {}
+//- /outside/Sub.java
+package outside;
+public class Sub extends api.Base {}
+//- /api/ReturnSub.java
+package api;
+public class ReturnSub extends outside.Sub {}
+//- /api/I.java
+package api;
+public interface I { int shared=1; class Shared {} static void onlyInterface() {} }
+//- /api/J.java
+package api;
+public interface J { int shared=2; class Shared {} }
+//- /api/Mix.java
+package api;
+public class Mix implements I,J {}
+//- /api/Hidden.java
+package api;
+class Hidden { public static int inherited; public static void inheritedM() {} public static class InheritedT {} }
+//- /api/PublicFacade.java
+package api;
+public class PublicFacade extends Hidden {}
+//- /api/Hides.java
+package api;
+public class Hides extends Base { private static int pubF; }
+"#,
+        );
+        let mut expected = FxHashSet::default();
+        let mut n = 0;
+        for (package, qualifier, members, valid) in [
+            (
+                "api",
+                "api.Base",
+                &[
+                    "pubF", "pubM", "PubT", "protF", "protM", "ProtT", "pkgF", "pkgM", "PkgT",
+                ][..],
+                true,
+            ),
+            ("api", "api.Base", &["privF", "privM", "PrivT"][..], false),
+            (
+                "client",
+                "api.Base",
+                &[
+                    "protF", "protM", "ProtT", "pkgF", "pkgM", "PkgT", "privF", "privM", "PrivT",
+                ][..],
+                false,
+            ),
+            (
+                "client",
+                "api.Base",
+                &["pubF", "pubM", "PubT", "mixed", "mixed2", "overload", "*"][..],
+                true,
+            ),
+            ("api", "api.SameSub", &["pkgF", "pkgM", "PkgT"][..], true),
+            ("api", "outside.Sub", &["protF", "protM", "ProtT"][..], true),
+            ("api", "outside.Sub", &["pkgF", "pkgM", "PkgT"][..], false),
+            ("api", "api.ReturnSub", &["pkgF", "pkgM", "PkgT"][..], false),
+            ("client", "api.Mix", &["shared", "Shared"][..], true),
+            ("client", "api.Mix", &["onlyInterface"][..], false),
+            ("client", "api.I", &["onlyInterface"][..], true),
+            (
+                "client",
+                "api.PublicFacade",
+                &["inherited", "inheritedM", "InheritedT"][..],
+                true,
+            ),
+            ("client", "api.Hides", &["pubF"][..], false),
+        ] {
+            for member in members {
+                let name = format!("Use{n}");
+                let path = format!("/{package}/{name}.java");
+                fixture.push_str(&format!("//- {path}\npackage {package};\nimport static {qualifier}.{member};\nclass {name} {{}}\n"));
+                if !valid {
+                    expected.insert(path);
+                }
+                n += 1;
+            }
+        }
+        fixture.push_str("//- /client/Subclass.java\npackage client;\nimport static api.Base.protF;\nclass Subclass extends api.Base {}\n//- /api/SelfImport.java\npackage api;\nimport static api.SelfImport.hidden;\nclass SelfImport { private static int hidden; }\n");
+        expected.insert("/client/Subclass.java".to_owned());
+        expected.insert("/api/SelfImport.java".to_owned());
+        let errors = errors_in_all_files(&fixture);
+        let actual: FxHashSet<_> = errors.iter().map(|(path, _, _)| path.clone()).collect();
+        assert_eq!(actual, expected, "{errors:#?}");
+        assert!(
+            errors.iter().all(|(_, code, _)| matches!(
+                code,
+                DiagnosticCode::UnresolvedImport | DiagnosticCode::InaccessibleMember
+            )),
+            "{errors:#?}"
+        );
+    }
+
     /// Without an accessible overload the resolution still lands on the inaccessible
     /// static-imported method, and the access check must keep reporting it.
     #[test]
