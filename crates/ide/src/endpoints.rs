@@ -1977,6 +1977,127 @@ class Other implements Runnable { public void run() {} }
             .any(|(r, c)| r == route && c.as_deref() == Some(class))
     }
 
+    #[test]
+    fn same_simple_name_contract_and_base_routes_use_exact_java_identity() {
+        let fx = test_fixture::fixture(
+            r#"
+//- /a/Shared.java
+package a;
+@RequestMapping("/identity/a") public interface Shared { @GetMapping("/value") String value(); }
+//- /b/Shared.java
+package b;
+@RequestMapping("/identity/b") public interface Shared { @GetMapping("/value") String value(); }
+//- /plain/Shared.java
+package plain;
+public interface Shared { String value(); }
+//- /c/AlphaController.java
+package c;
+import a.Shared;
+@RestController public class AlphaController implements Shared { public String value() { return "a"; } }
+//- /c/BetaController.java
+package c;
+import b.Shared;
+@RestController public class BetaController implements Shared { public String value() { return "b"; } }
+//- /c/PlainController.java
+package c;
+import plain.Shared;
+@RestController public class PlainController implements Shared { public String value() { return "plain"; } }
+//- /c/AlphaClient.java
+package c;
+import a.Shared;
+@FeignClient("alpha-service") public interface AlphaClient extends Shared {}
+//- /c/BetaClient.java
+package c;
+@FeignClient("beta-service") public interface BetaClient extends b.Shared {}
+//- /a/Base.java
+package a;
+public abstract class Base { @GetMapping("/a-base") public String base() { return "a"; } }
+//- /b/Base.java
+package b;
+public abstract class Base { @GetMapping("/b-base") public String base() { return "b"; } }
+//- /c/AlphaChild.java
+package c;
+import a.Base;
+@RestController @RequestMapping("/identity/child-a") public class AlphaChild extends Base {}
+//- /c/BetaChild.java
+package c;
+import b.Base;
+@RestController @RequestMapping("/identity/child-b") public class BetaChild extends Base {}
+//- /c/Base.java
+package c;
+@RestController @RequestMapping("/identity/same-name") public class Base extends a.Base {}
+//- /c/Holder.java
+package c;
+class Holder { void m() { @RestController class Local implements a.Shared { public String value() { return "a"; } } } }
+"#,
+        );
+        let found = routes(&fx);
+        for (route, class) in [
+            ("GET /identity/a/value", "AlphaController"),
+            ("GET /identity/b/value", "BetaController"),
+            ("GET /identity/child-a/a-base", "AlphaChild"),
+            ("GET /identity/child-b/b-base", "BetaChild"),
+            ("GET /identity/same-name/a-base", "Base"),
+            ("GET /identity/a/value", "Local"),
+        ] {
+            assert!(
+                has_route(&found, route, class),
+                "missing {route} {class}: {found:?}"
+            );
+        }
+        assert_eq!(found.len(), 6, "{found:?}");
+        let all = super::workspace_endpoints(&fx.db);
+        let clients: Vec<_> = all.iter().filter(|e| e.is_client()).collect();
+        assert_eq!(clients.len(), 2, "{clients:?}");
+        assert!(clients.iter().any(|e| e.route() == "GET /identity/a/value"
+            && e.file_id == fx.file_by_path("/a/Shared.java").file_id
+            && e.class_name.as_deref() == Some("AlphaClient")));
+        assert!(clients.iter().any(|e| e.route() == "GET /identity/b/value"
+            && e.file_id == fx.file_by_path("/b/Shared.java").file_id
+            && e.class_name.as_deref() == Some("BetaClient")));
+    }
+
+    #[test]
+    fn incomplete_contract_fallback_is_unique_and_never_overrides_qualified_imports() {
+        let fx = test_fixture::fixture(
+            r#"
+//- /legacy/Unique.java
+package legacy;
+@RequestMapping("/legacy") public interface Unique { @GetMapping("/value") String value(); }
+//- /a/Duplicate.java
+package a;
+@RequestMapping("/a") public interface Duplicate { @GetMapping("/value") String value(); }
+//- /b/Duplicate.java
+package b;
+public interface Duplicate { String value(); }
+//- /partial/UniqueController.java
+package partial;
+@RestController class UniqueController implements Unique { public String value(){ return ""; } }
+//- /partial/Ambiguous.java
+package partial;
+@RestController class Ambiguous implements Duplicate { public String value(){ return ""; } }
+//- /partial/MissingImport.java
+package partial;
+import absent.Unique;
+@RestController class MissingImport implements Unique { public String value(){ return ""; } }
+//- /partial/MissingQualified.java
+package partial;
+@RestController class MissingQualified implements absent.Unique { public String value(){ return ""; } }
+"#,
+        );
+        let found = routes(&fx);
+        // Preserve the existing useful heuristic only if the incomplete
+        // unqualified reference has exactly one source declaration.
+        assert_eq!(
+            found,
+            vec![(
+                "GET /legacy/value".to_owned(),
+                Some("UniqueController".to_owned())
+            )],
+            "{found:?}"
+        );
+    }
+
     /// #182：抽象基类上的处理方法，用具体子类的类级前缀，端点在基类的方法声明上。
     /// 基类自己的那条仍然保留。
     #[test]
