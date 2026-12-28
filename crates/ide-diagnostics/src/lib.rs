@@ -3998,6 +3998,116 @@ public interface Itf {
         assert_eq!(inaccessible_imports, ["other.api.Nx"], "{imported:?}");
     }
 
+    #[test]
+    fn module_method_reference_targets() {
+        let text = r#"
+//- /app/module-info.java
+module m.app { requires m.core; }
+//- /app/app/Main.java
+package app;
+import core.api.Api;
+class Main {
+    static int inc(int x) { return x + 1; }
+    int dec(int x) { return x - 1; }
+    void f(Api api) {
+        api.hidden(Main::inc);
+        api.hidden(this::dec);
+        api.supply(StringBuilder::new);
+        api.list(Main::inc);
+        api.generic(String::length);
+        api.unread(Main::inc);
+        api.hidden(x -> x + 1);
+        api.exposed(Main::inc);
+        api.qualified(Main::inc);
+        Runnable runnable = System.out::println;
+    }
+    void written(core.internal.Fn forbidden, Api api) {
+        api.hidden(Main::inc);
+    }
+}
+//- /core/module-info.java
+module m.core {
+    requires m.other;
+    exports core.api;
+    exports core.qualified to m.app;
+}
+//- /core/core/api/Api.java
+package core.api;
+public class Api {
+    public void hidden(core.internal.Fn f) {}
+    public void supply(core.internal.Make f) {}
+    public void list(core.internal.Fn... f) {}
+    public void generic(core.internal.Gen<String> f) {}
+    public void unread(other.api.Fn f) {}
+    public void exposed(Fn f) {}
+    public void qualified(core.qualified.Fn f) {}
+}
+//- /core/core/api/Fn.java
+package core.api; public interface Fn { int f(int x); }
+//- /core/core/internal/Fn.java
+package core.internal; public interface Fn { int f(int x); }
+//- /core/core/internal/Make.java
+package core.internal; public interface Make { StringBuilder create(); }
+//- /core/core/internal/Gen.java
+package core.internal; public interface Gen<T> { int f(T s); }
+//- /core/core/qualified/Fn.java
+package core.qualified; public interface Fn { int f(int x); }
+//- /other/module-info.java
+module m.other { exports other.api; }
+//- /other/other/api/Fn.java
+package other.api; public interface Fn { int f(int x); }
+"#;
+        let roots = [
+            ("/app/module-info.java", 0),
+            ("/app/app/Main.java", 0),
+            ("/core/module-info.java", 1),
+            ("/core/core/api/Api.java", 1),
+            ("/core/core/api/Fn.java", 1),
+            ("/core/core/internal/Fn.java", 1),
+            ("/core/core/internal/Make.java", 1),
+            ("/core/core/internal/Gen.java", 1),
+            ("/core/core/qualified/Fn.java", 1),
+            ("/other/module-info.java", 2),
+            ("/other/other/api/Fn.java", 2),
+        ];
+        let checked = |text| {
+            check_path_in_modules(
+                text,
+                &roots,
+                &[(0, 1), (0, 2), (1, 2)],
+                "/app/app/Main.java",
+            )
+            .into_iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InaccessibleMember)
+            .map(|(_, text)| text)
+            .collect::<Vec<_>>()
+        };
+        // The written target type is already diagnosed; do not duplicate it at the reference.
+        assert_eq!(
+            checked(text),
+            [
+                "Main::inc",
+                "this::dec",
+                "StringBuilder::new",
+                "Main::inc",
+                "String::length",
+                "Main::inc",
+                "x -> x + 1",
+                "core.internal.Fn",
+            ]
+        );
+        // Unknown requires or accessible targets should not add speculative reports.
+        let unresolved = text.replace("requires m.core;", "requires m.core; requires m.missing;");
+        assert!(checked(&unresolved).is_empty());
+        let visible = text
+            .replace("requires m.core;", "requires m.core; requires m.other;")
+            .replace(
+                "exports core.api;",
+                "exports core.api; exports core.internal;",
+            );
+        assert!(checked(&visible).is_empty());
+    }
+
     /// 可读且导出的包、java.base、本模块里的类型不报；import 行的检查保持不变。
     #[test]
     fn module_visibility_accepted_forms() {
