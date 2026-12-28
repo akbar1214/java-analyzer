@@ -220,6 +220,13 @@ fn is_suppressed_at(root: &SyntaxNode, range: TextRange, code: DiagnosticCode) -
             None => return false,
         },
     };
+    // Record varargs warnings already resolved their owner annotations
+    // (including the compact constructor). Keep generic annotation-name
+    // suppression unchanged for every other existing diagnostic.
+    let record_varargs = code == DiagnosticCode::Unchecked
+        && start
+            .ancestors()
+            .any(|node| crate::unchecked::record_varargs_warning_site(&node, range));
     for node in start.ancestors() {
         // javac attributes a non-reifiable varargs declaration warning to
         // the enclosing method/constructor; a parameter-local @SuppressWarnings
@@ -232,7 +239,10 @@ fn is_suppressed_at(root: &SyntaxNode, range: TextRange, code: DiagnosticCode) -
                         .name()
                         .is_some_and(|name| name.syntax().text_range() == range)
             });
-        if !varargs_declaration && annotation_keys(&node).iter().any(|k| accepts(code, k)) {
+        if !record_varargs
+            && !varargs_declaration
+            && annotation_keys(&node).iter().any(|k| accepts(code, k))
+        {
             return true;
         }
         if takes_noinspection(&node) && noinspection_keys(&node).iter().any(|k| accepts(code, k)) {

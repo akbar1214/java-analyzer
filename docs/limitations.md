@@ -9,8 +9,10 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   `unchecked` warnings skip most `var` declarations (except ordinary locals with a reliable
   explicitly typed construction or cast initializer), diamonds, inferred generic calls, lambda parameters and
   generic array creation. Non-reifiable varargs are checked in explicit method and constructor
-  parameter lists when the element type is resolved; implicit and compact record constructors are
-  not checked. Module visibility is checked for imports (including
+  parameter lists and in implicit or compact record constructors when the element type is resolved.
+  For record constructors, the warning is withheld when a same-arity explicit constructor's
+  signature cannot be reliably distinguished from the canonical constructor. Module visibility is
+  checked for imports (including
   `import module`) and type references (including resolved single-interface targets of lambdas
   and method references) in main sources of modules with a `module-info.java`, not against
   automatic-module packages. A required automatic module known as a compile dependency
