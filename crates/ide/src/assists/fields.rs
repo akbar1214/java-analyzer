@@ -110,7 +110,11 @@ pub(super) fn inline_constant(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             _ => false,
         }
     });
-    if !stable {
+    // A final field need not be a JLS constant variable. Re-evaluating
+    // its initializer can create a new boxed/string object, change class
+    // initialization, or observe a later value of another final field.
+    // Do not conflate an unknown constant with a proven nonconstant.
+    if !stable || hir::field_certainly_not_constant(db, field) {
         return;
     }
     // 初值里的简单名在使用处不能被同名的局部变量、形参遮蔽
