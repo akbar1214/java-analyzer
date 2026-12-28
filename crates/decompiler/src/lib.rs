@@ -137,6 +137,7 @@ pub(crate) fn decompile_body(cx: &mut MethodCx<'_>) -> Result<MethodAst, Fail> {
     };
     let synthetic: Vec<VarId> = params.iter().take(cx.synthetic_params).copied().collect();
     if translated.crossed_ctor_receiver {
+        transform::fold_ctor_pattern_receivers(&mut body, cx.vars);
         transform::fold_ctor_argument_aliases(&mut body, cx.vars);
     }
     transform::run(&mut body, cx, &synthetic)?;
