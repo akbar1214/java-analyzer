@@ -37,9 +37,24 @@ class SeparateOuter {
         Current() { super(new Other() {}); }
     }
 }
+class GenericBase<T> {
+    GenericBase(Object o) {}
+    class Inner<U> {}
+}
+class GenericChild extends GenericBase<String> {
+    GenericChild() { super(new /*@generic_anonymous*/Inner<Integer>() {}); }
+    GenericChild(int x) { super(new /*@generic*/Inner<Integer>()); }
+    GenericChild(GenericBase<String> other) { super(other.new Inner<Integer>() {}); }
+}
+class Hides extends GenericBase<String> {
+    static class Inner<U> {}
+    Hides() { super(new Inner<Integer>()); }
+}
 //? diag constructor-prologue direct
 //? diag constructor-prologue type_qualified
 //? diag constructor-prologue anonymous_inherited
 //? diag constructor-prologue anonymous_own
 //? diag constructor-prologue closest
+//? diag constructor-prologue generic_anonymous
+//? diag constructor-prologue generic
 //? diag exact

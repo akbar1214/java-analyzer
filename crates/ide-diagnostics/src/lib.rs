@@ -14617,6 +14617,19 @@ class SeparateOuter {
         Current() { super(new Other() {}); }
     }
 }
+class GenericBase<T> {
+    GenericBase(Object o) {}
+    class Inner<U> {}
+}
+class GenericChild extends GenericBase<String> {
+    GenericChild() { super(new Inner<Integer>() {}); }
+    GenericChild(int x) { super(new Inner<Integer>()); }
+    GenericChild(GenericBase<String> other) { super(other.new Inner<Integer>() {}); }
+}
+class Hides extends GenericBase<String> {
+    static class Inner<U> {}
+    Hides() { super(new Inner<Integer>()); }
+}
 "#;
         let diags = check_fixture(test_fixture::fixture_with_level(source, 21));
         let found: Vec<&str> = diags
@@ -14631,7 +14644,9 @@ class SeparateOuter {
                 "Parent.Inherited",
                 "Inherited",
                 "Own",
-                "Inherited"
+                "Inherited",
+                "Inner<Integer>",
+                "Inner<Integer>"
             ],
             "{diags:?}"
         );
