@@ -7,12 +7,12 @@ use ide_db::TextEdit;
 use ide_diagnostics::DiagnosticCode;
 use syntax::{
     ast::{self, AstNode},
-    TextRange, TextSize,
+    TextSize,
 };
 
 use super::{Assist, AssistCtx, AssistKind};
 use crate::{
-    move_class::valid_package,
+    move_class::{move_to_package_checked, valid_package},
     move_refactoring::{package_dir, package_rename},
     rename::SourceChange,
 };
@@ -64,23 +64,6 @@ pub(super) fn fix_package_mismatch(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     }
     let expected = directory_package(&relative);
 
-    let edit = if expected.is_empty() {
-        // 移到默认包：删掉声明和它后面的空行
-        let end = usize::from(package.syntax().text_range().end());
-        let blank = ctx.text[end..].len() - ctx.text[end..].trim_start().len();
-        TextEdit::replace(
-            TextRange::new(
-                package.syntax().text_range().start(),
-                TextSize::from((end + blank) as u32),
-            ),
-            String::new(),
-        )
-    } else {
-        let Some(name) = package.name() else {
-            return;
-        };
-        TextEdit::replace(name.syntax().text_range(), expected.clone())
-    };
     let label = if expected.is_empty() {
         base_db::trs!("删除包声明", "Remove package declaration").to_owned()
     } else {
@@ -89,9 +72,51 @@ pub(super) fn fix_package_mismatch(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             "Change package to `{expected}`"
         )
     };
-    out.push(ctx.assist("change_package", label, AssistKind::QuickFix, vec![edit]));
+    if let Some(change) = checked_package_change(ctx, &cu, &expected) {
+        out.push(Assist {
+            id: "change_package",
+            label,
+            kind: AssistKind::QuickFix,
+            change,
+        });
+    }
 
+    // Moving the file does not change Java package membership. Keep this alternative
+    // even if the declaration change fails the checked package-move preflight.
     move_file_to_package(ctx, &cu, out);
+}
+
+/// Change package membership, without moving the physical file, using the same
+/// import/reference rewrite and access checks as the Move dialog.
+fn checked_package_change(
+    ctx: &AssistCtx<'_>,
+    cu: &ast::CompilationUnit,
+    expected: &str,
+) -> Option<SourceChange> {
+    let prefix = expected.replace('.', "/");
+    let collision = cu.type_decls().filter_map(|decl| decl.name()).any(|name| {
+        let binary = if prefix.is_empty() {
+            name.text().to_string()
+        } else {
+            format!("{prefix}/{}", name.text())
+        };
+        hir::lookup_class_from(ctx.db, Some(ctx.file), &binary).is_some()
+    });
+    if collision {
+        return None;
+    }
+    let change = move_to_package_checked(ctx.db, ctx.file_id, expected).ok()?;
+    // A shared daemon may see references in other windows. A partial rename would
+    // leave them broken; withhold the action instead of exposing their edits.
+    if change.edits.is_empty()
+        || change
+            .edits
+            .iter()
+            .any(|(file_id, _)| !ctx.window.has_file(ctx.db, *file_id))
+    {
+        return None;
+    }
+    Some(change)
 }
 
 /// 把文件移到包声明对应的目录：`WorkspaceEdit` 里的 `RenameFile`。

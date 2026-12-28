@@ -95,10 +95,13 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   constructors, method references to the method, and a parameter name that hides or is hidden by
   a symbol of the body. The class has no `equals`, `hashCode` or `toString`; the record has the
   generated ones.
-- **Package-mismatch quick fixes** change the package declaration without updating imports or
-  references in other files; the file-move action moves the file instead, so the package (and its
-  references) stay unchanged. The move is offered only when the client supports `RenameFile`
-  resource operations and the target directory has no file of the same name.
+- **Package-mismatch quick fixes** for an existing package declaration use the checked Move
+  refactoring's import and reference rewrites, with the same restrictions. The declaration change
+  is not offered when the destination type name conflicts or the edits would span files outside
+  the requesting window. The separate add-package assist for files without a package declaration
+  does not update references. The file-move action keeps the package (and its references) unchanged;
+  it is offered only when the client supports `RenameFile` resource operations and the target
+  directory has no file of the same name.
 - **Spring**: only beans defined in workspace sources are seen (so a missing bean is never
   reported); `@Profile` / `@Conditional…`, custom qualifiers and XML / programmatic beans are
   ignored. YAML without anchors or flow syntax; keys below `List<Pojo>` / `Map<String, Pojo>` are
