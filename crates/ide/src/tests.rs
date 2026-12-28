@@ -4371,6 +4371,27 @@ fn assist_inline_variable_rejects_changed_state_and_shadowed_names() {
 }
 
 #[test]
+fn assist_inline_constant_rejects_known_nonconstant_fields() {
+    for source in [
+        "class Main {\n    static final Integer VA$0LUE = 1000;\n    boolean f() { Object a = VALUE; Object b = VALUE; return a == b; }\n}\n",
+        "class Main {\n    static final Object VA$0LUE = \"x\";\n    int f() { return pick(VALUE); }\n    int pick(Object x) { return 1; }\n    int pick(String x) { return 2; }\n}\n",
+        "class Main {\n    static class Holder {\n        static { System.out.print(\"init\"); }\n        static final String VA$0LUE = null;\n    }\n    String f() { return Holder.VALUE; }\n}\n",
+        "class Main {\n    static final int VA$0LUE = Main.LATER;\n    static final int LATER = init();\n    static int init() { return 7; }\n    int f() { return VALUE; }\n}\n",
+        "class Main {\n    static final Object KEY = \"x\";\n    static final String VA$0LUE = \"\" + KEY;\n    boolean f() { return VALUE == VALUE; }\n}\n",
+    ] {
+        let fx = fixture(source);
+        assert!(assist(&fx, "inline_constant").is_none(), "{source}");
+    }
+    for source in [
+        "class Main {\n    static final double VA$0LUE = 1.0;\n    static final double SECOND = VALUE;\n}\n",
+        "class Main {\n    static final String VA$0LUE = \"x\" + \"y\";\n    String f() { return VALUE; }\n}\n",
+        "class Main {\n    static final int BASE = 10;\n    static final int VA$0LUE = BASE * 2;\n    int f() { return VALUE; }\n}\n",
+    ] {
+        assert!(assist(&fixture(source), "inline_constant").is_some(), "{source}");
+    }
+}
+
+#[test]
 fn assist_inline_constant_requires_an_unchanging_initializer() {
     for source in [
         // 初值读的是可变的静态字段
