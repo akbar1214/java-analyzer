@@ -7,7 +7,7 @@ use ide_db::TextEdit;
 use ide_diagnostics::DiagnosticCode;
 use syntax::{
     ast::{self, AstNode},
-    TextRange, TextSize,
+    SyntaxKind, TextRange, TextSize,
 };
 
 use super::{Assist, AssistCtx, AssistKind};
@@ -166,19 +166,10 @@ pub(super) fn add_package_declaration(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>
     if package.is_empty() || !valid_package(&package) {
         return;
     }
-    // 只在文件头部提供：包声明要写在第一个声明之前（许可证注释之后）
-    let offset = cu
-        .syntax()
-        .children_with_tokens()
-        .find(|element| !element.kind().is_trivia())
-        .map_or_else(
-            // 只有空白和注释：放在文件开头，在 BOM 之后
-            || match cu.syntax().text().char_at(0.into()) {
-                Some(bom @ '\u{feff}') => TextSize::of(bom),
-                _ => TextSize::from(0),
-            },
-            |element| element.text_range().start(),
-        );
+    // Insert before the first declaration (or its attached documentation), after
+    // ordinary license comments and a BOM. A class node's range can include
+    // those leading trivia, so its raw start offset is not sufficient here.
+    let offset = package_insert_offset(&cu);
     if ctx.range.start() > offset {
         return;
     }
@@ -204,6 +195,44 @@ pub(super) fn add_package_declaration(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>
             kind: AssistKind::QuickFix,
             change,
         });
+    }
+}
+
+fn package_insert_offset(cu: &ast::CompilationUnit) -> TextSize {
+    let mut doc = None;
+    let mut markdown = false;
+    for token in cu
+        .syntax()
+        .descendants_with_tokens()
+        .filter_map(|it| it.into_token())
+    {
+        match token.kind() {
+            SyntaxKind::DOC_COMMENT => {
+                doc = Some(token.text_range().start());
+                markdown = false;
+            }
+            SyntaxKind::LINE_COMMENT
+                if token
+                    .text()
+                    .strip_prefix("///")
+                    .is_some_and(|rest| !rest.starts_with('/')) =>
+            {
+                if !markdown {
+                    doc = Some(token.text_range().start());
+                }
+                markdown = true;
+            }
+            SyntaxKind::WHITESPACE => {
+                markdown &= token.text().matches('\n').count() < 2;
+            }
+            kind if kind.is_trivia() => markdown = false,
+            _ => return doc.unwrap_or(token.text_range().start()),
+        }
+    }
+    // Keep the empty/comment-only file behavior, including its leading BOM.
+    match cu.syntax().text().char_at(0.into()) {
+        Some(bom @ '\u{feff}') => TextSize::of(bom),
+        _ => TextSize::from(0),
     }
 }
 
