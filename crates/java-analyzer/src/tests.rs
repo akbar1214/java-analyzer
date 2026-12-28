@@ -8691,6 +8691,7 @@ fn moving_sole_type_deletes_saved_source_only_with_safe_client_capabilities() {
     for (disk, opened, resource_delete, failure_handling, expect_delete) in [
         (clean, clean, true, Some("abort"), true),
         (clean, clean, true, Some("transactional"), true),
+        (clean, clean, true, Some("textOnlyTransactional"), true),
         (clean, clean, false, Some("abort"), false),
         (clean, clean, true, None, false),
         (clean, clean, true, Some("undo"), false),
@@ -8726,6 +8727,14 @@ fn moving_sole_type_deletes_saved_source_only_with_safe_client_capabilities() {
                 "package c;\nclass User { a.Source value; }\n",
             ),
         ]);
+        // A macOS temporary path can be accessed through a symlink.
+        // Test the positive case using the actual non-aliased directory.
+        #[cfg(unix)]
+        let project = {
+            let mut project = project;
+            project.root = project.root.canonicalize().unwrap();
+            project
+        };
         let resource_ops = if resource_delete {
             json!(["create", "rename", "delete"])
         } else {
@@ -8784,6 +8793,41 @@ fn moving_sole_type_deletes_saved_source_only_with_safe_client_capabilities() {
         );
         client.shutdown();
     }
+}
+
+#[test]
+fn moving_closed_source_retains_the_file_even_with_delete_capability() {
+    let project = TempProject::new(&[
+        ("src/a/Source.java", "package a;\npublic class Source {}\n"),
+        ("src/b/Target.java", "package b;\npublic class Target {}\n"),
+    ]);
+    let mut client = Client::start(
+        &project.root,
+        json!({
+            "workspace": { "workspaceEdit": { "documentChanges": true, "resourceOperations": ["delete"], "failureHandling": "abort" } }
+        }),
+    );
+    client.open(
+        &project.url("src/b/Target.java"),
+        "package b;\npublic class Target {}\n",
+    );
+    let source = project.url("src/a/Source.java");
+    let result = client.request_raw(
+        "java-analyzer/move",
+        json!({
+            "textDocument": { "uri": source }, "position": { "line": 1, "character": 14 },
+            "kind": "type", "destination": { "kind": "class", "id": "b.Target", "name": "" },
+        }),
+    );
+    assert_eq!(result["problems"], json!([]), "{result}");
+    assert!(!result["edit"].is_null(), "{result}");
+    assert!(
+        result["edit"]["documentChanges"]
+            .as_array()
+            .is_none_or(|ops| ops.iter().all(|op| op["kind"] != "delete")),
+        "{result}"
+    );
+    client.shutdown();
 }
 
 #[test]
