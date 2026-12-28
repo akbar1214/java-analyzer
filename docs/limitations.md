@@ -177,8 +177,11 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   for jars in a Maven repository or the Gradle cache — parameters show as `arg0`, `arg1`, … and the
   class opens as a decompiled stub; about 0.4% of JDK method bodies cannot be decompiled.
   Branching constructor arguments can be recovered when their evaluation order fits a single
-  initial `this(...)` or `super(...)` call. Pre-constructor local updates or complex control flow
-  that cannot be represented safely still fall back to a stub.
+  initial `this(...)` or `super(...)` call. A single-use pattern binding on a reference
+  parameter can also be reconstructed as an explicit cast when its only use is a zero-argument
+  instance-method receiver in the matching branch. More complex bindings, effectful scrutinees,
+  pre-constructor local updates or control flow that cannot be represented safely still fall
+  back to a stub.
 - **Debugger**: does not build the project; evaluation does not support lambdas or anonymous classes,
   assigns only to variables declared in the same code fragment, invokes methods only on threads
   stopped by a breakpoint, step or exception, and aborts calls and code fragments after 5 seconds
