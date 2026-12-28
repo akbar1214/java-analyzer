@@ -2248,13 +2248,16 @@ class Holder { void m() { @RestController class Local implements a.Shared { publ
             ("GET /identity/child-b/b-base", "BetaChild"),
             ("GET /identity/same-name/a-base", "Base"),
             ("GET /identity/a/value", "Local"),
+            // Preserve pre-existing direct declaration discovery on abstract bases.
+            ("GET /a-base", "Base"),
+            ("GET /b-base", "Base"),
         ] {
             assert!(
                 has_route(&found, route, class),
                 "missing {route} {class}: {found:?}"
             );
         }
-        assert_eq!(found.len(), 6, "{found:?}");
+        assert_eq!(found.len(), 8, "{found:?}");
         let all = super::workspace_endpoints(&fx.db);
         let clients: Vec<_> = all.iter().filter(|e| e.is_client()).collect();
         assert_eq!(clients.len(), 2, "{clients:?}");
