@@ -180,8 +180,12 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   assigns only to variables declared in the same code fragment, invokes methods only on threads
   stopped by a breakpoint, step or exception, and aborts calls and code fragments after 5 seconds
   (a call stuck in native code or in an empty loop may not be abortable). Hot swap is triggered manually and, as in the JVM, cannot add or
-  remove methods and fields. Collections show their fields rather than a logical view; function
-  and data breakpoints are not supported. JDWP does not say which event a suspension belongs to:
+  remove methods and fields. Collections and maps normally expand into logical elements/entries;
+  hover shows raw fields, and expansion falls back to fields when the logical view cannot be obtained.
+  Function breakpoints accept a fully qualified binary class and declared method name (e.g.
+  `pkg.Outer$Inner.run`, or `pkg.Outer$Inner.run(int, java.lang.String[])` to select an overload);
+  native, abstract, and synthetic methods are not supported. Data breakpoints are not supported.
+  JDWP does not say which event a suspension belongs to:
   an exception event queued while a `continue` cancels its suspension is attributed by comparing
   the thread's top frame with the event location; when that location cannot be compared (native
   method, redefined class) the adapter may still stop at a later exception's location.

@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 use crate::{
     breakpoints::{ExceptionBreakpoint, SourceBreakpoints},
     decompiled::{outermost, Decompiled},
+    function_breakpoints::FunctionBreakpoints,
     hotswap::ClassFiles,
     jdwp::{
         self, event_kind, signature_to_type_name, simple_name, suspend_policy, Connection, Event,
@@ -224,6 +225,7 @@ pub struct Session {
     pub(crate) columns_start_at1: bool,
     pub(crate) sources: SourceLocator,
     pub(crate) breakpoints: BTreeMap<PathBuf, SourceBreakpoints>,
+    pub(crate) function_breakpoints: FunctionBreakpoints,
     pub(crate) next_breakpoint_id: i64,
     pub(crate) exception_filters: (bool, bool),
     pub(crate) exception_request: Option<i32>,
@@ -287,6 +289,7 @@ impl Session {
             columns_start_at1: true,
             sources: SourceLocator::default(),
             breakpoints: BTreeMap::new(),
+            function_breakpoints: FunctionBreakpoints::default(),
             next_breakpoint_id: 0,
             exception_filters: (false, false),
             exception_request: None,
@@ -390,6 +393,7 @@ impl Session {
             "attach" => self.attach(args),
             "configurationDone" => self.configuration_done(),
             "setBreakpoints" => self.set_breakpoints(args),
+            "setFunctionBreakpoints" => self.set_function_breakpoints(args),
             "setExceptionBreakpoints" => self.set_exception_breakpoints(args),
             "threads" => self.threads(),
             "stackTrace" => self.stack_trace(args),
@@ -444,6 +448,7 @@ impl Session {
         Ok(json!({
             "supportsConfigurationDoneRequest": true,
             "supportsConditionalBreakpoints": true,
+            "supportsFunctionBreakpoints": true,
             "supportsHitConditionalBreakpoints": true,
             "supportsLogPoints": true,
             "supportsEvaluateForHovers": true,
@@ -742,6 +747,7 @@ impl Session {
         for path in sources {
             self.install_source(&path);
         }
+        self.install_function_breakpoints(true);
         self.apply_exception_requests()?;
         Ok(())
     }
@@ -835,6 +841,7 @@ impl Session {
         for source in self.breakpoints.values_mut() {
             source.reset();
         }
+        self.function_breakpoints.reset();
         self.exception_request = None;
         for bp in &mut self.exception_breakpoints {
             bp.reset();
@@ -876,6 +883,16 @@ impl Session {
         let merge = |stop: &mut Option<Stop>, new: Stop| {
             if stop.as_ref().is_none_or(|s| new.priority() > s.priority()) {
                 *stop = Some(new);
+            } else if let Some(current) = stop.as_mut().filter(|current| {
+                current.reason == "breakpoint"
+                    && new.reason == "breakpoint"
+                    && current.thread == new.thread
+            }) {
+                for id in new.hit_breakpoints {
+                    if !current.hit_breakpoints.contains(&id) {
+                        current.hit_breakpoints.push(id);
+                    }
+                }
             }
         };
         for event in &set.events {
@@ -924,14 +941,19 @@ impl Session {
                     class, signature, ..
                 } => {
                     vm.remember_signature(*class, signature);
-                    self.on_class_prepare(*class, &signature_to_type_name(signature));
+                    let name = signature_to_type_name(signature);
+                    self.on_class_prepare(*class, &name);
+                    self.on_function_class_prepare(*class, &name);
                 }
                 Event::Breakpoint {
                     request,
                     thread,
                     location,
                 } => {
-                    if let Some(hit) = self.on_breakpoint(*request, *thread, location) {
+                    if let Some(hit) = self
+                        .on_breakpoint(*request, *thread, location)
+                        .or_else(|| self.on_function_breakpoint(*request, *thread))
+                    {
                         merge(
                             &mut stop,
                             Stop {
