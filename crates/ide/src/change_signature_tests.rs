@@ -1054,3 +1054,25 @@ fn dialog_checked_throws_additions_skip_unrelated_overloads() {
     };
     assert!(dialog_edit(&fx, &mut request).is_ok());
 }
+
+#[test]
+fn dialog_redundant_base_exception_can_still_widen_the_overriding_contract() {
+    let fx = fixture(
+        r#"
+class Main {
+    void tar$0get() throws Exception {}
+    static class Sub extends Main { @Override void target() {} }
+    static void caller() { new Sub().target(); }
+}
+"#,
+    );
+    let mut request = crate::ChangeSignatureRequest {
+        is_constructor: false,
+        modifier: "".into(),
+        return_type: "void".into(),
+        method_name: "target".into(),
+        parameters: Vec::new(),
+        exceptions: vec!["Exception".into(), "java.io.IOException".into()],
+    };
+    assert!(dialog_edit(&fx, &mut request).is_err());
+}
