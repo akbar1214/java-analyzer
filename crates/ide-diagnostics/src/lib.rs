@@ -14505,7 +14505,7 @@ class Outer {
     fn constructor_prologue_implicit_inner_instantiation() {
         let diags = check(
             r#"
-class Base { Base(Object x) {} }
+class Base { Base(Object x) {} class ParentInner {} }
 
 class Main extends Base {
     class Inner {}
@@ -14520,6 +14520,8 @@ class Main extends Base {
     Main(char x) { super(new Object() { class Own {} Object o = new Own(); }); }
     Main(byte x) { super(null); Object o = new Inner(); }
     Main(short x) { class Inner {} Object o = new Inner(); super(o); }
+    Main(float x) { Object o = new ParentInner(); super(o); }
+    Main(String x) { Object o = new ParentInner() {}; super(o); }
 }
 
 class Outer {
@@ -14535,7 +14537,18 @@ class Outer {
             .filter(|(code, _)| *code == DiagnosticCode::ConstructorPrologue)
             .map(|(_, text)| text.as_str())
             .collect();
-        assert_eq!(found, ["Inner", "Inner", "Inner", "Inner"], "{diags:?}");
+        assert_eq!(
+            found,
+            [
+                "Inner",
+                "Inner",
+                "Inner",
+                "Inner",
+                "ParentInner",
+                "ParentInner"
+            ],
+            "{diags:?}"
+        );
     }
 
     #[test]
