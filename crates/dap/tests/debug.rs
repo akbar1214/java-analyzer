@@ -810,6 +810,11 @@ public class Coll {
     assert_eq!(after_id(&rows[1].1, "Coll$Computed"), "\"computed\":42");
     let raw = client.variables(rows[0].2);
     assert_eq!(value_of(&raw, "key").1, "\"raw-broken\"");
+    let response = client.response(
+        "setVariable",
+        json!({"variablesReference":rows[0].2, "name":"key", "value":"changed"}),
+    );
+    assert_eq!(response["success"], json!(false), "{response}");
     assert_eq!(client.evaluate(frame, "reads"), "7");
 
     for name in ["virtual", "wrapped"] {
