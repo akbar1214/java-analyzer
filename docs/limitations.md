@@ -70,8 +70,10 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   keep its own file name. The dialog reports uses it cannot rewrite as warnings.
   - Moving a type into another class writes its references fully qualified, leaves an unused
     import and the emptied source file (no `DeleteFile`).
-  - Moving a file to another package does not check its own uses of package-private members or
-    types of the old package.
+  - Checked package moves refuse resolved old-package accesses that would lose package-private
+    or protected access, including incoming references. Protected members remain usable through
+    valid subclass receivers, static access and permitted superclass/anonymous construction;
+    unresolved references are not a proof that every remaining access is safe.
   - A file that only uses a static import gets an unused import after a move.
   - `Builder::finish` drops overlapping edits silently.
   - An instance-method move leaves call sites it cannot rewrite (a receiver with side effects, a
