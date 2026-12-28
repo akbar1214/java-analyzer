@@ -838,19 +838,6 @@ impl Session {
     }
 
     fn eval_field_access(&mut self, cx: &mut Cx, access: &ast::FieldAccess) -> anyhow::Result<Val> {
-        if let Some(ast::Expr::SuperExpr(receiver)) = access.receiver() {
-            // Super field reads are lexical, unlike ordinary debugger
-            // field access which may fall back to the runtime class.
-            anyhow::ensure!(
-                receiver.qualifier().is_none(),
-                trs!(
-                    "不支持限定的 super 字段访问",
-                    "Qualified super field access is not supported"
-                )
-            );
-            let name = access.name_ref().context(incomplete())?.text();
-            return self.read_super_field(cx, &name);
-        }
         match self.field_access(cx, access, false)? {
             Access::Place(place) => self.read_place(cx, &place),
             Access::Val(val) => Ok(val),
@@ -860,8 +847,8 @@ impl Session {
     /// Resolve an unqualified super field strictly in the lexical
     /// superclass chain. Interface candidates require a full Java member
     /// lookup and can conflict with inherited class members; do not guess.
-    /// Keep this on the read path rather than enabling super-field writes.
-    fn read_super_field(&self, cx: &Cx, name: &str) -> anyhow::Result<Val> {
+    /// Return the same lexical place for reads and explicit logpoint writes.
+    fn super_field_place(&self, cx: &Cx, name: &str) -> anyhow::Result<Place> {
         let vm = &cx.vm;
         let this = vm
             .this_object(cx.frame.thread, cx.frame.frame)?
@@ -913,7 +900,11 @@ impl Session {
                 }
                 // The instance already exists. Reading the field through
                 // JDWP needs no method call or extra class initialization.
-                return field_value(vm, class, field.clone(), this);
+                return Ok(Place::Field {
+                    declaring: class,
+                    field: field.clone(),
+                    object: this,
+                });
             }
             // Before continuing to a more distant class, prove that no
             // nearer interface can contribute a competing field.
@@ -946,6 +937,40 @@ impl Session {
     ) -> anyhow::Result<Access> {
         let name = access.name_ref().context(incomplete())?.text();
         let receiver_expr = operand(access.receiver())?;
+        if let ast::Expr::SuperExpr(receiver) = &receiver_expr {
+            // Never fall back to the receiver's runtime class for super.
+            anyhow::ensure!(
+                receiver.qualifier().is_none(),
+                trs!(
+                    "不支持限定的 super 字段访问",
+                    "Qualified super field access is not supported"
+                )
+            );
+            let place = self.super_field_place(cx, &name)?;
+            if defer_null_check {
+                let Place::Field {
+                    declaring, field, ..
+                } = &place
+                else {
+                    unreachable!("super lookup always returns a field");
+                };
+                // Erasure is sufficient for reading a field value but not
+                // for proving assignment compatibility to e.g. Base<T>.value.
+                // Query generic metadata only for new reference writes, not
+                // the existing hot read path. Final fields are rejected by
+                // assign_in_program before evaluating their RHS.
+                if !field.is_final() && !is_primitive_signature(&field.signature) {
+                    anyhow::ensure!(
+                        !cx.vm.field_has_generic_signature(*declaring, field.id)?,
+                        trs!(
+                            "不支持给泛型 super 字段赋值",
+                            "Generic super field assignment is not supported"
+                        )
+                    );
+                }
+            }
+            return Ok(Access::Place(place));
+        }
         let receiver = self.eval(cx, &receiver_expr)?;
         let vm = cx.vm.clone();
         match receiver {

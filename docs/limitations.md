@@ -267,8 +267,10 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
 - **Debugger**: does not build the project; evaluation does not support lambdas or anonymous classes.
   Lexical unqualified superclass field reads are supported for accessible class fields; qualified
   `super` field access, private superclass fields and interface field lookup through `super` remain
-  unsupported. Direct superclass field writes are not supported. Code fragments support partially
-  sized arrays but assign only to their own declared variables (not array elements or fields).
+  unsupported. Simple assignments to unqualified accessible non-generic superclass fields are
+  supported in logpoint expressions; qualified, generic, compound and increment/decrement writes
+  remain unsupported. Code fragments support partially sized arrays but assign only to their own
+  declared variables (not array elements or fields).
   Qualified `Interface.super.method(...)` can invoke an unambiguous public default from a
   resolved direct superinterface without virtual dispatch; qualified enclosing-class
   `Outer.super`, private interface-super methods, and uncertain inherited or overloaded
