@@ -1,27 +1,27 @@
-//- /org/springframework/stereotype/Component.java lib:spring
+//- /org/springframework/stereotype/Component.java
 package org.springframework.stereotype;
 public @interface Component { String value() default ""; }
-//- /org/springframework/stereotype/Service.java lib:spring
+//- /org/springframework/stereotype/Service.java
 package org.springframework.stereotype;
 @Component
 public @interface Service { String value() default ""; }
-//- /org/springframework/stereotype/Controller.java lib:spring
+//- /org/springframework/stereotype/Controller.java
 package org.springframework.stereotype;
 @Component
 public @interface Controller { String value() default ""; }
-//- /org/springframework/context/annotation/Configuration.java lib:spring
+//- /org/springframework/context/annotation/Configuration.java
 package org.springframework.context.annotation;
 public @interface Configuration { String value() default ""; }
-//- /org/springframework/context/annotation/Bean.java lib:spring
+//- /org/springframework/context/annotation/Bean.java
 package org.springframework.context.annotation;
 public @interface Bean { String[] value() default {}; String[] name() default {}; }
-//- /org/springframework/context/annotation/Primary.java lib:spring
+//- /org/springframework/context/annotation/Primary.java
 package org.springframework.context.annotation;
 public @interface Primary {}
-//- /org/springframework/beans/factory/annotation/Autowired.java lib:spring
+//- /org/springframework/beans/factory/annotation/Autowired.java
 package org.springframework.beans.factory.annotation;
 public @interface Autowired { boolean required() default true; }
-//- /org/springframework/beans/factory/annotation/Qualifier.java lib:spring
+//- /org/springframework/beans/factory/annotation/Qualifier.java
 package org.springframework.beans.factory.annotation;
 public @interface Qualifier { String value() default ""; }
 //- /q/Fast.java
