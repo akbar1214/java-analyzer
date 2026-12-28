@@ -1204,6 +1204,64 @@ public class Target {
 }
 
 #[test]
+fn move_type_rewrites_nested_generic_references_without_overlapping_edits() {
+    let fx = fixture(
+        r#"
+//- /a/Outer.java
+package a;
+public class Outer<T> {}
+//- /b/Target.java
+package b;
+public class Target {}
+//- /c/Use.java
+package c;
+public class Use { a.Outer<a.Outer<String>> value; }
+"#,
+    );
+    let (change, warnings) = crate::move_refactoring::move_edit(
+        &fx.db,
+        at_in(&fx, "/a/Outer.java", "class Outer"),
+        &choice("class", "b.Target"),
+        crate::MoveKind::Type,
+    )
+    .unwrap();
+    assert!(warnings.is_empty());
+    let applied = apply(&fx, &change);
+    let use_text = text(&applied, "/c/Use.java");
+    assert!(use_text.contains("Outer<Outer<String>>"), "{use_text}");
+    assert!(!use_text.contains("a.Outer"), "{use_text}");
+}
+
+#[test]
+fn move_with_conflicting_qualified_recursive_reference_is_refused() {
+    let fx = fixture(
+        r#"
+//- /a/Outer.java
+package a;
+public class Outer {
+    public static int fact(int n) { return n == 0 ? 1 : Outer.fact(n - 1); }
+}
+//- /b/Target.java
+package b;
+public class Target {}
+//- /c/Use.java
+package c;
+public class Use { int value = a.Outer.fact(3); }
+"#,
+    );
+    let result = crate::move_refactoring::move_edit(
+        &fx.db,
+        at_in(&fx, "/a/Outer.java", "fact(int"),
+        &choice("class", "b.Target"),
+        crate::MoveKind::StaticMember,
+    );
+    assert!(
+        result.is_err(),
+        "Move must not return a partial edit: {result:?}"
+    );
+}
+
+#[test]
 fn nested_type_moved_to_a_new_file_imports_the_new_top_level_name() {
     let fx = fixture(
         r#"

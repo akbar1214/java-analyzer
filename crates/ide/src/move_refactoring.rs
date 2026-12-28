@@ -86,7 +86,7 @@ impl Builder {
         self.edits.push((file.file_id(db), edit));
     }
 
-    fn finish(mut self) -> SourceChange {
+    fn finish(mut self) -> Result<SourceChange, Vec<String>> {
         let mut seen = FxHashSet::default();
         self.edits
             .retain(|(file_id, edit)| seen.insert((*file_id, edit.range, edit.new_text.clone())));
@@ -111,7 +111,76 @@ impl Builder {
         let mut change = crate::assists::group_edits(self.edits);
         change.file_creates = self.creates;
         change.file_renames = self.renames;
-        change
+        Ok(change)
+    }
+}
+
+#[cfg(test)]
+mod builder_tests {
+    use super::*;
+
+    fn edit(start: u32, end: u32, text: &str) -> TextEdit {
+        TextEdit::replace(
+            TextRange::new(TextSize::from(start), TextSize::from(end)),
+            text,
+        )
+    }
+
+    #[test]
+    fn builder_rejects_conflicting_move_edits_atomically() {
+        let file = crate::FileId(0);
+        for (first, second) in [
+            (edit(2, 8, "outer"), edit(4, 6, "inner")),
+            (edit(2, 6, "a"), edit(4, 8, "b")),
+            (edit(2, 6, "a"), edit(2, 6, "b")),
+            (edit(2, 8, "a"), edit(4, 4, "insert")),
+        ] {
+            let builder = Builder {
+                edits: vec![(file, first), (file, second)],
+                creates: vec![(file, "Other.java".into(), "class Other {}".into())],
+                renames: vec![(file, "Moved.java".into())],
+            };
+            assert!(builder.finish().is_err());
+        }
+    }
+
+    #[test]
+    fn builder_keeps_boundary_inserts_deduplicates_and_preserves_operation_order() {
+        let file = crate::FileId(0);
+        let other = crate::FileId(1);
+        let builder = Builder {
+            edits: vec![
+                (file, edit(2, 6, "replacement")),
+                (file, edit(2, 2, "first")),
+                (file, edit(2, 2, "second")),
+                (file, edit(2, 2, "first")), // duplicate from another reference
+                (file, edit(6, 6, "suffix")),
+                (file, edit(6, 6, "suffix")),
+                (file, edit(6, 8, "adjacent")),
+                (other, edit(2, 6, "separate")),
+            ],
+            creates: vec![(file, "Other.java".into(), "class Other {}".into())],
+            renames: vec![(other, "Moved.java".into())],
+        };
+        let change = builder.finish().unwrap();
+        assert_eq!(
+            change.edits,
+            vec![
+                (
+                    file,
+                    vec![
+                        edit(2, 6, "firstsecondreplacement"),
+                        edit(6, 8, "suffixadjacent")
+                    ]
+                ),
+                (other, vec![edit(2, 6, "separate")]),
+            ]
+        );
+        assert_eq!(
+            change.file_creates,
+            vec![(file, "Other.java".to_owned(), "class Other {}".to_owned())]
+        );
+        assert_eq!(change.file_renames, vec![(other, "Moved.java".to_owned())]);
     }
 }
 
@@ -1925,7 +1994,7 @@ fn static_member_edit(
         &mut builder,
         &mut warnings,
     );
-    Ok((builder.finish(), warnings))
+    Ok((builder.finish()?, warnings))
 }
 
 trait SourceInterface {
@@ -2444,7 +2513,7 @@ fn type_to_class_edit(
         &mut builder,
         &mut warnings,
     );
-    Ok((builder.finish(), warnings))
+    Ok((builder.finish()?, warnings))
 }
 
 fn check_outer_instance_refs(
@@ -2822,7 +2891,7 @@ fn type_to_new_file_edit(
         &mut builder,
         &mut warnings,
     );
-    Ok((builder.finish(), warnings))
+    Ok((builder.finish()?, warnings))
 }
 
 // ---------------------------------------------------------------------------
@@ -4189,7 +4258,7 @@ fn instance_method_edit(
             ));
         }
     }
-    Ok((builder.finish(), warnings))
+    Ok((builder.finish()?, warnings))
 }
 
 fn paren_inner(list: &SyntaxNode) -> Option<TextRange> {
