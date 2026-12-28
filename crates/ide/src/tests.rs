@@ -4264,19 +4264,42 @@ fn assist_inline_variable() {
 
 #[test]
 fn assist_inline_variable_preserves_static_type_and_target_typing() {
+    for (source, expected) in [
+        ("class Main { String pick(Object o) { return \"Object\"; } String pick(String s) { return \"String\"; } String f() { Object v$0 = \"x\"; return pick(v); } }", "pick((Object) \"x\")"),
+        ("class Main { int pick(long x) { return 1; } int pick(int x) { return 2; } int f() { long v$0 = 1; return pick(v); } }", "pick((long) 1)"),
+        ("class Main { int pick(byte x) { return 1; } int pick(int x) { return 2; } int f() { byte v$0 = 1; return pick(v); } }", "pick((byte) 1)"),
+        ("class Main { int pick(double x) { return 1; } int pick(float x) { return 2; } int f() { double v$0 = 1.0f; return pick(v); } }", "pick((double) 1.0f)"),
+        ("class Main { boolean f() { Integer v$0 = 1000; return v == Integer.valueOf(1000); } }", "(Integer) 1000"),
+        ("class Main { int pick(String x) { return 1; } int pick(Integer x) { return 2; } int f() { String v$0 = null; return pick(v); } }", "pick((String) null)"),
+        ("class Main { String f() { Object v$0 = 1; return v.getClass().getName(); } }", "((Object) 1).getClass()"),
+        ("class Main { int pick(Object x) { return 1; } int pick(Main x) { return 2; } int f() { Object v$0 = new Main(); return pick(v); } }", "pick((Object) new Main())"),
+        ("class Box<T> {} class Main { static <T> Box<T> make() { return null; } Box<String> f() { Box<String> v$0 = make(); return v; } }", "return make();"),
+        ("class Box<T> {} class Main { Box<String> f() { Box<String> v$0 = new Box<>(); return v; } }", "return new Box<>();"),
+        ("class Box<T> {} class Main { static <T> Box<T> make() { return null; } Box<String> f() { Box<String> v$0 = (make()); return (v); } }", "return ((make()));"),
+        ("class Box<T> {} class Main { static <T> Box<T> make() { return null; } Box<String> f() { Box<String> v$0 = make(); Box<String> other = v; return other; } }", "other = make();"),
+        ("class Box<T> {} class Main { Box<String> f() { Box<String> other; Box<String> v$0 = new Box<>(); other = v; return other; } }", "other = new Box<>();"),
+        ("class Main { Object f() { Object v$0 = \"x\"; return v; } }", "return \"x\";"),
+        ("class Main { long f() { long v$0 = 1; return v; } }", "return 1;"),
+        ("class Main { Integer f() { Integer v$0 = 1000; return v; } }", "return 1000;"),
+        ("class Main { int f(Integer n) { int v$0 = n; return v; } }", "return n;"),
+    ] {
+        let fx = fixture(source);
+        let text = assist(&fx, "inline_variable").unwrap_or_else(|| panic!("{source}"));
+        assert!(text.contains(expected), "{source}: {text}");
+    }
     for source in [
-        "class Main { String pick(Object o) { return \"Object\"; } String pick(String s) { return \"String\"; } String f() { Object v$0 = \"x\"; return pick(v); } }",
-        "class Main { int pick(long x) { return 1; } int pick(int x) { return 2; } int f() { long v$0 = 1; return pick(v); } }",
-        "class Main { int pick(byte x) { return 1; } int pick(int x) { return 2; } int f() { byte v$0 = 1; return pick(v); } }",
-        "class Main { int pick(double x) { return 1; } int pick(float x) { return 2; } int f() { double v$0 = 1.0f; return pick(v); } }",
-        "class Main { boolean f() { Integer v$0 = 1000; return v == Integer.valueOf(1000); } }",
-        "class Main { int pick(String x) { return 1; } int pick(Integer x) { return 2; } int f() { String v$0 = null; return pick(v); } }",
-        "class Main { String f() { Object v$0 = 1; return v.getClass().getName(); } }",
-        "class Main { int pick(Object x) { return 1; } int pick(Main x) { return 2; } int f() { Object v$0 = new Main(); return pick(v); } }",
         "class Box<T> {} class Main { static <T> Box<T> make() { return null; } Object f() { Box<String> v$0 = make(); return v; } }",
         "class Box<T> {} class Main { Object f() { Box<String> v$0 = new Box<>(); return v; } }",
         "class Box<T> {} class Main { Object f() { Box<String> v$0 = new Box< /* inferred */ >(); return v; } }",
         "class Box<T> {} class Main { static <T> Box<T> make() { return null; } Object f() { Box<String> v$0 = (make()); return v; } }",
+        "class Box<T> {} class Main { Object f() { Box<String> v$0 = new Box<>(); var other = v; return other; } }",
+        "class Main { boolean f() { Integer v$0 = 1000; return v == v; } }",
+        "class Main { void side() {} int f(Integer n) { int v$0 = n; side(); return v; } }",
+        "class Main { int f(Integer n, boolean flag) { int v$0 = n; return flag ? v : 0; } }",
+        "class Main { int side() { return 1; } int pick(int a, int b) { return a+b; } int f(Integer n) { int v$0 = n; return pick(side(), v); } }",
+        "class Main { int pick(Object x) { return 1; } int pick(String x) { return 2; } int f() { Object v$0 = \"x\"; { class Object {} return pick(v); } } }",
+        "class Main { boolean f() { String v$0 = \"a\"; return (v + \"b\") == \"ab\"; } }",
+        "class Main { int pick(int x) { return 1; } int pick(byte x) { return 2; } int f(boolean flag) { int v$0 = 1; return pick(flag ? v : (byte) 2); } }",
     ] {
         let fx = fixture(source);
         assert!(assist(&fx, "inline_variable").is_none(), "{source}");
@@ -4288,6 +4311,7 @@ fn assist_inline_variable_preserves_static_type_and_target_typing() {
         "class Main { int f() { int v$0 = 1 + 2; return v * v; } }",
         "class Box<T> {} class Main { Object f() { Box<String> v$0 = new Box<String>(); return v; } }",
         "class Box<T> {} class Main { static <T> Box<T> make() { return null; } Object f() { Box<String> v$0 = Main.<String>make(); return v; } }",
+        "class Main { boolean f() { final String v$0 = \"a\"; return (v + \"b\") == \"ab\"; } }",
     ] {
         let fx = fixture(source);
         assert!(assist(&fx, "inline_variable").is_some(), "{source}");
