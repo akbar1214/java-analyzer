@@ -213,7 +213,10 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   `super` field access, private superclass fields and interface field lookup through `super` remain
   unsupported. Direct superclass field writes are not supported. Code fragments support partially
   sized arrays but assign only to their own declared variables (not array elements or fields).
-  Evaluation invokes methods only on threads
+  Qualified `Interface.super.method(...)` can invoke an unambiguous public default from a
+  resolved direct superinterface without virtual dispatch; qualified enclosing-class
+  `Outer.super`, private interface-super methods, and uncertain inherited or overloaded
+  declarations are not supported. Evaluation invokes methods only on threads
   stopped by a breakpoint, step or exception, and aborts calls and code fragments after 5 seconds
   (a call stuck in native code or in an empty loop may not be abortable). Hot swap is triggered manually and, as in the JVM, cannot add or
   remove methods and fields. Collections and maps normally expand into logical elements or entries;

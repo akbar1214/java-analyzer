@@ -89,6 +89,7 @@ const ACC_BRIDGE: i32 = 0x0040;
 const ACC_VARARGS: i32 = 0x0080;
 const ACC_NATIVE: i32 = 0x0100;
 const ACC_INTERFACE: i32 = 0x0200;
+const ACC_ABSTRACT: i32 = 0x0400;
 const ACC_SYNTHETIC: i32 = 0x1000;
 /// JDWP 用高 4 位表示通过 `Synthetic` 属性标记的合成成员（早于 `ACC_SYNTHETIC` 的类文件）
 const MODBITS_SYNTHETIC: i32 = 0xF000_0000u32 as i32;
@@ -108,6 +109,10 @@ impl MethodInfo {
 
     pub fn is_static(&self) -> bool {
         self.modifiers & ACC_STATIC != 0
+    }
+
+    pub fn is_abstract(&self) -> bool {
+        self.modifiers & ACC_ABSTRACT != 0
     }
 
     /// 编译器为泛型擦除生成的桥接方法
