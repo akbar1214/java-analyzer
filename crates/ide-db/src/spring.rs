@@ -1651,6 +1651,113 @@ app:
     }
 
     #[test]
+    fn yaml_backward_scalar_aliases_match_spring_flattening_and_key_spans() {
+        // Actual Spring Boot 3.5 YamlPropertySourceLoader witness.
+        let text = r#"app:
+  value: &host 'alpha #, : beta'
+  copy: *host
+  numeric: &port 8080
+  port: *port
+  bool: &enabled YES
+  active: *enabled
+  nul: &empty null
+  copy-null: *empty
+  plain: &path http://example.com/a#b
+  copy-plain: *path # after
+  values:
+    - &item 'one, two'
+    - *item
+  redefined: &host next
+  copy-next: *host
+--- # next document
+app:
+  value: &host other
+  copy: *host
+"#;
+        let got = collect(text, true);
+        assert_eq!(
+            got.iter()
+                .map(|(k, v, _)| (k.as_str(), v.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("app.value", "alpha #, : beta"),
+                ("app.copy", "alpha #, : beta"),
+                ("app.numeric", "8080"),
+                ("app.port", "8080"),
+                ("app.bool", "true"),
+                ("app.active", "true"),
+                ("app.nul", ""),
+                ("app.copy-null", ""),
+                ("app.plain", "http://example.com/a#b"),
+                ("app.copy-plain", "http://example.com/a#b"),
+                ("app.values[0]", "one, two"),
+                ("app.values[1]", "one, two"),
+                ("app.redefined", "next"),
+                ("app.copy-next", "next"),
+                ("app.value", "other"),
+                ("app.copy", "other")
+            ]
+        );
+        assert_eq!(got[0].2, "value");
+        assert_eq!(got[1].2, "copy");
+        assert_eq!(got[10].2, "&item 'one, two'");
+        assert_eq!(got[11].2, "*item");
+        let offset = TextSize::from((text.find("copy: *host").unwrap() + 2) as u32);
+        assert_eq!(
+            config_key_at("application.yml", text, offset).unwrap().0,
+            "app.copy"
+        );
+    }
+
+    #[test]
+    fn yaml_scalar_aliases_do_not_guess_forward_complex_or_cross_document_targets() {
+        for text in [
+            "one: &a hi\n--- # next\ncopy: *a\n",
+            "one: &a hi\n... # end\n---\ncopy: *a\n",
+            "one: &a hi\nprobe: {nested: &a {field: x}}\ncopy: *a\n",
+            "one: &a hi\nprobe: &a [x,y]\ncopy: *a\n",
+            "one: &a hi\nprobe: &a\n  field: x\ncopy: *a\n",
+            "one: &a hi\nprobe: &a 0xff\ncopy: *a\n",
+            "one: &a hi\nprobe: {\n  nested: &a x\n}\ncopy: *a\n",
+            "copy: *a\none: &a hi\n",
+        ] {
+            let got = collect(text, true);
+            let copy = got.iter().find(|(key, _, _)| key == "copy").unwrap();
+            assert_eq!(copy.1, "*a", "{text}: {got:?}");
+        }
+        let text = "one: &a hi\nserver:\n  <<: *a\n  after: 1\ncopy: *a\n";
+        let got = collect(text, true);
+        assert_eq!(
+            got.iter().find(|(key, _, _)| key == "server.<<").unwrap().1,
+            "*a"
+        );
+        assert_eq!(
+            got.iter().find(|(key, _, _)| key == "copy").unwrap().1,
+            "hi"
+        );
+    }
+
+    #[test]
+    fn yaml_scalar_alias_cursor_does_not_replace_anchor_or_alias_tokens() {
+        for text in [
+            "probe: &name alpha",
+            "probe: *name",
+            "app:\n  list:\n    - &name alpha",
+            "app:\n  list:\n    - *name",
+        ] {
+            let at = TextSize::from((text.find("name").unwrap() + 2) as u32);
+            assert!(
+                config_cursor("application.yml", text, at).is_none(),
+                "{text}"
+            );
+        }
+        assert!(matches!(
+            config_cursor("application.yml", "probe: &name alpha", TextSize::from(2)),
+            Some(ConfigCursor::Key { .. })
+        ));
+    }
+
+    #[test]
     fn yaml_sequence_at_key_indent() {
         let text = "app:\n  servers:\n  - alpha\n  - beta\n  users:\n  - name: tom\n    role: admin\n  - name: bob\n  other: 1\n";
         let got = collect(text, true);
