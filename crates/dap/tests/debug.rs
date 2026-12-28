@@ -6108,6 +6108,166 @@ public class Main {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Compound writes in the explicit REPL are restricted to primitive
+/// frame locals and use Java promotion, narrowing, and evaluation order.
+#[test]
+fn repl_primitive_compound_assignments_follow_jvm_semantics() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("repl-primitive-compound");
+    let source = dir.join("src/demo/Main.java");
+    let text = r#"package demo;
+public class Main {
+    static String trace = "";
+    static int field = 3;
+    int own = 9;
+    static Main self = new Main();
+    static Main receiver(){ trace += "L"; return self; }
+    static int index(){ trace += "I"; return 0; }
+    static int rhs(){ trace += "R"; return 7; }
+    static int zero(){ trace += "Z"; return 0; }
+    static Integer absent(){ trace += "N"; return null; }
+    static int boom(){ trace += "B"; throw new IllegalStateException("boom"); }
+    static Boolean yes(){ trace += "Y"; return true; }
+    static void touch(){ trace += "T"; }
+    public static void main(String[] args) {
+        int i = Integer.MAX_VALUE; byte b = 127; short s = 32767; char c = 65535;
+        long l = 1; float f = 1; double d = 5; boolean flag = true; int n = 5;
+        String str = null; Integer boxed = 2, missing = null; Object broad = boxed;
+        int[] nums = {1};
+        System.out.println("stop"); // breakpoint
+        System.out.println(i+":"+b+":"+s+":"+(int)c+":"+l+":"+f+":"+d+":"+flag+":"+n+":"+trace+
+            ":"+str+":"+boxed+":"+field+":"+self.own+":"+nums[0]);
+    }
+}
+"#;
+    write(&source, text);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Main","projectRoot":dir,"classPaths":[out],"javaExec":java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source},"breakpoints":[{"line":line_of(text,"// breakpoint")}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, ..) = client.top_frame(thread);
+    let repl = |client: &mut Client, expression: &str| {
+        client.response(
+            "evaluate",
+            json!({"expression":expression,"frameId":frame,"context":"repl"}),
+        )
+    };
+    let ok = |client: &mut Client, expression: &str, expected: &str| {
+        let result = repl(client, expression);
+        assert_eq!(result["success"], json!(true), "{expression}: {result}");
+        assert_eq!(
+            result["body"]["result"],
+            json!(expected),
+            "{expression}: {result}"
+        );
+    };
+    let err = |client: &mut Client, expression: &str, expected: &str| {
+        let result = repl(client, expression);
+        assert_eq!(result["success"], json!(false), "{expression}: {result}");
+        assert!(
+            result["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(expected),
+            "{expression}: {result}"
+        );
+    };
+    for (expr, expected) in [
+        ("i += 1", "-2147483648"),
+        ("i >>>= 1;", "1073741824"),
+        ("((i ^= 0x40000000))", "0"),
+        ("b += 1", "-128"),
+        ("b *= 2.5", "-64"),
+        ("b += Double.POSITIVE_INFINITY", "-1"),
+        ("s += 1", "-32768"),
+        ("s >>= 1", "-16384"),
+        ("c += 66", "'A'"),
+        ("l <<= 65L", "2"),
+        ("l |= 8", "10"),
+        ("l -= 3", "7"),
+        ("f += 0.5D", "1.5"),
+        ("f *= 2", "3.0"),
+        ("d %= 2", "1.0"),
+        ("d += 1.25", "2.25"),
+        ("flag &= false", "false"),
+        ("flag |= true", "true"),
+        ("flag ^= yes()", "false"),
+    ] {
+        ok(&mut client, expr, expected);
+    }
+    let result = repl(&mut client, "f /= 0.0F");
+    assert_eq!(result["success"], json!(true), "{result}");
+    assert_eq!(client.evaluate(frame, "Float.isInfinite(f)"), "true");
+    assert_eq!(client.evaluate(frame, "trace"), "\"Y\"");
+    ok(&mut client, "trace = \"\"", "\"\"");
+    err(&mut client, "n /= zero()", "ArithmeticException");
+    assert_eq!(client.evaluate(frame, "n"), "5");
+    assert_eq!(client.evaluate(frame, "trace"), "\"Z\"");
+    err(&mut client, "n += absent()", "NullPointerException");
+    assert_eq!(client.evaluate(frame, "n"), "5");
+    assert_eq!(client.evaluate(frame, "trace"), "\"ZN\"");
+    err(&mut client, "n += missing", "NullPointerException");
+    err(&mut client, "n += boom()", "IllegalStateException");
+    assert_eq!(client.evaluate(frame, "n"), "5");
+    assert_eq!(client.evaluate(frame, "trace"), "\"ZNB\"");
+    ok(&mut client, "n += rhs()", "12");
+    ok(&mut client, "(n) += boxed", "14");
+    assert_eq!(client.evaluate(frame, "trace"), "\"ZNBR\"");
+
+    for expr in ["n += broad", "n += \"s\"", "flag += 1", "f &= 2"] {
+        let result = repl(&mut client, expr);
+        assert_eq!(result["success"], json!(false), "{expr}: {result}");
+    }
+    // Unsupported locations and nested writes must reject before invoking
+    // either the receiver or RHS. Existing fragment locals remain writable.
+    for expr in [
+        "str += rhs()",
+        "boxed += rhs()",
+        "field += rhs()",
+        "receiver().own += rhs()",
+        "nums[index()] += rhs()",
+        "n += (n = rhs())",
+        "n += ++n",
+        "touch(); n += rhs();",
+    ] {
+        let result = repl(&mut client, expr);
+        assert_eq!(result["success"], json!(false), "{expr}: {result}");
+        assert_eq!(client.evaluate(frame, "trace"), "\"ZNBR\"", "{expr}");
+        assert_eq!(client.evaluate(frame, "n"), "14");
+    }
+    for context in [Some("watch"), Some("hover"), Some("clipboard"), None] {
+        let mut args = json!({"expression":"n += rhs()", "frameId":frame});
+        if let Some(context) = context {
+            args["context"] = json!(context);
+        }
+        let result = client.response("evaluate", args);
+        assert_eq!(result["success"], json!(false), "{context:?}: {result}");
+        assert_eq!(client.evaluate(frame, "trace"), "\"ZNBR\"");
+    }
+    assert_eq!(client.evaluate(frame, "int a = 1; a += 2; a"), "3");
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_event("terminated");
+    assert!(
+        client
+            .output
+            .contains("0:-1:-16384:65:7:Infinity:2.25:false:14:ZNBR:null:2:3:9:1"),
+        "{}",
+        client.output
+    );
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 // Stacked validation only: the explicit REPL entry point must use the same
 // corrected passive/static assignment path as the existing logpoint writer.
 #[test]
