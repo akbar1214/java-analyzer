@@ -13578,6 +13578,63 @@ class AV2 { @An(new String()) void m() {} }
         );
     }
 
+    #[test]
+    fn unchecked_varargs_declarations() {
+        let diagnostics = check(
+            r#"
+import java.util.List;
+class Main<T> {
+    void m(List<String>... parameterized) {}
+    void n(T[]... array) {}
+    <U extends Number> Main(U... ctor) {}
+    void primitive(int... clean1) {}
+    void wildcard(List<?>... clean2) {}
+    @SafeVarargs private void safe(List<String>... clean3) {}
+    @SuppressWarnings("unchecked") void suppressed(T... clean4) {}
+    void parameter(@SuppressWarnings("unchecked") T... parameterAnnotation) {}
+    static <U> @SafeVarargs void safeLate(U... clean5) {}
+    static <U> @SuppressWarnings("unchecked") void suppressLate(U... clean6) {}
+    static final String KEY = "unchecked";
+    @SuppressWarnings(KEY) void uncertain(T... clean7) {}
+    @SuppressWarnings("varargs") void other(T... wrongKey) {}
+    class Inner {}
+    void outer(Main<String>.Inner... outerArgument) {}
+    void unboundedOuter(Main<?>.Inner... clean8) {}
+    void implicitOuter(Inner... enclosingArgument) {}
+    void unresolved(Missing... uncertainType) {}
+    record R<U>(U... header) {}
+}
+interface Generic {
+    <U> void m(U... abstractParam);
+}
+class Shadow {
+    @interface SafeVarargs {}
+    @SafeVarargs
+    static <U> void f(U... shadowed) {}
+}
+"#,
+        );
+        let warnings: Vec<_> = diagnostics
+            .into_iter()
+            .filter(|(code, _)| *code == DiagnosticCode::Unchecked)
+            .map(|(_, span)| span)
+            .collect();
+        assert_eq!(
+            warnings,
+            [
+                "parameterized",
+                "array",
+                "ctor",
+                "parameterAnnotation",
+                "wrongKey",
+                "outerArgument",
+                "enclosingArgument",
+                "abstractParam",
+                "shadowed",
+            ]
+        );
+    }
+
     /// #640：`@SafeVarargs` 只能用在变长参数的方法 / 构造器上，实例方法还要 final 或 private。
     #[test]
     fn safe_varargs_declarations() {
