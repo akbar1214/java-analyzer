@@ -165,6 +165,7 @@ fn same_stmts(a: &[Stmt], b: &[Stmt]) -> bool {
 fn strip_copies(
     block: &mut Vec<Stmt>,
     fin: &[Stmt],
+    vars: &Vars,
     at_end: bool,
     inner: u32,
     inner_labels: &mut Vec<LabelId>,
@@ -204,6 +205,30 @@ fn strip_copies(
                     {
                         end -= 1
                     }
+                    // javac can materialize a primitive/null return constant only
+                    // after releasing the monitor. Moving this synthetic stack
+                    // assignment inside the synchronized body cannot throw or
+                    // change any source-visible local.
+                    Stmt::Expr(Expr::Assign(lhs, rhs))
+                        if matches!(&block[i], Stmt::Return(_))
+                            && matches!(fin, [Stmt::MonitorExit(Expr::Var(lock))]
+                                if matches!(&**lhs, Expr::Var(v)
+                                    if v != lock && vars.get(*v).stack_temp))
+                            && matches!(
+                                &**rhs,
+                                Expr::Lit(
+                                    Lit::Int(_)
+                                        | Lit::Long(_)
+                                        | Lit::Float(_)
+                                        | Lit::Double(_)
+                                        | Lit::Bool(_)
+                                        | Lit::Char(_)
+                                        | Lit::Null
+                                )
+                            ) =>
+                    {
+                        end -= 1
+                    }
                     _ => return false,
                 }
             }
@@ -220,9 +245,9 @@ fn strip_copies(
                 if let Some(l) = label {
                     inner_labels.push(*l);
                 }
-                let mut ok = strip_copies(body, fin, false, inner + 1, inner_labels);
+                let mut ok = strip_copies(body, fin, vars, false, inner + 1, inner_labels);
                 if let LoopKind::For { init, .. } = kind {
-                    ok &= strip_copies(init, fin, false, inner, inner_labels);
+                    ok &= strip_copies(init, fin, vars, false, inner, inner_labels);
                 }
                 ok
             }
@@ -232,13 +257,15 @@ fn strip_copies(
                 }
                 let mut ok = true;
                 for c in cases.iter_mut() {
-                    ok &= strip_copies(&mut c.body, fin, false, inner + 1, inner_labels);
+                    ok &= strip_copies(&mut c.body, fin, vars, false, inner + 1, inner_labels);
                 }
                 ok
             }
             other => {
                 let mut ok = true;
-                other.blocks_mut(&mut |b| ok &= strip_copies(b, fin, false, inner, inner_labels));
+                other.blocks_mut(&mut |b| {
+                    ok &= strip_copies(b, fin, vars, false, inner, inner_labels)
+                });
                 ok
             }
         };
@@ -281,7 +308,7 @@ fn finally_handler(stmt: &Stmt) -> Option<Vec<Stmt>> {
 }
 
 /// 把 `b[i]` 处的 try 改写成 try-finally 或 synchronized。返回在 `i` 之前删掉的语句数。
-fn rewrite_try_at(b: &mut Vec<Stmt>, i: usize) -> Option<usize> {
+fn rewrite_try_at(b: &mut Vec<Stmt>, i: usize, vars: &Vars) -> Option<usize> {
     let fin = finally_handler(&b[i])?;
     let n = fin.len();
     let Stmt::Try { body, .. } = &b[i] else {
@@ -302,21 +329,21 @@ fn rewrite_try_at(b: &mut Vec<Stmt>, i: usize) -> Option<usize> {
         else {
             unreachable!()
         };
-        let mut ok = strip_copies(ib, &fin, true, 0, &mut Vec::new());
+        let mut ok = strip_copies(ib, &fin, vars, true, 0, &mut Vec::new());
         for c in ic.iter_mut() {
-            ok &= strip_copies(&mut c.body, &fin, true, 0, &mut Vec::new());
+            ok &= strip_copies(&mut c.body, &fin, vars, true, 0, &mut Vec::new());
         }
         ok
     } else {
         let mut attempt = body.clone();
-        if strip_copies(&mut attempt, &fin, true, 0, &mut Vec::new()) {
+        if strip_copies(&mut attempt, &fin, vars, true, 0, &mut Vec::new()) {
             body = attempt;
             true
         } else {
             // 正常落下的副本在 try 语句之后
             let mut attempt = body.clone();
             if !ends_with_jump(&attempt)
-                && strip_copies(&mut attempt, &fin, false, 0, &mut Vec::new())
+                && strip_copies(&mut attempt, &fin, vars, false, 0, &mut Vec::new())
                 && b.len() >= i + 1 + n
                 && same_stmts(&b[i + 1..i + 1 + n], &fin)
             {
@@ -332,7 +359,7 @@ fn rewrite_try_at(b: &mut Vec<Stmt>, i: usize) -> Option<usize> {
                 let mut attempt = body.clone();
                 let rest = attempt.split_off(k + n);
                 attempt.truncate(k);
-                if strip_copies(&mut attempt, &fin, false, 0, &mut Vec::new()) {
+                if strip_copies(&mut attempt, &fin, vars, false, 0, &mut Vec::new()) {
                     body = attempt;
                     tail = rest;
                     true
@@ -407,11 +434,11 @@ fn rewrite_try_at(b: &mut Vec<Stmt>, i: usize) -> Option<usize> {
     Some(0)
 }
 
-fn finally_and_sync(block: &mut Vec<Stmt>) {
+fn finally_and_sync(block: &mut Vec<Stmt>, vars: &Vars) {
     each_block_deep(block, &mut |b| {
         let mut i = 0;
         while i < b.len() {
-            match rewrite_try_at(b, i) {
+            match rewrite_try_at(b, i, vars) {
                 Some(removed) => i = i + 1 - removed,
                 None => i += 1,
             }
@@ -1979,7 +2006,7 @@ pub fn run(
     cx: &mut MethodCx<'_>,
     synthetic_params: &[VarId],
 ) -> Result<(), Fail> {
-    finally_and_sync(body);
+    finally_and_sync(body, cx.vars);
     for _ in 0..16 {
         let mut changed = ternaries(body, cx.vars);
         changed |= array_inits(body, cx.vars);

@@ -176,6 +176,8 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   out of `ct.sym` stay unresolved in JDK sources). Without a sources jar — downloaded on demand only
   for jars in a Maven repository or the Gradle cache — parameters show as `arg0`, `arg1`, … and the
   class opens as a decompiled stub; about 0.4% of JDK method bodies cannot be decompiled.
+  Synchronized returns with primitive or null literals stored in stack temporaries after
+  monitor exit can be recovered; unsupported monitor control-flow patterns still fall back.
 - **Debugger**: does not build the project; evaluation does not support lambdas or anonymous classes,
   assigns only to variables declared in the same code fragment, invokes methods only on threads
   stopped by a breakpoint, step or exception, and aborts calls and code fragments after 5 seconds
