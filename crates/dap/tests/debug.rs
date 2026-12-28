@@ -335,6 +335,281 @@ public class Main {
 "#;
 
 #[test]
+fn data_breakpoints_follow_selected_field_identity_and_access_type() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("data-breakpoints");
+    let source = dir.join("src/demo/Main.java");
+    write(
+        &source,
+        r#"package demo;
+public class Main {
+    static int global;
+    static class Base { int inherited; int shadow; }
+    static class Box extends Base {
+        int shadow;
+        void self() { inherited++; }
+        void changeOther(Box other) { other.inherited += 5; }
+        int peek() { return inherited; }
+    }
+    static void staticMutate(Box x) { x.inherited += 2; }
+    public static void main(String[] args) {
+        Box a = new Box(), b = new Box();
+        int[] arr = {1};
+        int marker = 0;
+        a.self(); b.self(); staticMutate(a); staticMutate(b);
+        a.changeOther(b); b.changeOther(a);
+        global++;
+        System.out.println(a.inherited + ":" + b.inherited + ":" + global);
+    }
+}
+"#,
+    );
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Main","projectRoot":dir,"classPaths":[out],"javaExec":java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source},"breakpoints":[{"line":15}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    assert_eq!(client.caps["supportsDataBreakpoints"], json!(true));
+    let scopes = client.request("scopes", json!({"frameId":frame}));
+    let locals_ref = scopes["scopes"][0]["variablesReference"].as_i64().unwrap();
+    let statics_ref = scopes["scopes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "Static")
+        .unwrap()["variablesReference"]
+        .as_i64()
+        .unwrap();
+    let locals = client.variables(locals_ref);
+    let a = value_of(&locals, "a").2;
+    let b = value_of(&locals, "b").2;
+    let array = value_of(&locals, "arr").2;
+    let info = |c: &mut Client, r: i64, name: &str| {
+        c.request(
+            "dataBreakpointInfo",
+            json!({"variablesReference":r,"name":name}),
+        )
+    };
+    let a_info = info(&mut client, a, "inherited");
+    let a_id = a_info["dataId"].as_str().unwrap().to_owned();
+    assert_eq!(a_info["canPersist"], json!(false));
+    let modes = a_info["accessTypes"].as_array().unwrap();
+    for mode in ["read", "write", "readWrite"] {
+        assert!(modes.contains(&json!(mode)), "{modes:?}");
+    }
+    let b_id = info(&mut client, b, "inherited")["dataId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(a_id, b_id);
+    let global_id = info(&mut client, statics_ref, "global")["dataId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for (reference, name) in [
+        (a, "shadow"),
+        (a, "missing"),
+        (array, "[0]"),
+        (locals_ref, "a"),
+        (9_999_999, "inherited"),
+    ] {
+        assert!(
+            info(&mut client, reference, name)["dataId"].is_null(),
+            "{name}"
+        );
+    }
+    assert!(client.request(
+        "dataBreakpointInfo",
+        json!({"frameId":frame,"name":"a.inherited"})
+    )["dataId"]
+        .is_null());
+    let set = client.request(
+        "setDataBreakpoints",
+        json!({"breakpoints":[
+            {"dataId":a_id,"accessType":"write","hitCondition":"2"},
+            {"dataId":a_id,"accessType":"write","condition":"false"},
+            {"dataId":global_id,"accessType":"readWrite"},
+            {"dataId":"forged-id","accessType":"write"}
+        ]}),
+    );
+    for i in 0..3 {
+        assert_eq!(set["breakpoints"][i]["verified"], json!(true), "{set}");
+    }
+    assert_eq!(set["breakpoints"][3]["verified"], json!(false));
+    let a_first = set["breakpoints"][0]["id"].as_i64().unwrap();
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source},"breakpoints":[]}),
+    );
+    client.request("continue", json!({"threadId":thread}));
+    let stop = client.wait_event("stopped");
+    assert_eq!(stop["reason"], json!("data breakpoint"), "{stop}");
+    assert_eq!(stop["hitBreakpointIds"], json!([a_first]), "{stop}");
+    let thread = stop["threadId"].as_i64().unwrap();
+    let (frame, name, _, _) = client.top_frame(thread);
+    assert_eq!(name, "demo.Main.staticMutate");
+    assert_eq!(client.evaluate(frame, "x.inherited"), "1"); // before write
+                                                            // The previously active data IDs can be kept in the replacement list;
+                                                            // the merely queried, never installed B data ID expired on continue.
+    let set = client.request(
+        "setDataBreakpoints",
+        json!({"breakpoints":[
+            {"dataId":a_id,"accessType":"read"},
+            {"dataId":global_id,"accessType":"readWrite"},
+            {"dataId":b_id,"accessType":"write"}
+        ]}),
+    );
+    assert_eq!(set["breakpoints"][0]["verified"], json!(true), "{set}");
+    assert_eq!(set["breakpoints"][1]["verified"], json!(true), "{set}");
+    assert_eq!(set["breakpoints"][2]["verified"], json!(false), "{set}");
+    let a_read = set["breakpoints"][0]["id"].as_i64().unwrap();
+    client.request("continue", json!({"threadId":thread}));
+    let stop = client.wait_event("stopped");
+    assert_eq!(stop["reason"], json!("data breakpoint"));
+    assert_eq!(stop["hitBreakpointIds"], json!([a_read]));
+    let thread = stop["threadId"].as_i64().unwrap();
+    let (frame, name, _, _) = client.top_frame(thread);
+    assert_eq!(name, "demo.Main$Box.changeOther");
+    // The caller's this is B, but the watched field belongs to A. Invoked
+    // methods may touch it without recursively stopping the debugger.
+    assert_eq!(client.evaluate(frame, "other.peek()"), "3");
+    let set = client.request(
+        "setDataBreakpoints",
+        json!({"breakpoints":[{"dataId":global_id,"accessType":"readWrite"}]}),
+    );
+    let global = set["breakpoints"][0]["id"].as_i64().unwrap();
+    client.request("continue", json!({"threadId":thread}));
+    let stop = client.wait_event("stopped");
+    assert_eq!(stop["reason"], json!("data breakpoint"));
+    assert_eq!(stop["hitBreakpointIds"], json!([global]));
+    let thread = stop["threadId"].as_i64().unwrap();
+    let (frame, name, _, _) = client.top_frame(thread);
+    assert_eq!(name, "demo.Main.main");
+    assert_eq!(client.evaluate(frame, "global"), "0");
+    // Previously active A is now removed and its old ID cannot be resurrected.
+    let set=client.request("setDataBreakpoints",json!({"breakpoints":[{"dataId":global_id,"accessType":"readWrite"},{"dataId":a_id,"accessType":"read"}]}));
+    assert_eq!(set["breakpoints"][1]["verified"], json!(false));
+    let global = set["breakpoints"][0]["id"].as_i64().unwrap();
+    client.request("continue", json!({"threadId":thread}));
+    let stop = client.wait_event("stopped");
+    assert_eq!(stop["hitBreakpointIds"], json!([global]));
+    let thread = stop["threadId"].as_i64().unwrap();
+    let (frame, _, _, _) = client.top_frame(thread);
+    assert_eq!(client.evaluate(frame, "global"), "0");
+    client.request("setDataBreakpoints", json!({"breakpoints":[]}));
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_event("terminated");
+    assert!(client.output.contains("8:8:1"), "{}", client.output);
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn data_breakpoint_survives_redefined_field_owner() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("data-breakpoint-hotswap");
+    let source = dir.join("src/demo/Hot.java");
+    let code = |body: &str| {
+        format!(
+            r#"package demo;
+public class Hot {{
+    static int value;
+    static void step(int i) {{ value = {body}; }}
+    public static void main(String[] args) {{
+        for(int i=0;i<3;i++) step(i);
+        System.out.println(value);
+    }}
+}}
+"#
+        )
+    };
+    write(&source, &code("i + 1"));
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Hot","projectRoot":dir,"classPaths":[out],"javaExec":java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source},"breakpoints":[{"line":6}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    let scopes = client.request("scopes", json!({"frameId":frame}));
+    let statics = scopes["scopes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "Static")
+        .unwrap()["variablesReference"]
+        .as_i64()
+        .unwrap();
+    let info = client.request(
+        "dataBreakpointInfo",
+        json!({"variablesReference":statics,"name":"value"}),
+    );
+    let set = client.request(
+        "setDataBreakpoints",
+        json!({"breakpoints":[{"dataId":info["dataId"],"accessType":"write"}]}),
+    );
+    let id = set["breakpoints"][0]["id"].as_i64().unwrap();
+    assert_eq!(set["breakpoints"][0]["verified"], json!(true));
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source},"breakpoints":[]}),
+    );
+    client.request("continue", json!({"threadId":thread}));
+    let stop = client.wait_event("stopped");
+    assert_eq!(stop["reason"], json!("data breakpoint"));
+    assert_eq!(stop["hitBreakpointIds"], json!([id]));
+    let thread = stop["threadId"].as_i64().unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    write(&source, &code("i + 10"));
+    javac(&jdk, &out, &[&source]);
+    let result = client.request("redefineClasses", json!({}));
+    assert_eq!(
+        result["classes"][0]["status"],
+        json!("redefined"),
+        "{result}"
+    );
+    let changed = client.wait_event("breakpoint");
+    assert_eq!(changed["breakpoint"]["id"], json!(id));
+    assert_eq!(changed["breakpoint"]["verified"], json!(true));
+    client.request("continue", json!({"threadId":thread}));
+    let stop = client.wait_event("stopped");
+    assert_eq!(stop["reason"], json!("data breakpoint"));
+    assert_eq!(stop["hitBreakpointIds"], json!([id]));
+    let thread = stop["threadId"].as_i64().unwrap();
+    let (frame, name, _, _) = client.top_frame(thread);
+    assert_eq!(name, "demo.Hot.step");
+    assert_eq!(client.evaluate(frame, "i"), "1");
+    client.request("setDataBreakpoints", json!({"breakpoints":[]}));
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_event("terminated");
+    assert!(
+        client.output.lines().any(|l| l.trim() == "12"),
+        "{}",
+        client.output
+    );
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn launch_breakpoints_stepping_variables_and_exceptions() {
     let jdk = require_jdk!();
     let dir = temp_dir("launch");
