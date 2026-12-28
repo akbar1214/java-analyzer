@@ -4294,6 +4294,7 @@ fn assist_inline_variable_preserves_static_type_and_target_typing() {
         "class Box<T> {} class Main { static <T> Box<T> make() { return null; } Object f() { Box<String> v$0 = (make()); return v; } }",
         "class Box<T> {} class Main { Object f() { Box<String> v$0 = new Box<>(); var other = v; return other; } }",
         "class Main { boolean f() { Integer v$0 = 1000; return v == v; } }",
+        "class Main { volatile String field; boolean f() { Object v$0 = field; return v == v; } }",
         "class Main { void side() {} int f(Integer n) { int v$0 = n; side(); return v; } }",
         "class Main { int f(Integer n, boolean flag) { int v$0 = n; return flag ? v : 0; } }",
         "class Main { int side() { return 1; } int pick(int a, int b) { return a+b; } int f(Integer n) { int v$0 = n; return pick(side(), v); } }",

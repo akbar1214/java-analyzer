@@ -312,9 +312,13 @@ pub(super) fn inline_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let unchanged = actual == data.ty && standalone;
     let implicit_conversion = actual.is_primitive() != data.ty.is_primitive();
     let impure = !is_pure_argument(&init);
+    let reads_mutable = init
+        .syntax()
+        .descendants()
+        .any(|node| reads_mutable_state(ctx, &node));
     let eager = implicit_conversion
         || impure
-        || (!unchanged && inline_argument_may_throw(ctx, &init, &data.ty));
+        || (!unchanged && (reads_mutable || inline_argument_may_throw(ctx, &init, &data.ty)));
     let declared_ast = decl.ty();
     let explicit = declared_ast
         .as_ref()
@@ -372,11 +376,7 @@ pub(super) fn inline_variable(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     // 初值读的是字段、数组元素，或者调用了方法：从声明到每处使用之间不能有可能改写这些状态的
     // 代码（调用、`new`、对局部变量以外的赋值），使用处也不能在循环、lambda 里反复求值
     let after_decl = decl.syntax().text_range().end();
-    let reads_state = eager
-        || init
-            .syntax()
-            .descendants()
-            .any(|n| reads_mutable_state(ctx, &n));
+    let reads_state = eager || reads_mutable;
     if reads_state {
         let Some(block) = decl.syntax().parent() else {
             return;
