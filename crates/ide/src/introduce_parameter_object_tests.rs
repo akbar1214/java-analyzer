@@ -74,15 +74,24 @@ fn request(params: &[&str], class_name: &str, kind: Kind) -> Request {
 
 fn introduce(fixture_text: &str, request: &Request) -> Applied {
     let fx = fixture(fixture_text);
-    let change =
-        crate::change_signature::introduce_parameter_object_edit(&fx.db, position(&fx), request)
-            .unwrap_or_else(|problems| panic!("unexpected problems: {problems:?}"));
+    let change = crate::change_signature::introduce_parameter_object_edit(
+        &fx.db,
+        crate::WindowScope::All,
+        position(&fx),
+        request,
+    )
+    .unwrap_or_else(|problems| panic!("unexpected problems: {problems:?}"));
     apply(&fx, &change)
 }
 
 fn problems(fixture_text: &str, request: &Request) -> Vec<String> {
     let fx = fixture(fixture_text);
-    match crate::change_signature::introduce_parameter_object_edit(&fx.db, position(&fx), request) {
+    match crate::change_signature::introduce_parameter_object_edit(
+        &fx.db,
+        crate::WindowScope::All,
+        position(&fx),
+        request,
+    ) {
         Ok(change) => panic!("expected problems, got {change:?}"),
         Err(problems) => problems
             .into_iter()
@@ -541,8 +550,12 @@ class Shop {
 }
 "#,
     );
-    let info =
-        crate::change_signature::introduce_parameter_object_info(&fx.db, position(&fx)).unwrap();
+    let info = crate::change_signature::introduce_parameter_object_info(
+        &fx.db,
+        crate::WindowScope::All,
+        position(&fx),
+    )
+    .unwrap();
     assert!(!info.is_constructor);
     assert_eq!(info.method_name, "createOrder");
     assert_eq!(info.suggested_class_name, "CreateOrderParameter");
@@ -564,12 +577,19 @@ class Shop {
     assert!(info.problems.is_empty(), "{:?}", info.problems);
 
     let fx = fixture("class A { void m$0() {} }");
-    assert!(
-        crate::change_signature::introduce_parameter_object_info(&fx.db, position(&fx)).is_none()
-    );
+    assert!(crate::change_signature::introduce_parameter_object_info(
+        &fx.db,
+        crate::WindowScope::All,
+        position(&fx)
+    )
+    .is_none());
 
     let fx = fixture("abstract class A { abstract void m$0(int a); }");
-    let info =
-        crate::change_signature::introduce_parameter_object_info(&fx.db, position(&fx)).unwrap();
+    let info = crate::change_signature::introduce_parameter_object_info(
+        &fx.db,
+        crate::WindowScope::All,
+        position(&fx),
+    )
+    .unwrap();
     assert_eq!(info.problems.len(), 1);
 }

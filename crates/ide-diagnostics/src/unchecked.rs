@@ -11,7 +11,8 @@
 //!
 //! 只报确定的：参与判断的类型都要"可靠"——来自声明（局部变量、形参、字段、方法的返回类型）、
 //! 写出来的 `new` / 强制转换，或者经过可靠的接收者代换得到；`var`、菱形、需要推断的泛型方法
-//! 调用、lambda 的形参、匿名类里不带限定符的成员访问一律不下结论。参数化类型的类型实参全是
+//! 调用、lambda 的形参、匿名类里不带限定符的成员访问一律不下结论；仅当普通 var 局部变量
+//! 的显式 new / 强制转换初值与推断的类型一致时例外。参数化类型的类型实参全是
 //! 无界通配符时不算（`List<?>`）。
 
 use base_db::{Db, SourceFile};
@@ -114,6 +115,329 @@ fn reifiable(db: &dyn Db, ty: &Ty) -> bool {
         Ty::Class(..) => is_unbounded(db, ty),
         Ty::Array(element) => reifiable(db, element),
         _ => true,
+    }
+}
+
+/// A declaration warning needs a definite non-reifiable element type (JLS 8.4.1,
+/// 8.8.1). Unlike unchecked-conversion checks, a bounded wildcard does not become
+/// reifiable merely because its class parameter has a bound. The arguments also
+/// include parameterized enclosing classes for non-static inner types.
+fn non_reifiable_varargs_element(db: &dyn Db, ty: &Ty) -> bool {
+    match ty {
+        Ty::TypeParam(_) => true,
+        Ty::Array(element) => non_reifiable_varargs_element(db, element),
+        Ty::Class(class, args)
+            if !args.is_empty()
+                && !ty.contains_unknown()
+                && hir::class_header(db, *class)
+                    .is_some_and(|header| args.len() >= header.type_params.len()) =>
+        {
+            args.iter().any(|arg| match arg {
+                Ty::Wildcard(Wildcard::Unbounded) => false,
+                Ty::Wildcard(Wildcard::Extends(bound)) => !bound
+                    .as_class()
+                    .is_some_and(|class| class.binary_name(db) == "java/lang/Object"),
+                _ => true,
+            })
+        }
+        _ => false,
+    }
+}
+
+/// An unknown suppression value may be a constant expression such as
+/// `"un" + "checked"`: avoid an unchecked warning rather than guessing.
+fn may_suppress_unchecked(expr: &ast::Expr, record_varargs: bool) -> bool {
+    match expr {
+        ast::Expr::Literal(literal) => literal.token().is_none_or(|token| {
+            token.kind() != SyntaxKind::STRING_LITERAL
+                || token.text().contains('\\')
+                || matches!(token.text(), "\"unchecked\"" | "\"all\"")
+                // The general IDE suppressor accepts case-insensitive names.
+                // Preserve that behavior for record warnings, which bypass
+                // the spelling-only pass after resolving their annotations.
+                || (record_varargs && (token.text().eq_ignore_ascii_case("\"unchecked\"")
+                    || token.text().eq_ignore_ascii_case("\"all\"")))
+        }),
+        ast::Expr::ParenExpr(paren) => paren
+            .expr()
+            .is_none_or(|inner| may_suppress_unchecked(&inner, record_varargs)),
+        ast::Expr::ArrayInitializer(array) => array
+            .exprs()
+            .any(|item| may_suppress_unchecked(&item, record_varargs)),
+        _ => true,
+    }
+}
+
+/// Declaration annotations normally live in a modifier list; a generic method's
+/// annotations after the type parameter list are parsed on its return type.
+fn declaration_annotations(owner: &SyntaxNode) -> Vec<ast::Annotation> {
+    let mut annotations: Vec<_> = owner
+        .children()
+        .find_map(ast::ModifierList::cast)
+        .into_iter()
+        .flat_map(|list| list.annotations())
+        .collect();
+    if let Some(return_ty) =
+        ast::MethodDecl::cast(owner.clone()).and_then(|method| method.return_type())
+    {
+        annotations.extend(
+            return_ty
+                .syntax()
+                .descendants()
+                .filter_map(ast::Annotation::cast),
+        );
+    }
+    annotations
+}
+
+fn varargs_declaration_suppressed(
+    view: &View<'_>,
+    owner: &SyntaxNode,
+    record_varargs: bool,
+) -> bool {
+    for node in owner.ancestors().filter(|node| {
+        ast::TypeDecl::can_cast(node.kind())
+            || matches!(
+                node.kind(),
+                SyntaxKind::METHOD_DECL
+                    | SyntaxKind::CONSTRUCTOR_DECL
+                    | SyntaxKind::FIELD_DECL
+                    | SyntaxKind::LOCAL_VAR_DECL
+            )
+    }) {
+        for annotation in declaration_annotations(&node) {
+            let Some(name) = annotation.name() else {
+                continue;
+            };
+            let segments = name.segments();
+            let (binary_name, safe_varargs) = match segments.last().map(|name| name.as_str()) {
+                Some("SafeVarargs")
+                    if node == *owner
+                        && matches!(
+                            node.kind(),
+                            SyntaxKind::METHOD_DECL | SyntaxKind::CONSTRUCTOR_DECL
+                        ) =>
+                {
+                    ("java/lang/SafeVarargs", true)
+                }
+                Some("SuppressWarnings") => ("java/lang/SuppressWarnings", false),
+                _ => continue,
+            };
+            let scope = view.sema.type_scope(view.file, annotation.syntax());
+            match hir::resolve_type_path(view.db, &scope, &segments) {
+                Some(hir::TypeNs::Class(class)) if class.binary_name(view.db) == binary_name => {}
+                // If the annotation cannot be resolved, it may be the standard annotation.
+                None => return true,
+                _ => continue,
+            }
+            if safe_varargs
+                || annotation.arg_list().is_none_or(|list| {
+                    list.args().any(|arg| {
+                        arg.value_expr()
+                            .is_none_or(|expr| may_suppress_unchecked(&expr, record_varargs))
+                    })
+                })
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The erased constructor signature includes both the varargs dimension and
+/// any legacy array suffix. Only a fully resolved different erased signature
+/// proves a same-arity explicit constructor is an overload rather than a
+/// canonical constructor (or an erroneous constructor occupying its signature).
+fn erased_record_params(view: &View<'_>, params: &[ast::Param]) -> Option<Vec<Ty>> {
+    params
+        .iter()
+        .map(|param| {
+            param.name()?;
+            let mut ty = view.sema.resolve_type(view.file, &param.ty()?);
+            if ty.contains_unknown() {
+                return None;
+            }
+            for _ in 0..(param.extra_dims() + usize::from(param.is_varargs())) {
+                ty = Ty::array(ty);
+            }
+            let erased = ty.erasure(view.db, view.platform);
+            (!erased.contains_unknown()).then_some(erased)
+        })
+        .collect()
+}
+
+/// Find the owner of a record's implicit varargs parameter. An explicit
+/// canonical constructor is warned on its own written parameter by the
+/// existing check. The record-header declaration must not warn a second time.
+/// If an explicit same-arity constructor cannot be distinguished reliably,
+/// leave the header warning undecided.
+fn record_varargs_warning(view: &View<'_>, record: ast::RecordDecl) -> Option<Diagnostic> {
+    let decl = ast::TypeDecl::RecordDecl(record);
+    let components: Vec<_> = decl.record_components()?.params().collect();
+    let last = components.last()?;
+    if !last.is_varargs() {
+        return None;
+    }
+    let resolved = view.sema.resolve_type(view.file, &last.ty()?);
+    if !non_reifiable_varargs_element(view.db, &resolved) {
+        return None;
+    }
+    let mut names = rustc_hash::FxHashSet::default();
+    for (idx, component) in components.iter().enumerate() {
+        if component.ty().is_none()
+            || component.extra_dims() != 0
+            || (idx + 1 != components.len() && component.is_varargs())
+            || !names.insert(component.name()?.text())
+        {
+            return None;
+        }
+    }
+    let record_name = decl.name()?;
+    let owner_name = record_name.text();
+    let mut compact = None;
+    let mut erased_components = None;
+    for ctor in decl
+        .body()?
+        .syntax()
+        .children()
+        .filter_map(ast::ConstructorDecl::cast)
+    {
+        let name = ctor.name()?;
+        if name.text() != owner_name {
+            return None;
+        }
+        let Some(params) = ctor.param_list() else {
+            if compact.is_some()
+                || ctor.body().is_none()
+                || ctor.type_param_list().is_some()
+                || ctor.throws_clause().is_some()
+            {
+                return None;
+            }
+            compact = Some((ctor.syntax().clone(), name.syntax().text_range()));
+            continue;
+        };
+        let params: Vec<_> = params.params().collect();
+        if params.len() != components.len() {
+            continue;
+        }
+        let erased = erased_record_params(view, &params)?;
+        if erased_components.is_none() {
+            erased_components = Some(erased_record_params(view, &components)?);
+        }
+        if erased_components
+            .as_ref()?
+            .iter()
+            .zip(&erased)
+            .all(|(a, b)| ide_db::overrides::same_ty(view.db, view.platform, a, b))
+        {
+            return None;
+        }
+    }
+    // javac attributes the warning to the implicit/compact constructor, not
+    // the component parameter. A name anchor also lets a compact constructor's
+    // own IDE noinspection directive suppress the warning naturally.
+    let (owner, range) =
+        compact.unwrap_or_else(|| (decl.syntax().clone(), record_name.syntax().text_range()));
+    if varargs_declaration_suppressed(view, &owner, true) {
+        return None;
+    }
+    Some(varargs_warning(view, &resolved, range))
+}
+
+fn varargs_warning(view: &View<'_>, resolved: &Ty, range: TextRange) -> Diagnostic {
+    let display = resolved.display(view.db);
+    warning(
+        range,
+        base_db::tr!(
+            "不可具体化的变长参数类型 `{display}` 可能导致堆污染",
+            "Possible heap pollution from non-reifiable varargs type `{display}`"
+        ),
+    )
+}
+
+/// A record warning has an owner-name range rather than a parameter-name
+/// range. It already applied the resolved, declaration-specific annotation
+/// rules; the general spelling-only suppression pass should not reinterpret
+/// a fake annotation or a component annotation as an actual suppression.
+pub(crate) fn record_varargs_warning_site(node: &SyntaxNode, range: TextRange) -> bool {
+    let record = if let Some(record) = ast::RecordDecl::cast(node.clone()) {
+        let decl = ast::TypeDecl::RecordDecl(record.clone());
+        if decl
+            .name()
+            .is_none_or(|name| name.syntax().text_range() != range)
+        {
+            return false;
+        }
+        record
+    } else if let Some(ctor) = ast::ConstructorDecl::cast(node.clone()) {
+        if ctor.param_list().is_some()
+            || ctor
+                .name()
+                .is_none_or(|name| name.syntax().text_range() != range)
+        {
+            return false;
+        }
+        let Some(record) = node
+            .parent()
+            .and_then(|body| body.parent())
+            .and_then(ast::RecordDecl::cast)
+        else {
+            return false;
+        };
+        record
+    } else {
+        return false;
+    };
+    ast::TypeDecl::RecordDecl(record)
+        .record_components()
+        .and_then(|params| params.params().last())
+        .is_some_and(|param| param.is_varargs())
+}
+
+/// Explicit method and constructor parameter lists (including abstract and
+/// explicit canonical record constructors) plus implicit and compact record
+/// constructors. Lambda parameters remain outside this check.
+pub(crate) fn varargs_declaration_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
+    // An ellipsis may also be written using Java Unicode escapes.
+    if !view.text().contains("...") && !view.text().contains("\\u") {
+        return;
+    }
+    for node in view.nodes() {
+        if node.kind() == SyntaxKind::RECORD_DECL {
+            if let Some(diagnostic) =
+                ast::RecordDecl::cast(node).and_then(|record| record_varargs_warning(view, record))
+            {
+                out.push(diagnostic);
+            }
+            continue;
+        }
+        let params = match node.kind() {
+            SyntaxKind::METHOD_DECL => {
+                ast::MethodDecl::cast(node.clone()).and_then(|method| method.param_list())
+            }
+            SyntaxKind::CONSTRUCTOR_DECL => {
+                ast::ConstructorDecl::cast(node.clone()).and_then(|ctor| ctor.param_list())
+            }
+            _ => continue,
+        };
+        let Some(param) = params
+            .and_then(|list| list.params().last())
+            .filter(|param| param.is_varargs())
+        else {
+            continue;
+        };
+        let (Some(ty), Some(name)) = (param.ty(), param.name()) else {
+            continue;
+        };
+        let resolved = view.sema.resolve_type(view.file, &ty);
+        if !non_reifiable_varargs_element(view.db, &resolved)
+            || varargs_declaration_suppressed(view, &node, false)
+        {
+            continue;
+        }
+        out.push(varargs_warning(view, &resolved, name.syntax().text_range()));
     }
 }
 
@@ -290,7 +614,7 @@ impl Checker<'_> {
         }
     }
 
-    /// 局部变量的类型来自写出来的声明（不是 `var`、不是没写类型的 lambda 形参）。
+    /// 局部变量的类型来自写出来的声明；普通 var 局部变量的显式初值也可证明类型。
     fn local_declared_ty(&self, id: hir::LocalId) -> Option<Ty> {
         let local = self.result.local(id);
         match local.kind {
@@ -312,7 +636,26 @@ impl Checker<'_> {
             .take(4)
             .find_map(|n| n.children().find_map(ast::Type::cast))?;
         if ty.syntax().text() == "var" {
-            return None;
+            // An ordinary local with an explicit constructor or cast initializer is
+            // standalone: its type does not depend on an enclosing target. Do not
+            // trust inferred types in general, or treat a diamond, anonymous class,
+            // foreach variable or inferred call as an explicitly written type.
+            if local.kind != LocalKind::Local || local.ty.contains_unknown() {
+                return None;
+            }
+            let declarator = start.ancestors().find_map(ast::VariableDeclarator::cast)?;
+            if declarator.extra_dims() != 0
+                || declarator.syntax().parent().map(|p| p.kind())
+                    != Some(SyntaxKind::LOCAL_VAR_DECL)
+            {
+                return None;
+            }
+            let init = strip_parens(declarator.initializer()?)?;
+            if !matches!(&init, ast::Expr::NewExpr(_) | ast::Expr::CastExpr(_)) {
+                return None;
+            }
+            let explicit = self.reliable_type(&init, 0)?;
+            return (explicit == local.ty).then_some(explicit);
         }
         (!local.ty.contains_unknown()).then(|| local.ty.clone())
     }

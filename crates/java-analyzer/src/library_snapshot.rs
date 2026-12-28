@@ -302,6 +302,7 @@ mod tests {
             encoding: None,
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
+            spring_active_profiles: None,
             transitive_dependencies: false,
         }
     }

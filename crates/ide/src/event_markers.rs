@@ -24,7 +24,7 @@
 
 use std::sync::Arc;
 
-use base_db::{workspace, Db, FileId, FileKind, SourceFile};
+use base_db::{workspace, Db, FileId, FileKind, SourceFile, WindowScope};
 use hir::{
     all_super_tys, class_copies, class_data, class_source_file, is_subtype, lookup_class,
     source_subclasses, ClassId, Definition, Semantics, Ty,
@@ -853,7 +853,7 @@ fn application_listener_files(db: &dyn Db) -> Arc<FxHashSet<FileId>> {
     Arc::new(
         hir::Platform::all(db)
             .flat_map(|platform| class_copies(db, platform, APPLICATION_LISTENER))
-            .flat_map(|(class, _)| source_subclasses(db, class))
+            .flat_map(|(class, _)| source_subclasses(db, WindowScope::All, class))
             .filter_map(|class| Some(class_source_file(db, class)?.file_id(db)))
             .collect(),
     )
