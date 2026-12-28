@@ -23266,6 +23266,71 @@ void main() { }
         .is_empty());
     }
 
+    #[test]
+    fn compact_source_member_type_duplicates() {
+        let duplicates = check_fixture(test_fixture::fixture_with_level(
+            r#"
+void main() {}
+class A {}
+class A {}
+interface B {}
+class B {}
+enum C { X }
+record C(int x) {}
+@interface D {}
+class D {}
+class E {}
+class E {}
+interface E {}
+"#,
+            25,
+        ));
+        let found: Vec<&str> = duplicates
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::DuplicateVariable)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(found, ["A", "B", "C", "D", "E", "E"], "{duplicates:?}");
+
+        let enclosing = check_fixture(test_fixture::fixture_with_level(
+            r#"
+void main() {}
+class Outer { class Outer {} }
+class Other { void m() { class Other {} } }
+"#,
+            25,
+        ));
+        let found: Vec<&str> = enclosing
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::DuplicateClass)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(found, ["Outer", "Other"], "{enclosing:?}");
+
+        let clean = check_fixture(test_fixture::fixture_with_level(
+            r#"
+int A;
+void A() {}
+class A {}
+interface B {}
+enum C { X }
+record D(int x) {}
+@interface E {}
+class F { class X {} void m() { class X {} } }
+class G { class X {} }
+void main() { class A {} }
+"#,
+            25,
+        ));
+        assert!(
+            !clean.iter().any(|(code, _)| matches!(
+                code,
+                DiagnosticCode::DuplicateClass | DiagnosticCode::DuplicateVariable
+            )),
+            "{clean:?}"
+        );
+    }
+
     /// 紧凑源文件的构造器报错文案和 javac 的 `invalid method declaration; return type required` 对应。
     #[test]
     fn compact_source_file_constructor_message() {
