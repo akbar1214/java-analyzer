@@ -4674,49 +4674,42 @@ class C { }
 
     #[test]
     fn duplicate_classes_include_generated_sources_of_the_same_compilation() {
-        let mut fx = fixture(
-            r#"
-//- /a/main/p/C.java
+        for (first, second, expected) in [
+            (SourceRootKind::Main, SourceRootKind::Generated, 1),
+            (SourceRootKind::Test, SourceRootKind::GeneratedTest, 1),
+            (SourceRootKind::Main, SourceRootKind::GeneratedTest, 0),
+            (SourceRootKind::Generated, SourceRootKind::Test, 0),
+            (SourceRootKind::Generated, SourceRootKind::GeneratedTest, 0),
+        ] {
+            let mut fx = fixture(
+                r#"
+//- /a/first/p/C.java
 package p;
 class C {}
-//- /a/generated-main/p/C.java
-package p;
-class C {}
-//- /a/test/p/C.java
-package p;
-class C {}
-//- /a/generated-test/p/C.java
+//- /a/second/p/C.java
 package p;
 class C {}
 "#,
-        );
-        assign_modules(
-            &mut fx,
-            &[
-                ("/a/main/p/C.java", 0, SourceRootKind::Main),
-                ("/a/generated-main/p/C.java", 0, SourceRootKind::Generated),
-                ("/a/test/p/C.java", 0, SourceRootKind::Test),
-                (
-                    "/a/generated-test/p/C.java",
-                    0,
-                    SourceRootKind::GeneratedTest,
-                ),
-            ],
-        );
-        let mut counts = [0usize, 0usize];
-        for (path, test) in [
-            ("/a/main/p/C.java", false),
-            ("/a/generated-main/p/C.java", false),
-            ("/a/test/p/C.java", true),
-            ("/a/generated-test/p/C.java", true),
-        ] {
-            let file = fx.file_by_path(path).source;
-            counts[usize::from(test)] += diagnostics(&fx.db, file, &DiagnosticsConfig::default())
-                .iter()
-                .filter(|d| d.code == DiagnosticCode::DuplicateClass)
-                .count();
+            );
+            assign_modules(
+                &mut fx,
+                &[
+                    ("/a/first/p/C.java", 0, first),
+                    ("/a/second/p/C.java", 0, second),
+                ],
+            );
+            let count = ["/a/first/p/C.java", "/a/second/p/C.java"]
+                .into_iter()
+                .map(|path| {
+                    let file = fx.file_by_path(path).source;
+                    diagnostics(&fx.db, file, &DiagnosticsConfig::default())
+                        .iter()
+                        .filter(|d| d.code == DiagnosticCode::DuplicateClass)
+                        .count()
+                })
+                .sum::<usize>();
+            assert_eq!(count, expected, "{first:?} vs {second:?}");
         }
-        assert_eq!(counts, [1, 1]);
     }
 
     /// 同一个上下文里的两个同名顶层类，即使全局索引的主副本在另一个模块里，也要报；
