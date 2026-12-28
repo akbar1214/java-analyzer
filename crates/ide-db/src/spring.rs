@@ -317,9 +317,10 @@ fn parse_yaml_impl(text: &str, parents: bool, push: &mut impl FnMut(String, Stri
             item_indent = indent + skipped;
             entry = rest.trim_start();
             if let Some(anchors) = anchors.as_mut() {
-                if let Some(value) = yaml_scalar_alias(entry, &text[offset..], item_indent, anchors)
+                if let Some((value, len)) =
+                    yaml_scalar_alias(entry, &text[offset..], item_indent, anchors)
                 {
-                    push(prefix, value, range(key_start, key_start + entry.len()));
+                    push(prefix, value, range(key_start, key_start + len));
                     continue;
                 }
             }
@@ -385,7 +386,7 @@ fn parse_yaml_impl(text: &str, parents: bool, push: &mut impl FnMut(String, Stri
             // YAML merge keys are not ordinary scalar properties. Their
             // collection aliases remain opaque to this narrow decoder.
             if key != "<<" {
-                if let Some(value) =
+                if let Some((value, _)) =
                     yaml_scalar_alias(raw_value, &text[offset..], item_indent, anchors)
                 {
                     push(full, value, key_range);
@@ -505,7 +506,7 @@ fn yaml_scalar_alias<'a>(
     remaining: &str,
     indent: usize,
     anchors: &mut ScalarAliases<'a>,
-) -> Option<String> {
+) -> Option<(String, usize)> {
     if anchors.blocked {
         return None;
     }
@@ -514,12 +515,13 @@ fn yaml_scalar_alias<'a>(
             if yaml_has_scalar_continuation(remaining, indent) {
                 return None;
             }
-            Some((name, alias_scalar_value(value)?))
+            let (decoded, len) = alias_scalar_value(value)?;
+            Some((name, decoded, raw.len() - value.len() + len))
         });
-        if let Some((name, value)) = decoded {
+        if let Some((name, value, end)) = decoded {
             // A later anchor with the same name is the new target.
             anchors.values.insert(name, value.clone());
-            Some(value)
+            Some((value, end))
         } else {
             // Complex/tagged/unsupported or unfinished anchors can shadow
             // known scalar anchors. Never resolve an old target afterwards.
@@ -533,13 +535,13 @@ fn yaml_scalar_alias<'a>(
         {
             return None;
         }
-        anchors.values.get(name).cloned()
+        Some((anchors.values.get(name)?.clone(), name.len() + 1))
     } else {
         None
     }
 }
 
-fn alias_scalar_value(raw: &str) -> Option<String> {
+fn alias_scalar_value(raw: &str) -> Option<(String, usize)> {
     if raw.starts_with(['"', '\'']) {
         let end = yaml_closing_quote(raw)?;
         let rest = &raw[end + 1..];
@@ -547,7 +549,7 @@ fn alias_scalar_value(raw: &str) -> Option<String> {
         if !(tail.is_empty() || rest.len() != tail.len() && tail.starts_with('#')) {
             return None;
         }
-        return supported_yaml_quoted_scalar(&raw[..=end], end);
+        return Some((supported_yaml_quoted_scalar(&raw[..=end], end)?, end + 1));
     }
     let raw = yaml_value_text(raw);
     if raw.is_empty()
@@ -559,7 +561,7 @@ fn alias_scalar_value(raw: &str) -> Option<String> {
         return None;
     }
     if let Some(value) = flow_implicit_scalar(raw) {
-        return Some(value.to_owned());
+        return Some((value.to_owned(), raw.len()));
     }
     // Do not guess SnakeYAML numeric/date/float coercion (hex, octal,
     // scientific notation, timestamps, etc.). Canonical decimal integers
@@ -569,7 +571,7 @@ fn alias_scalar_value(raw: &str) -> Option<String> {
     {
         return None;
     }
-    Some(raw.to_owned())
+    Some((raw.to_owned(), raw.len()))
 }
 
 /// Parse a complete single-line flow collection as one transaction. Unsupported
