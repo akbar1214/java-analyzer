@@ -210,6 +210,146 @@ class Target {
 }
 
 #[test]
+fn moving_nested_type_into_unnamed_package_uses_qualified_references_without_imports() {
+    let fx = fixture(
+        r#"
+//- /Outer.java
+class Outer {
+    static class Inner {
+        static int value() { return 7; }
+    }
+    Inner make() { return new Inner(); }
+}
+//- /Target.java
+class Target {
+}
+//- /Use.java
+class Use {
+    Outer.Inner value = new Outer.Inner();
+    int read() { return Outer.Inner.value(); }
+    Class<?> type() { return Outer.Inner.class; }
+}
+"#,
+    );
+    let (change, warnings) = crate::move_refactoring::move_edit(
+        &fx.db,
+        at(&fx, "class Inner"),
+        &choice("class", "Target"),
+        crate::MoveKind::Type,
+    )
+    .unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let applied = apply(&fx, &change);
+    let outer = text(&applied, "/Outer.java");
+    let user = text(&applied, "/Use.java");
+    let target = text(&applied, "/Target.java");
+    assert!(
+        !outer.contains("import ") && !user.contains("import "),
+        "{outer} / {user}"
+    );
+    assert!(outer.contains("Target.Inner make()"), "{outer}");
+    assert!(
+        user.contains("Target.Inner value = new Target.Inner()"),
+        "{user}"
+    );
+    assert!(user.contains("Target.Inner.value()"), "{user}");
+    assert!(user.contains("Target.Inner.class"), "{user}");
+    assert!(target.contains("static class Inner"), "{target}");
+}
+
+#[test]
+fn moving_nested_type_into_unnamed_package_rejects_named_package_users() {
+    let fx = fixture(
+        r#"
+//- /src/p/Outer.java
+package p;
+public class Outer { public static class Inner {} }
+//- /src/Target.java
+public class Target {}
+//- /src/p/Use.java
+package p;
+class Use { Outer.Inner value = new Outer.Inner(); }
+"#,
+    );
+    assert!(crate::move_refactoring::move_edit(
+        &fx.db,
+        at(&fx, "class Inner"),
+        &choice("class", "Target"),
+        crate::MoveKind::Type,
+    )
+    .is_err());
+}
+
+#[test]
+fn moving_nested_type_into_unnamed_package_removes_a_former_named_import() {
+    let fx = fixture(
+        r#"
+//- /p/Outer.java
+package p;
+public class Outer { public static class Inner {} }
+//- /Target.java
+public class Target {}
+//- /Use.java
+import p.Outer.Inner;
+class Use { Inner value = new Inner(); }
+"#,
+    );
+    let (change, warnings) = crate::move_refactoring::move_edit(
+        &fx.db,
+        at(&fx, "class Inner"),
+        &choice("class", "Target"),
+        crate::MoveKind::Type,
+    )
+    .unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let applied = apply(&fx, &change);
+    let user = text(&applied, "/Use.java");
+    assert!(!user.contains("import "), "{user}");
+    assert!(
+        user.contains("Target.Inner value = new Target.Inner()"),
+        "{user}"
+    );
+}
+
+#[test]
+fn moving_nested_type_into_unnamed_package_rejects_member_imports() {
+    for import in [
+        "import static p.Outer.Inner.VALUE;",
+        "import static p.Outer.Inner.*;",
+        "import p.Outer.Inner.*;",
+        "import p.Outer.Inner.Member;",
+    ] {
+        let fx = fixture(&format!(
+            r#"
+//- /p/Outer.java
+package p;
+public class Outer {{
+    public static class Inner {{
+        public static final int VALUE = 7;
+        public static class Member {{}}
+    }}
+}}
+//- /Target.java
+public class Target {{}}
+//- /Use.java
+{import}
+class Use {{}}
+"#
+        ));
+        assert!(
+            crate::move_refactoring::move_edit(
+                &fx.db,
+                at(&fx, "class Inner"),
+                &choice("class", "Target"),
+                crate::MoveKind::Type,
+            )
+            .is_err(),
+            "unsafe import: {import}"
+        );
+    }
+}
+
+#[test]
 fn nested_type_moves_to_a_new_file() {
     let fx = fixture(
         r#"
