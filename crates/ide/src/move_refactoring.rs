@@ -2073,8 +2073,20 @@ fn expr_for_moved_type(
     file: SourceFile,
     node: &SyntaxNode,
     dest: &TypeDest,
+    direct_import: Option<ClassId>,
     builder: &mut Builder,
 ) -> String {
+    if let Some(imported) = direct_import {
+        // An exact ordinary import of the moved type is rewritten in place.
+        // Reuse it only if the simple spelling at this occurrence resolves
+        // to that very class. A local/nested type with the same name must
+        // not capture the reference; keep the qualified spelling there.
+        let scope = sema.type_scope(file, node);
+        return match resolve_simple_type(db, &scope, &dest.simple) {
+            Some(TypeNs::Class(found)) if found == imported => dest.simple.clone(),
+            _ => dest.qualified.clone(),
+        };
+    }
     if dest.top.is_some() {
         // The moved type becomes top-level in the destination package; the old nested name
         // (`Outer.Inner`) no longer exists, so never resolve through it.
@@ -2150,6 +2162,7 @@ fn rewrite_type_refs(
     let def = Definition::Class(moved);
     let refs = ide_db::search::find_references_with_docs(db, &def);
     let mut roots: FxHashMap<crate::FileId, SyntaxNode> = FxHashMap::default();
+    let mut direct_imports: FxHashMap<crate::FileId, Option<ClassId>> = FxHashMap::default();
     for reference in &refs {
         let Some(file) = base_db::source_file(db, reference.file_id) else {
             continue;
@@ -2254,7 +2267,25 @@ fn rewrite_type_refs(
                 None => continue,
             },
         };
-        let dest_expr = expr_for_moved_type(db, sema, file, &node, dest, builder);
+        // Cache the exact import binding per referencing file. Wildcards,
+        // static imports and imports of a nested suffix are not direct imports
+        // of the moved type and retain their existing handling.
+        let direct_import = *direct_imports.entry(reference.file_id).or_insert_with(|| {
+            sema.parse(file)
+                .imports()
+                .any(|import| {
+                    !import.is_static()
+                        && !import.is_on_demand()
+                        && !import.is_module()
+                        && import
+                            .name()
+                            .and_then(|name| name.name_ref())
+                            .and_then(|name| sema.classify_name_ref(file, &name))
+                            == Some(Definition::Class(moved))
+                })
+                .then_some(moved)
+        });
+        let dest_expr = expr_for_moved_type(db, sema, file, &node, dest, direct_import, builder);
         if let Some(segment) = node
             .ancestors()
             .filter_map(ast::ClassType::cast)

@@ -68,8 +68,9 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   because the client moves the file regardless. A new file name must be a valid Java identifier
   and must not collide with a type or file; a public type or a type with external references must
   keep its own file name. The dialog reports uses it cannot rewrite as warnings.
-  - Moving a type into another class writes its references fully qualified, leaves an unused
-    import and the emptied source file (no `DeleteFile`).
+  - Moving a type reuses a rewritten direct import at references where the simple name resolves
+    to the moved type, and qualifies shadowed references. Existing unused imports and the emptied
+    source file (no `DeleteFile`) can remain.
   - Moving a file to another package does not check its own uses of package-private members or
     types of the old package.
   - A file that only uses a static import gets an unused import after a move.
