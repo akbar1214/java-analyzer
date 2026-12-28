@@ -248,9 +248,12 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   declares the class. That module has to be open in every window that opens the project, as of the
   last import. With the same version and no such source file the class was most likely just deleted,
   and these two are reported. Uses of such a class, including members and nested classes it does not
-  have, are not checked, and completion does not offer it. Wildcard and static imports, imports of
-  nested classes, calls with explicit type arguments (`p.C.<T>m()`), code in a module with a
-  `module-info.java`, and a dependency on a Gradle project still report it as unresolved. Members
+  have, are not checked, and completion does not offer it. Single nested-type and single static
+  member imports can also be verified against the first installed jar of a different version when
+  the whole directly declared member path exists and is accessible in that same jar. Static
+  field/method imports are limited to owners without non-Object ancestors. Wildcard imports,
+  inherited or mixed-version member paths, calls with explicit type arguments (`p.C.<T>m()`),
+  code in a module with a `module-info.java`, and a dependency on a Gradle project remain conservative. Members
   that only one of the two versions has are checked against the sources.
 - **Libraries**: sources are analyzed against the project's class path (JDK-internal classes left
   out of `ct.sym` stay unresolved in JDK sources). Without a sources jar — downloaded on demand only

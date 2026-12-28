@@ -658,10 +658,16 @@ fn names_class_in_replaced_jar(view: &View<'_>, name: &str, range: TextRange) ->
     } else {
         let scope = hir::file_scope(view.db, view.file);
         scope.imports().iter().any(|import| {
-            !import.is_static
-                && !import.is_on_demand
+            !import.is_on_demand
                 && import.segments.last().is_some_and(|last| last == name)
-                && hir::class_in_replaced_jar(view.db, view.file, &import.segments)
+                && ((!import.is_static
+                    && hir::class_in_replaced_jar(view.db, view.file, &import.segments))
+                    || hir::explicit_import_in_replaced_jar(
+                        view.db,
+                        view.file,
+                        &import.segments,
+                        import.is_static,
+                    ) == Some(true))
         })
     };
     if !in_replaced_jar {
@@ -1070,7 +1076,8 @@ fn known_type_names(db: &dyn Db, file: SourceFile) -> Arc<FxHashSet<String>> {
                 return true;
             };
             let Some(class) = hir::resolve_import_class_visible(db, file, qualifier) else {
-                return true;
+                return hir::explicit_import_in_replaced_jar(db, file, &i.segments, true)
+                    .unwrap_or(true);
             };
             hir::member_type(db, class, last).is_none_or(|member| {
                 hir::class_header(db, member).is_none_or(|data| data.flags.is_static())
@@ -1627,6 +1634,9 @@ fn import_diagnostics(
             hir::resolve_import_class_visible(db, file, &segments).is_some()
                 || hir::class_in_replaced_jar(db, file, &segments)
         };
+        let resolved = resolved
+            || (!on_demand
+                && hir::explicit_import_in_replaced_jar(db, file, &segments, is_static).is_some());
         if !resolved && !borrowed_import(db, file, &segments, is_static, on_demand) {
             out.push(Diagnostic {
                 range: name.syntax().text_range(),
