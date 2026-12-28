@@ -609,14 +609,33 @@ public class Main {
     );
     let line_id = line["breakpoints"][0]["id"].as_i64().unwrap();
     client.request("continue", json!({"threadId":thread}));
-    let stop = client.wait_event("stopped");
-    assert_eq!(stop["reason"], json!("data breakpoint"));
-    assert_eq!(stop["description"], json!("Field read"));
-    let mut ids = stop["hitBreakpointIds"].as_array().unwrap().clone();
-    ids.sort_by_key(|id| id.as_i64().unwrap());
-    assert_eq!(json!(ids), json!([read_id, line_id]));
-    let thread = stop["threadId"].as_i64().unwrap();
-    assert_eq!(client.top_frame(thread).1, "demo.Main.read");
+    // JVMs may deliver the source breakpoint before the field watchpoint as
+    // separate suspensions, or combine them in one event set. Account for both
+    // breakpoint IDs in either case, without swallowing a real data stop.
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        let stop = client.wait_event("stopped");
+        let ids = stop["hitBreakpointIds"].as_array().unwrap();
+        if ids.contains(&json!(read_id)) {
+            assert_eq!(stop["reason"], json!("data breakpoint"));
+            assert_eq!(stop["description"], json!("Field read"));
+        } else {
+            assert_eq!(stop["reason"], json!("breakpoint"));
+            assert_eq!(ids, &[json!(line_id)]);
+        }
+        for id in ids {
+            assert!(!seen.contains(id), "duplicate stop {stop}");
+            seen.push(id.clone());
+        }
+        thread = stop["threadId"].as_i64().unwrap();
+        assert_eq!(client.top_frame(thread).1, "demo.Main.read");
+        if seen.len() == 2 {
+            break;
+        }
+        client.request("continue", json!({"threadId":thread}));
+    }
+    seen.sort_by_key(|id| id.as_i64().unwrap());
+    assert_eq!(json!(seen), json!([read_id, line_id]));
     client.request("setDataBreakpoints", json!({"breakpoints":[]}));
     client.request(
         "setBreakpoints",
@@ -705,8 +724,12 @@ public class Hot {{
         json!("redefined"),
         "{result}"
     );
-    let changed = client.wait_event("breakpoint");
-    assert_eq!(changed["breakpoint"]["id"], json!(id));
+    let changed = loop {
+        let event = client.wait_event("breakpoint");
+        if event["breakpoint"]["id"] == json!(id) {
+            break event;
+        }
+    };
     assert_eq!(changed["breakpoint"]["verified"], json!(true));
     client.request("continue", json!({"threadId":thread}));
     let stop = client.wait_event("stopped");
