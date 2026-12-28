@@ -167,9 +167,15 @@ impl std::fmt::Debug for ClassPath {
 }
 
 impl ClassPath {
-    /// 并行索引所有容器（命中磁盘缓存的直接读取），然后合并。同名的类 JDK 的那一份生效，
+    /// 并行索引所有容器（启用默认 `disk-cache` feature 时命中磁盘缓存的直接读取），然后合并。同名的类 JDK 的那一份生效，
     /// 不管容器的先后（javac 先查启动类路径）；其余按容器顺序，靠前的生效。放错路径的类编译器读不到，
     /// 别处都没有时才生效。
+    ///
+    /// Disable the default `disk-cache` feature to index without reading or
+    /// writing the on-disk cache. In-memory file stamps still track changes.
+    /// The `base-db` and `hir` libraries forward this feature; consumers using
+    /// them together should disable their default features too, since Cargo
+    /// combines enabled features from every dependency path.
     pub fn build(containers: Vec<Arc<dyn ClassContainer>>) -> ClassPath {
         let (content_keys, indexed): (Vec<_>, Vec<_>) = containers
             .par_iter()
@@ -910,7 +916,10 @@ mod tests {
         std::fs::write(&jar, "one").unwrap();
         // 索引刚建好的那一份下次总是换掉
         let indexed = build_jar();
-        assert!(!indexed.same_files(&build_jar()));
+        assert_eq!(
+            indexed.same_files(&build_jar()),
+            !cfg!(feature = "disk-cache")
+        );
         let first = build_jar();
         assert!(!missing.same_files(&first));
         assert!(first.same_files(&build_jar()));
