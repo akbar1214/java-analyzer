@@ -173,6 +173,29 @@ fn properties_keys(
         );
         scored.push((score - if deprecated { 1000 } else { 0 }, item));
     }
+    // Dynamic indexed / map element keys are contextual. Do not put them
+    // into the global completion index or infer arbitrary map names.
+    if let Some((parent, member)) = typed.rsplit_once('.') {
+        let query = member.to_lowercase();
+        for field in set.collection_element_properties(db, parent) {
+            let Some(score) = fuzzy_score(&query, &field.name) else {
+                continue;
+            };
+            let name = format!("{parent}.{}", field.name);
+            if scored.iter().any(|(_, item)| item.label == name) {
+                continue;
+            }
+            let insert_text = if has_separator {
+                name.clone()
+            } else {
+                format!("{name}=")
+            };
+            scored.push((
+                score,
+                key_item(name, insert_text, range, Some(field.ty), None, false, None),
+            ));
+        }
+    }
     finish(scored, config.limit, !typed.is_empty())
 }
 
@@ -199,6 +222,55 @@ fn yaml_keys(
     indent: usize,
     limit: usize,
 ) -> CompletionList {
+    let element_fields = set.collection_element_properties(db, parent);
+    if !element_fields.is_empty() {
+        // Keep the concrete list index / map key, including map-key spelling.
+        // Only suppress existing sibling fields in this exact element and
+        // YAML document. No nested template or arbitrary map key expansion.
+        let Some((doc_start, doc)) = yaml_document(&resource.text, usize::from(range.start()))
+        else {
+            return CompletionList::default();
+        };
+        let siblings: rustc_hash::FxHashSet<String> = spring::yaml_keys(doc)
+            .into_iter()
+            .filter_map(|(key, span)| {
+                let span = span + TextSize::from(doc_start as u32);
+                if span.contains_range(range) || range.contains_range(span) {
+                    return None;
+                }
+                let (head, name) = key.rsplit_once('.')?;
+                (head == parent).then(|| canonical(name))
+            })
+            .collect();
+        let query = typed.to_lowercase();
+        let scored = element_fields
+            .into_iter()
+            .filter_map(|field| {
+                if siblings.contains(&canonical(&field.name)) {
+                    return None;
+                }
+                let score = fuzzy_score(&query, &field.name)?;
+                let insert_text = if has_separator {
+                    field.name.clone()
+                } else {
+                    format!("{}: ", field.name)
+                };
+                Some((
+                    score,
+                    key_item(
+                        field.name,
+                        insert_text,
+                        range,
+                        Some(field.ty),
+                        None,
+                        false,
+                        None,
+                    ),
+                ))
+            })
+            .collect();
+        return finish(scored, limit, !typed.is_empty());
+    }
     if parent.contains('[') {
         return CompletionList::default();
     }
