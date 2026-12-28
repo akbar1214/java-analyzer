@@ -54,9 +54,11 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
 - **Nullness** tracks locals, parameters and `@Nullable` fields of `this` within a method; other
   fields and `@Nullable` calls use a heuristic. Source non-array reference fields with resolved
   JSpecify `@NonNull` or JetBrains `@NotNull` are checked on initialization and simple assignment
-  of definite null values or directly annotated nullable parameters/method results. Binary field
-  contracts, nullable alias provenance, array field/element writes and scope-default field writes
-  are not modeled. Scope defaults are not inherited
+  of definite null values or directly annotated nullable source parameters/method results.
+  Binary reference fields with the same exact root/declaration annotation identities are checked
+  on simple assignment, except nested reference types whose enclosing-type annotations may be
+  ambiguous. Nullable alias provenance, binary nullable RHS provenance, array field/element writes
+  and scope-default field writes are not modeled. Scope defaults are not inherited
   by overrides and cover only parameters and return values. For library classes, the checker reads
   defaults from the class and its enclosing classes, plus `package-info.class` and `module-info.class` in the
   same container. A try-with-resources resource is checked against `AutoCloseable` when its

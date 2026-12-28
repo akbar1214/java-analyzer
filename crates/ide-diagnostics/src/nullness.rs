@@ -926,14 +926,33 @@ fn explicit_known_annotation(
     found
 }
 
-/// Cache the proof of the source field contract, rather than attach a foreign
-/// declaration's entire syntax to every caller's inference dependencies.
+/// Cache the proof of the field contract, rather than attach a foreign
+/// declaration's syntax or class-file metadata to every caller's inference dependencies.
 #[salsa::tracked]
 fn known_nonnull_field_contract<'db>(db: &'db dyn Db, key: hir::ClassKey<'db>, idx: u32) -> bool {
     let class = key.id(db);
     let prove = || -> Option<bool> {
         if !hir::class_header(db, class)?.is_source {
-            return None;
+            let names = hir::binary_field_annotation_names(db, FieldId { class, idx })?;
+            let mut found = false;
+            for name in &names {
+                if NullAnnotation::from_name(name) == NullAnnotation::Unknown {
+                    continue;
+                }
+                // A declaration+TYPE_USE annotation such as JetBrains
+                // NotNull is present twice in class files. Both occurrences
+                // prove the same contract. Any differently named nullness
+                // annotation (including counterfeit or conditional markers)
+                // prevents a definitive conclusion.
+                if !matches!(
+                    name.as_str(),
+                    "org/jspecify/annotations/NonNull" | "org/jetbrains/annotations/NotNull"
+                ) {
+                    return Some(false);
+                }
+                found = true;
+            }
+            return Some(found);
         }
         let field = hir::field_data(db, FieldId { class, idx })?;
         let file = hir::class_decl_file(db, class)?;
