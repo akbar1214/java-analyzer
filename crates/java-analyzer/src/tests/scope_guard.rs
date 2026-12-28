@@ -79,6 +79,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "ide-db/editorconfig.rs::editorconfig_files",
             "ide-db/editorconfig.rs::java_editorconfig_tracked",
             "ide/assists/package_mismatch.rs::move_file_to_package",
+            "ide/assists/package_mismatch.rs::preserves_module_packages",
             "ide/beans.rs::module_visibility",
             "ide/extract_superclass.rs::destination_exists",
             "ide/lib.rs::class_stub_outside_class_path",
