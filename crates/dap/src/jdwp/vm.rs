@@ -238,6 +238,7 @@ pub struct ClassInfo {
     pub superclass: Option<Option<u64>>,
     pub interfaces: Option<Rc<Vec<u64>>>,
     pub modifiers: Option<i32>,
+    pub class_loader: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1054,10 +1055,26 @@ impl Vm {
 
     /// 加载这个类的类加载器；启动类加载器为 0。
     pub fn class_loader(&self, class: u64) -> anyhow::Result<u64> {
+        // A reference type's loader never changes and type IDs are not
+        // reused. Avoid a JDWP round trip for every displayed map entry.
+        if let Some(loader) = self
+            .classes
+            .borrow()
+            .get(&class)
+            .and_then(|c| c.class_loader)
+        {
+            return Ok(loader);
+        }
         let mut w = self.writer();
         w.ref_type(class);
         let data = self.send(cmd::RT_CLASS_LOADER, w.finish())?;
-        Reader::new(&data, self.sizes).object()
+        let loader = Reader::new(&data, self.sizes).object()?;
+        self.classes
+            .borrow_mut()
+            .entry(class)
+            .or_default()
+            .class_loader = Some(loader);
+        Ok(loader)
     }
 
     pub(crate) fn array_leaves_known_initialized(&self, arrays: &[u64]) -> bool {
