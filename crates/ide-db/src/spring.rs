@@ -1403,7 +1403,7 @@ app:
     fn yaml_flow_mapping_does_not_publish_partial_or_unsupported_entries() {
         for value in [
             "{first: ok, broken",
-            "{first: ok, second: [a, b]}",
+            "{first: ok, second: [a,, b]}",
             "{first: &alias value, second: *alias}",
             "{<<: *defaults, first: ok}",
             "{first: ok} trailing",
@@ -1428,7 +1428,7 @@ app:
                 .collect::<Vec<_>>(),
             ["probe", "after"]
         );
-        let text = "app:\n  users:\n    - {first: ok, second: [a, b]}\n    - {first: fine}\n";
+        let text = "app:\n  users:\n    - {first: ok, second: [a,, b]}\n    - {first: fine}\n";
         let got = collect(text, true);
         assert_eq!(
             got.iter()
@@ -1451,6 +1451,136 @@ app:
             config_cursor("application.yml", text, TextSize::from(3)),
             Some(ConfigCursor::Key { .. })
         ));
+    }
+
+    #[test]
+    fn yaml_flow_sequence_flattened_values_and_exact_spans() {
+        // Flattened by Spring Boot 3.5 YamlPropertySourceLoader, including empty lists.
+        let text = r##"app:
+  hosts: [alpha, beta, 'a,b', "#literal", true, YES, null, NuLl]
+  objects: [{name: alice, port: 80}, {name: bob, port: 81}]
+  nested: [[1, 2], [3], []]
+  empty: []
+  map-list: [{items: [a,b]}, {}]
+  mixed: [null, '', {}, [], {name: foo}, [a,b], false]
+  list-list:
+    - [x,y]
+    - [z]
+  after: done
+"##;
+        let got = collect(text, true);
+        let entries: Vec<(&str, &str)> = got
+            .iter()
+            .map(|(k, v, _)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(
+            entries,
+            [
+                ("app.hosts[0]", "alpha"),
+                ("app.hosts[1]", "beta"),
+                ("app.hosts[2]", "a,b"),
+                ("app.hosts[3]", "#literal"),
+                ("app.hosts[4]", "true"),
+                ("app.hosts[5]", "true"),
+                ("app.hosts[6]", ""),
+                ("app.hosts[7]", "NuLl"),
+                ("app.objects[0].name", "alice"),
+                ("app.objects[0].port", "80"),
+                ("app.objects[1].name", "bob"),
+                ("app.objects[1].port", "81"),
+                ("app.nested[0][0]", "1"),
+                ("app.nested[0][1]", "2"),
+                ("app.nested[1][0]", "3"),
+                ("app.nested[2]", ""),
+                ("app.empty", ""),
+                ("app.map-list[0].items[0]", "a"),
+                ("app.map-list[0].items[1]", "b"),
+                ("app.mixed[0]", ""),
+                ("app.mixed[1]", ""),
+                ("app.mixed[3]", ""),
+                ("app.mixed[4].name", "foo"),
+                ("app.mixed[5][0]", "a"),
+                ("app.mixed[5][1]", "b"),
+                ("app.mixed[6]", "false"),
+                ("app.list-list[0][0]", "x"),
+                ("app.list-list[0][1]", "y"),
+                ("app.list-list[1][0]", "z"),
+                ("app.after", "done")
+            ]
+        );
+        assert_eq!(got[2].2, "'a,b'");
+        assert_eq!(got[8].2, "name");
+        assert_eq!(got[15].2, "[]");
+        assert_eq!(got[16].2, "empty");
+        let parents = yaml_keys(text);
+        assert_eq!(
+            parents.iter().filter(|(key, _)| key == "app.empty").count(),
+            1
+        );
+        assert_eq!(
+            parents.iter().filter(|(key, _)| key == "app.hosts").count(),
+            1
+        );
+        let offset = TextSize::from((text.find("name: alice").unwrap() + 2) as u32);
+        assert_eq!(
+            config_key_at("application.yml", text, offset).unwrap().0,
+            "app.objects[0].name"
+        );
+    }
+
+    #[test]
+    fn yaml_flow_sequence_roots_and_opaque_malformed_entries() {
+        for text in ["server:\n  [a, b,]\n", "server: [a,b,]\n"] {
+            let got = collect(text, true);
+            assert_eq!(
+                got.iter()
+                    .map(|(k, v, _)| (k.as_str(), v.as_str()))
+                    .collect::<Vec<_>>(),
+                [("server[0]", "a"), ("server[1]", "b")]
+            );
+        }
+        let root = collect("[a, {name: x}, []]", true);
+        assert_eq!(
+            root.iter()
+                .map(|(k, v, _)| (k.as_str(), v.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("document[0]", "a"),
+                ("document[1].name", "x"),
+                ("document[2]", "")
+            ]
+        );
+        for text in [
+            "probe: [a, &anchor b]\nafter: 1\n",
+            "probe: [a, b,\n  fake: 2\nafter: 1\n",
+            "probe: [a, [bad]\nafter: 1\n",
+            "probe: [a,,b]\nafter: 1\n",
+            "probe: [a, b: c]\nafter: 1\n",
+        ] {
+            assert_eq!(
+                collect(text, true)
+                    .iter()
+                    .map(|(k, _, _)| k.as_str())
+                    .collect::<Vec<_>>(),
+                ["probe", "after"],
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn yaml_flow_sequence_cursor_does_not_replace_entire_inline_value() {
+        for text in [
+            "probe: [alpha, beta]",
+            "app:\n  nested:\n    - [alpha, beta]",
+            "[alpha, beta]",
+        ] {
+            let at = TextSize::from((text.find("alpha").unwrap() + 1) as u32);
+            assert!(
+                config_cursor("application.yml", text, at).is_none(),
+                "{text}"
+            );
+        }
     }
 
     #[test]
