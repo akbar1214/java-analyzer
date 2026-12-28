@@ -23,6 +23,49 @@ fn node_at(root: &SyntaxNode, range: TextRange) -> Option<SyntaxNode> {
     }
 }
 
+// Java evaluates an expression-qualified static field access even when the
+// field is a compile-time constant (JLS 15.11.1). Only discard qualifiers
+// whose evaluation cannot cause observable effects or throw.
+fn discardable_constant_qualifier(
+    ctx: &AssistCtx<'_>,
+    file: base_db::SourceFile,
+    mut expr: ast::Expr,
+) -> bool {
+    while let ast::Expr::ParenExpr(paren) = expr {
+        let Some(inner) = paren.expr() else {
+            return false;
+        };
+        expr = inner;
+    }
+    match expr {
+        ast::Expr::ThisExpr(_) | ast::Expr::SuperExpr(_) => true,
+        ast::Expr::NameExpr(name) => name
+            .name_ref()
+            .and_then(|name| ctx.sema.classify_name_ref(file, &name))
+            .is_some_and(|def| matches!(def, Definition::Class(_) | Definition::Local(_))),
+        // A qualified type name has no runtime evaluation. Prove every
+        // segment is a package or class, rather than dropping a field read.
+        ast::Expr::FieldAccess(access) => access.syntax().descendants().all(|node| {
+            if ast::Expr::can_cast(node.kind())
+                && !matches!(
+                    node.kind(),
+                    SyntaxKind::FIELD_ACCESS | SyntaxKind::NAME_EXPR
+                )
+            {
+                return false;
+            }
+            let Some(name) = ast::NameRef::cast(node) else {
+                return true;
+            };
+            matches!(
+                ctx.sema.classify_name_ref(file, &name),
+                Some(Definition::Class(_) | Definition::Package(_))
+            )
+        }),
+        _ => false,
+    }
+}
+
 /// `static final` 常量：把所有引用换成它的初值，删掉声明。
 ///
 /// 初值里不能有名字（只由字面量和运算符组成），这样在任何地方展开都表示同样的值；
@@ -177,6 +220,14 @@ pub(super) fn inline_constant(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         let Some(target_expr) = ast::Expr::cast(target.clone()) else {
             return;
         };
+        if let ast::Expr::FieldAccess(access) = &target_expr {
+            if !access
+                .receiver()
+                .is_some_and(|receiver| discardable_constant_qualifier(ctx, file, receiver))
+            {
+                return;
+            }
+        }
         // 被赋值的位置（不应该出现，final）放弃
         if target
             .parent()
