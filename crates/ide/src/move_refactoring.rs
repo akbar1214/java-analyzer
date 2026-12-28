@@ -126,75 +126,6 @@ impl Builder {
     }
 }
 
-#[cfg(test)]
-mod builder_tests {
-    use super::*;
-
-    fn edit(start: u32, end: u32, text: &str) -> TextEdit {
-        TextEdit::replace(
-            TextRange::new(TextSize::from(start), TextSize::from(end)),
-            text,
-        )
-    }
-
-    #[test]
-    fn builder_rejects_conflicting_move_edits_atomically() {
-        let file = crate::FileId(0);
-        for (first, second) in [
-            (edit(2, 8, "outer"), edit(4, 6, "inner")),
-            (edit(2, 6, "a"), edit(4, 8, "b")),
-            (edit(2, 6, "a"), edit(2, 6, "b")),
-            (edit(2, 8, "a"), edit(4, 4, "insert")),
-        ] {
-            let builder = Builder {
-                edits: vec![(file, first), (file, second)],
-                creates: vec![(file, "Other.java".into(), "class Other {}".into())],
-                renames: vec![(file, "Moved.java".into())],
-            };
-            assert!(builder.finish().is_err());
-        }
-    }
-
-    #[test]
-    fn builder_keeps_boundary_inserts_deduplicates_and_preserves_operation_order() {
-        let file = crate::FileId(0);
-        let other = crate::FileId(1);
-        let builder = Builder {
-            edits: vec![
-                (file, edit(2, 6, "replacement")),
-                (file, edit(2, 2, "first")),
-                (file, edit(2, 2, "second")),
-                (file, edit(2, 2, "first")), // duplicate from another reference
-                (file, edit(6, 6, "suffix")),
-                (file, edit(6, 6, "suffix")),
-                (file, edit(6, 8, "adjacent")),
-                (other, edit(2, 6, "separate")),
-            ],
-            creates: vec![(file, "Other.java".into(), "class Other {}".into())],
-            renames: vec![(other, "Moved.java".into())],
-        };
-        let change = builder.finish().unwrap();
-        assert_eq!(
-            change.edits,
-            vec![
-                (
-                    file,
-                    vec![
-                        edit(2, 6, "firstsecondreplacement"),
-                        edit(6, 8, "suffixadjacent")
-                    ]
-                ),
-                (other, vec![edit(2, 6, "separate")]),
-            ]
-        );
-        assert_eq!(
-            change.file_creates,
-            vec![(file, "Other.java".to_owned(), "class Other {}".to_owned())]
-        );
-        assert_eq!(change.file_renames, vec![(other, "Moved.java".to_owned())]);
-    }
-}
-
 fn fail(message: impl Into<String>) -> Vec<String> {
     vec![message.into()]
 }
@@ -4354,5 +4285,74 @@ pub(crate) fn move_edit(
             "Unknown move destination kind `{}`",
             other
         ))),
+    }
+}
+
+#[cfg(test)]
+mod builder_tests {
+    use super::*;
+
+    fn edit(start: u32, end: u32, text: &str) -> TextEdit {
+        TextEdit::replace(
+            TextRange::new(TextSize::from(start), TextSize::from(end)),
+            text,
+        )
+    }
+
+    #[test]
+    fn builder_rejects_conflicting_move_edits_atomically() {
+        let file = crate::FileId(0);
+        for (first, second) in [
+            (edit(2, 8, "outer"), edit(4, 6, "inner")),
+            (edit(2, 6, "a"), edit(4, 8, "b")),
+            (edit(2, 6, "a"), edit(2, 6, "b")),
+            (edit(2, 8, "a"), edit(4, 4, "insert")),
+        ] {
+            let builder = Builder {
+                edits: vec![(file, first), (file, second)],
+                creates: vec![(file, "Other.java".into(), "class Other {}".into())],
+                renames: vec![(file, "Moved.java".into())],
+            };
+            assert!(builder.finish().is_err());
+        }
+    }
+
+    #[test]
+    fn builder_keeps_boundary_inserts_deduplicates_and_preserves_operation_order() {
+        let file = crate::FileId(0);
+        let other = crate::FileId(1);
+        let builder = Builder {
+            edits: vec![
+                (file, edit(2, 6, "replacement")),
+                (file, edit(2, 2, "first")),
+                (file, edit(2, 2, "second")),
+                (file, edit(2, 2, "first")), // duplicate from another reference
+                (file, edit(6, 6, "suffix")),
+                (file, edit(6, 6, "suffix")),
+                (file, edit(6, 8, "adjacent")),
+                (other, edit(2, 6, "separate")),
+            ],
+            creates: vec![(file, "Other.java".into(), "class Other {}".into())],
+            renames: vec![(other, "Moved.java".into())],
+        };
+        let change = builder.finish().unwrap();
+        assert_eq!(
+            change.edits,
+            vec![
+                (
+                    file,
+                    vec![
+                        edit(2, 6, "firstsecondreplacement"),
+                        edit(6, 8, "suffixadjacent")
+                    ]
+                ),
+                (other, vec![edit(2, 6, "separate")]),
+            ]
+        );
+        assert_eq!(
+            change.file_creates,
+            vec![(file, "Other.java".to_owned(), "class Other {}".to_owned())]
+        );
+        assert_eq!(change.file_renames, vec![(other, "Moved.java".to_owned())]);
     }
 }
