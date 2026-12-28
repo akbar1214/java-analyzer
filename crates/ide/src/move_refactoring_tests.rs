@@ -839,6 +839,72 @@ public class Anchor {}
 }
 
 #[test]
+fn package_move_preserves_protected_access_only_when_valid_across_packages() {
+    let helper = "public class Helper {
+        protected int field = 7;
+        protected int value() { return 8; }
+        protected static int count = 9;
+        protected static int stat() { return 10; }
+        protected Helper() {}
+        protected static class Nested {}
+    }";
+    for (subject, safe) in [
+        ("public class Subject { int f(Helper h) { return h.field; } }", false),
+        ("public class Subject { int f(Helper h) { return h.value(); } }", false),
+        ("public class Subject { int f() { return Helper.count + Helper.stat(); } }", false),
+        ("public class Subject { Helper.Nested n; }", false),
+        ("public class Subject { Helper f() { return new Helper(); } }", false),
+        ("public class Subject extends Helper { Helper f() { return new Helper(); } }", false),
+        ("public class Subject { java.util.function.Supplier<Helper> f() { return Helper::new; } }", false),
+        ("public class Subject { Helper f() { return new Helper() {}; } }", true),
+        ("public class Subject extends Helper { Subject() { super(); } }", true),
+        ("public class Subject extends Helper {}", true),
+        ("public class Subject extends Helper { int f(Helper h) { return h.field + h.value(); } }", false),
+        ("public class Subject extends Helper { int f(Subject s) { return s.field + s.value() + this.field + super.value() + field + value(); } }", true),
+        ("public class Subject extends Helper { int f() { return Helper.count + Helper.stat() + count + stat(); } }", true),
+        ("public class Subject extends Helper { Helper.Nested n; }", true),
+        ("public class Subject extends Helper { class Inner { int f(Subject s) { return field + s.value() + Subject.this.field; } } }", true),
+        ("public class Subject extends Helper { class Inner { int f(Helper h) { return h.field; } } }", false),
+        ("public class Subject extends Helper { java.util.function.ToIntFunction<Helper> f() { return Helper::value; } }", false),
+        ("public class Subject extends Helper { java.util.function.ToIntFunction<Subject> f() { return Subject::value; } }", true),
+        ("public class Subject extends Helper { java.util.function.IntSupplier f(Helper h) { return h::value; } }", false),
+        ("public class Subject extends Helper { java.util.function.IntSupplier f(Subject s) { return s::value; } }", true),
+        ("import static a.Helper.stat; public class Subject extends Helper { int f() { return stat(); } }", false),
+        ("public class Subject extends Helper { <T extends Subject> int f(T s) { return s.field; } }", true),
+        ("public class Subject extends Helper { <T extends Helper> int f(T s) { return s.field; } }", false),
+    ] {
+        let fx = fixture(&format!("//- /a/Subject.java\npackage a;\n{subject}\n//- /a/Helper.java\npackage a;\n{helper}\n//- /b/Anchor.java\npackage b; public class Anchor {{}}\n"));
+        let result = crate::move_class::move_to_package_checked(
+            &fx.db, fx.file_by_path("/a/Subject.java").file_id, "b",
+        );
+        assert_eq!(result.is_ok(), safe, "{subject}: {result:?}");
+    }
+}
+
+#[test]
+fn package_move_checks_incoming_protected_access_and_preserves_public_overloads() {
+    for (subject, helper, safe) in [
+        ("public class Subject { protected int value() { return 7; } }",
+         "public class Helper { int f(Subject s) { return s.value(); } }", false),
+        ("public class Subject { protected int value() { return 7; } }",
+         "public class Helper extends Subject { int f(Helper h) { return h.value() + super.value(); } }", true),
+        ("public class Subject { int f(Helper h) { return h.value(7); } }",
+         "public class Helper { protected int value() { return 0; } public int value(int n) { return n; } }", true),
+    ] {
+        let fx = fixture(&format!("//- /a/Subject.java\npackage a;\n{subject}\n//- /a/Helper.java\npackage a;\n{helper}\n//- /b/Anchor.java\npackage b; public class Anchor {{}}\n"));
+        let result = crate::move_class::move_to_package_checked(
+            &fx.db, fx.file_by_path("/a/Subject.java").file_id, "b",
+        );
+        assert_eq!(result.is_ok(), safe, "{subject}: {result:?}");
+        let moves = [
+            (fx.file_by_path("/a/Subject.java").file_id, "b".to_owned()),
+            (fx.file_by_path("/a/Helper.java").file_id, "b".to_owned()),
+        ];
+        assert!(crate::move_class::move_files_checked(&fx.db, &moves).is_ok());
+    }
+}
+
+#[test]
 fn static_erasure_clash_is_refused() {
     let fx = fixture(
         r#"
