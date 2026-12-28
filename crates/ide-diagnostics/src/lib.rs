@@ -13582,6 +13582,71 @@ class AV2 { @An(new String()) void m() {} }
     }
 
     #[test]
+    fn unchecked_varargs_call_array_creation() {
+        let diags = check(
+            r#"
+import java.util.List;
+class Main<T> {
+    @SuppressWarnings("unchecked") static void collect(List<String>... items) {}
+    @SuppressWarnings("unchecked") static <E> void spread(E... items) {}
+    @SafeVarargs static void safe(List<String>... items) {}
+    static void reifiable(List<?>... items) {}
+    @SuppressWarnings("unchecked") void member(T... items) {}
+    @SuppressWarnings("unchecked") Main(T... items) {}
+    static <E> E any() { return null; }
+    void use(List<String> single, List<String>[] array, Main<List<String>> box) {
+        collect();
+        collect(single);
+        collect(single, single);
+        collect(array);
+        collect(null);
+        collect(any());
+        Main.<List<String>>spread(single);
+        Main.<List<String>>spread(array);
+        Main.<List<?>>spread(single);
+        safe(single);
+        reifiable(single);
+        box.member(single);
+        new Main<List<String>>(single);
+        new Main<List<String>>(array);
+    }
+    @SuppressWarnings("unchecked") void suppressed(List<String> single) {
+        collect(single);
+    }
+    void incomplete(Missing unknown) {
+        collect(unknown);
+    }
+}
+class Shadow {
+    @interface SafeVarargs {}
+    @SafeVarargs @SuppressWarnings("unchecked") static void unsafe(List<String>... args) {}
+    void use(List<String> value) { unsafe(value); }
+}
+//- /SafeVarargs.java
+package java.lang;
+public @interface SafeVarargs {}
+"#,
+        );
+        let warnings: Vec<_> = diags
+            .into_iter()
+            .filter(|(code, _)| *code == DiagnosticCode::Unchecked)
+            .map(|(_, text)| text)
+            .collect();
+        assert_eq!(
+            warnings,
+            [
+                "collect",
+                "collect",
+                "collect",
+                "spread",
+                "member",
+                "Main<List<String>>",
+                "unsafe",
+            ]
+        );
+    }
+
+    #[test]
     fn unchecked_varargs_declarations() {
         let diagnostics = check(
             r#"
