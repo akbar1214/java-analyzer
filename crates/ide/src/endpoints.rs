@@ -2390,6 +2390,54 @@ package partial;
         );
     }
 
+    #[test]
+    fn fallback_contract_uniqueness_is_scoped_to_each_shared_window() {
+        use std::sync::Arc;
+        let fx = test_fixture::fixture(
+            r#"
+//- /first/api/Unique.java
+package api;
+interface Unique { @GetMapping("/scoped/value") String value(); }
+//- /first/controller/Controller.java
+package controller;
+@RestController class Controller implements Unique { public String value(){ return ""; } }
+//- /second/unrelated/Unique.java
+package unrelated;
+interface Unique { String value(); }
+"#,
+        );
+        let api = fx.file_by_path("/first/api/Unique.java").file_id;
+        let controller = fx.file_by_path("/first/controller/Controller.java").file_id;
+        let unrelated = fx.file_by_path("/second/unrelated/Unique.java").file_id;
+        let mut host = crate::AnalysisHost::new();
+        host.db = fx.db;
+        let scope_files = |window, files: &[base_db::FileId]| {
+            (
+                window,
+                Arc::new(base_db::WindowProject::default()),
+                base_db::WindowFiles {
+                    open: files.iter().copied().collect(),
+                    ..Default::default()
+                },
+            )
+        };
+        host.set_windows(vec![
+            scope_files(1, &[api, controller]),
+            scope_files(2, &[unrelated]),
+            scope_files(3, &[api, controller, unrelated]),
+        ]);
+        let first = super::endpoints(&host.db, host.window_scope(1));
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert_eq!(first[0].name.as_str(), "GET /scoped/value");
+        assert_eq!(
+            first[0].file,
+            crate::navigation::NavFile::Source(controller)
+        );
+        assert!(super::endpoints(&host.db, host.window_scope(2)).is_empty());
+        assert!(super::endpoints(&host.db, host.window_scope(3)).is_empty());
+        assert!(super::endpoints(&host.db, base_db::WindowScope::All).is_empty());
+    }
+
     /// #182：抽象基类上的处理方法，用具体子类的类级前缀，端点在基类的方法声明上。
     /// 基类自己的那条仍然保留。
     #[test]
