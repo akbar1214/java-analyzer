@@ -1920,6 +1920,74 @@ import org.springframework.stereotype.Component;
     }
 
     #[test]
+    fn custom_qualifier_literal_attributes_and_factory_type_precedence_are_conservative() {
+        let fx = test_fixture::fixture(
+            r#"
+//- /java/lang/annotation/Retention.java
+package java.lang.annotation; public @interface Retention { RetentionPolicy value(); }
+//- /java/lang/annotation/RetentionPolicy.java
+package java.lang.annotation; public enum RetentionPolicy { SOURCE, CLASS, RUNTIME }
+//- /org/springframework/beans/factory/annotation/Qualifier.java
+package org.springframework.beans.factory.annotation; public @interface Qualifier { String value() default ""; }
+//- /p/Fixture.java
+package p;
+import java.lang.annotation.*;
+import org.springframework.beans.factory.annotation.Qualifier;
+@interface Bean { String value() default ""; }
+@interface Autowired { boolean required() default true; }
+@interface Primary {}
+@Qualifier @Retention(RetentionPolicy.RUNTIME) @interface Mode { boolean enabled() default true; int limit() default 1; }
+@Qualifier @Retention(RetentionPolicy.RUNTIME) @interface Zone { String value(); }
+@Qualifier @Retention(RetentionPolicy.CLASS) @interface CompileOnly {}
+@Qualifier("fixed") @Retention(RetentionPolicy.RUNTIME) @interface Fixed {}
+@Qualifier @Retention(RetentionPolicy.RUNTIME) @interface Opaque { Class<?> value(); }
+interface PrimitiveService {}
+interface FactoryService {}
+@Zone("type") class Impl implements FactoryService {}
+class Config {
+ @Bean @Mode PrimitiveService defaults(){return null;}
+ @Bean @Primary @Mode(enabled=false,limit=3) PrimitiveService other(){return null;}
+ @Bean Impl typeBean(){return null;}
+ @Bean @Zone("method") Impl methodBean(){return null;}
+}
+class Consumer {
+ @Autowired @Mode PrimitiveService defaults;
+ @Autowired @Mode(enabled=false,limit=3) PrimitiveService explicit;
+ @Autowired(required=false) @Mode(limit=9) PrimitiveService absent;
+ @Autowired @Zone("type") FactoryService type;
+ @Autowired @Zone("method") FactoryService method;
+ @Autowired @CompileOnly PrimitiveService compileOnly;
+ @Autowired @Fixed PrimitiveService fixed;
+ @Autowired @Opaque(Impl.class) PrimitiveService unsupported;
+}
+"#,
+        );
+        let file = fx.file_by_path("/p/Fixture.java");
+        let markers = super::bean_markers(&fx.db, file.source);
+        let actual: Vec<_> = markers
+            .iter()
+            .filter(|m| m.direction == super::BeanMarkerDirection::ToBean)
+            .map(|m| {
+                assert_eq!(m.targets.len(), 1, "{m:?}");
+                (
+                    m.name.as_str(),
+                    m.targets[0].label.split(" · ").next().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                ("defaults", "defaults"),
+                ("explicit", "other"),
+                ("type", "typeBean"),
+                ("method", "methodBean"),
+                ("compileOnly", "other")
+            ]
+        );
+    }
+
+    #[test]
     fn default_bean_names() {
         assert_eq!(decapitalize("OwnerService"), "ownerService");
         assert_eq!(decapitalize("URLParser"), "URLParser");
