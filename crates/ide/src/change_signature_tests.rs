@@ -1005,3 +1005,52 @@ fn dialog_checked_throws_addition_checks_overriding_call_sites() {
         assert_eq!(actual.is_ok(), allowed, "{actual:?}");
     }
 }
+
+#[test]
+fn dialog_checked_throws_additions_respect_override_type_scope() {
+    let fx = fixture(
+        r#"
+//- /a/Base.java
+package a;
+import java.io.IOException;
+public class Base { public void tar$0get() {} }
+//- /b/Sub.java
+package b;
+public class Sub extends a.Base { @Override public void target() {} }
+"#,
+    );
+    let mut request = crate::ChangeSignatureRequest {
+        is_constructor: false,
+        modifier: "public".into(),
+        return_type: "void".into(),
+        method_name: "target".into(),
+        parameters: Vec::new(),
+        exceptions: vec!["IOException".into()],
+    };
+    assert!(dialog_edit(&fx, &mut request).is_err());
+    request.exceptions = vec!["java.io.IOException".into()];
+    let files = dialog_edit(&fx, &mut request).unwrap();
+    for path in ["/a/Base.java", "/b/Sub.java"] {
+        assert!(file_text(&files, path).contains("throws java.io.IOException"));
+    }
+}
+
+#[test]
+fn dialog_checked_throws_additions_skip_unrelated_overloads() {
+    let fx = fixture(
+        "class Main { static void tar$0get(int x) {} static void target(String x) {} static void caller() { target(\"x\"); } }",
+    );
+    let mut request = crate::ChangeSignatureRequest {
+        is_constructor: false,
+        modifier: "".into(),
+        return_type: "void".into(),
+        method_name: "target".into(),
+        parameters: vec![crate::ChangeSignatureParameterEdit {
+            name: "x".into(),
+            ty: "int".into(),
+            default_value: None,
+        }],
+        exceptions: vec!["java.io.IOException".into()],
+    };
+    assert!(dialog_edit(&fx, &mut request).is_ok());
+}
