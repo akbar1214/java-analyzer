@@ -73,7 +73,8 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   - Moving a file to another package does not check its own uses of package-private members or
     types of the old package.
   - A file that only uses a static import gets an unused import after a move.
-  - `Builder::finish` drops overlapping edits silently.
+  - Compatible nested type-reference and boundary insertion edits are preserved. A checked Move
+    refuses genuine conflicting text edits atomically instead of returning a partial move.
   - An instance-method move leaves call sites it cannot rewrite (a receiver with side effects, a
     method reference, an instance that cannot be named) as warnings for a manual update instead
     of applying a wrong edit.
