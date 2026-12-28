@@ -291,6 +291,34 @@ fn method_ref_rest(p: &mut Parser<'_>) {
     }
 }
 
+/// The unqualified explicit invocation grammar is `<TypeArguments> this(..)`
+/// or `<TypeArguments> super(..)` (JLS 8.8.7.1). Require a complete prefix:
+/// a leading '<' also starts a recovered generic member declaration.
+pub(super) fn at_explicit_constructor_type_args(p: &Parser<'_>) -> bool {
+    if !p.at(T![<]) {
+        return false;
+    }
+    let mut i = 1;
+    loop {
+        let start = types::skip_annotations(p, i);
+        let Some(end) = types::scan_type(p, i) else {
+            return false;
+        };
+        // Method/constructor witnesses must be reference types, not a
+        // standalone primitive or wildcard. Primitive arrays are references.
+        if p.nth(start).is_primitive_type_keyword() && p.nth(end - 1) != R_BRACK {
+            return false;
+        }
+        match p.nth(end) {
+            COMMA => i = end + 1,
+            GT => {
+                return matches!(p.nth(end + 1), THIS_KW | SUPER_KW) && p.nth(end + 2) == L_PAREN;
+            }
+            _ => return false,
+        }
+    }
+}
+
 fn primary_expr(p: &mut Parser<'_>) -> Option<CompletedMarker> {
     let kind = p.current();
     if kind.is_literal() {
@@ -315,6 +343,20 @@ fn primary_expr(p: &mut Parser<'_>) -> Option<CompletedMarker> {
             } else {
                 Some(m.complete(p, NAME_EXPR))
             }
+        }
+        LT if at_explicit_constructor_type_args(p) => {
+            let m = p.start();
+            types::type_arg_list(p);
+            let target = p.start();
+            let kind = if p.at(T![this]) {
+                THIS_EXPR
+            } else {
+                SUPER_EXPR
+            };
+            p.bump_any();
+            target.complete(p, kind);
+            arg_list(p);
+            Some(m.complete(p, EXPLICIT_CONSTRUCTOR_CALL))
         }
         THIS_KW => {
             let m = p.start();
