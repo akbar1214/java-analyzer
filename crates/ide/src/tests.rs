@@ -4878,6 +4878,73 @@ fn assist_extract_single_occurrence_has_no_replace_all_variant() {
 }
 
 #[test]
+fn assist_extract_field_keeps_local_dependent_evaluation_at_the_original_site() {
+    for (source, selected, expected) in [
+        (
+            "class Main {\n    int count;\n    boolean tick(int n) { count++; return n > 0; }\n    boolean f(boolean enabled, int n) { return enabled && tick(n); }\n}\n",
+            "tick(n)",
+            "return enabled && (this.tick = tick(n));",
+        ),
+        (
+            "class Main {\n    int f(int n) {\n        int count = 0;\n        while (n < 3) { n++; count++; }\n        return count;\n    }\n}\n",
+            "n < 3",
+            "while ((this.extracted = n < 3))",
+        ),
+        (
+            "class Main {\n    int sum(int a, int b) { return 10 * a + b; }\n    int f(int n) { return sum(n++, n * 2); }\n}\n",
+            "n * 2",
+            "return sum(n++, (this.extracted = n * 2));",
+        ),
+        (
+            "class Main {\n    int f() { int a = 1, b = a + 1; return b; }\n}\n",
+            "a + 1",
+            "int a = 1, b = (this.extracted = a + 1);",
+        ),
+        (
+            "class Main {\n    static int extracted;\n    static int f(int extracted2, int n) { return n++ + n * 2; }\n}\n",
+            "n * 2",
+            "return n++ + (extracted3 = n * 2);",
+        ),
+        (
+            "class Main {\n    int tick(int n) { return n + 1; }\n    void f(int n) { if (n > 0) tick(n); }\n}\n",
+            "tick(n)",
+            "if (n > 0) this.tick = tick(n);",
+        ),
+        (
+            "class Main {\n    int tick(int n) { return n + 1; }\n    void f(int n) { for (; n < 3; tick(n)) { n++; } }\n}\n",
+            "tick(n)",
+            "for (; n < 3; this.tick = tick(n))",
+        ),
+    ] {
+        let edited = assist_on_selection(source, selected, "extract_field").expect(source);
+        assert!(edited.contains(expected), "{edited}");
+    }
+
+    let source = "class Base { Base(int n) {} }\nclass Main extends Base {\n    Main(int a) { super(a + 1); }\n}\n";
+    assert!(assist_on_selection(source, "a + 1", "extract_field").is_none());
+
+    // A reference/target-typed value must not be moved out of its conditional
+    // context or assigned to a field under a different target type.
+    let source = "class Main {\n    String get(String s) { return s.trim(); }\n    String f(boolean enabled, String s) { return enabled ? get(s) : \"\"; }\n}\n";
+    assert!(assist_on_selection(source, "get(s)", "extract_field").is_none());
+
+    let source = "class Main {\n    String f(String s) { return s.trim(); }\n}\n";
+    assert!(assist_on_selection(source, "s.trim()", "extract_field").is_some());
+
+    let source = "class Main {\n    int base = 3;\n    int f(int a) {\n        int total = a * base;\n        return total;\n    }\n}\n";
+    let edited = assist_on_selection(source, "a * base", "extract_field").unwrap();
+    assert!(
+        edited.contains("this.extracted = a * base;\n        int total = extracted;"),
+        "{edited}"
+    );
+
+    let source =
+        "class Main {\n    int tick(int n) { return n + 1; }\n    void f(int a) { tick(a); }\n}\n";
+    let edited = assist_on_selection(source, "tick(a)", "extract_field").unwrap();
+    assert!(edited.contains("this.tick = tick(a);"), "{edited}");
+}
+
+#[test]
 fn assist_extract_field_replace_all_occurrences() {
     let source = "class Main {\n    int f() {\n        return size() + size();\n    }\n    int size() { return 1; }\n}\n";
     let text = assist_on_selection_nth(source, "size()", "extract_field", 1).unwrap();
