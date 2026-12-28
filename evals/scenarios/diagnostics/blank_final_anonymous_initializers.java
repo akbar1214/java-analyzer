@@ -51,6 +51,10 @@ class StaticThisRead {
     static final int staticThisRead;
     static { Object a = new StaticThisRead() { int x = this./*@static_this*/staticThisRead; }; staticThisRead = 1; }
 }
+class StaticOrder {
+    static final int staticOrder;
+    static { Object a = new Object() { int x = staticOrder; static int y = /*@static_order*/staticOrder; }; staticOrder = 1; }
+}
 //? diag uninitialized-variable field
 //? diag uninitialized-variable block
 //? diag uninitialized-variable static_read
@@ -60,4 +64,5 @@ class StaticThisRead {
 //? diag uninitialized-variable qualified
 //? diag uninitialized-variable inherited
 //? diag uninitialized-variable static_this
+//? diag uninitialized-variable static_order
 //? diag exact

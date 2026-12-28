@@ -29,4 +29,8 @@ class StaticValid {
     static final int f;
     static { Object a = new Object() { static int x = StaticValid.f; }; f = 1; }
 }
+class StaticArgumentAssignment {
+    static final int f;
+    static { Object a = new Parent(f = 1) { static int x = f; }; }
+}
 //? diag none

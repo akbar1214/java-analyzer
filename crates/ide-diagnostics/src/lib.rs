@@ -14640,6 +14640,10 @@ class StaticThisRead {
     static final int staticThisRead;
     static { Object a = new StaticThisRead() { int x = this.staticThisRead; }; staticThisRead = 1; }
 }
+class StaticOrder {
+    static final int staticOrder;
+    static { Object a = new Object() { int x = staticOrder; static int y = staticOrder; }; staticOrder = 1; }
+}
 "#,
         );
         let found: Vec<&str> = diags
@@ -14658,7 +14662,8 @@ class StaticThisRead {
                 "recovery",
                 "qualifiedRead",
                 "inheritedRead",
-                "staticThisRead"
+                "staticThisRead",
+                "staticOrder"
             ],
             "{diags:?}"
         );
@@ -14700,6 +14705,10 @@ class Parent { Parent(int x) {} }
 class StaticValid {
     static final int f;
     static { Object a = new Object() { static int x = StaticValid.f; }; f = 1; }
+}
+class StaticArgumentAssignment {
+    static final int f;
+    static { Object a = new Parent(f = 1) { static int x = f; }; }
 }
 "#,
         );
