@@ -284,7 +284,22 @@ fn protected_access_lost(
                 if matches!(expr, ast::Expr::SuperExpr(_)) {
                     None
                 } else {
-                    sema.type_of_expr(file, &expr)
+                    sema.type_of_expr(file, &expr).or_else(|| {
+                        // In Type::instanceMethod, the qualifier is usually
+                        // represented as a name/field expression, but HIR
+                        // records a type resolution rather than an expression
+                        // type. Use that exact resolved class identity.
+                        let name = match &expr {
+                            ast::Expr::NameExpr(name) => name.name_ref(),
+                            ast::Expr::FieldAccess(access) => access.name_ref(),
+                            _ => None,
+                        }?;
+                        match sema.classify_name_ref(file, &name)? {
+                            Definition::Class(class) => Some(hir::Ty::class(class)),
+                            Definition::TypeParam(param) => Some(hir::Ty::TypeParam(param)),
+                            _ => None,
+                        }
+                    })
                 }
             })
         }

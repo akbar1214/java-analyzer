@@ -866,6 +866,8 @@ fn package_move_preserves_protected_access_only_when_valid_across_packages() {
         ("public class Subject extends Helper { class Inner { int f(Subject s) { return field + s.value() + Subject.this.field; } } }", true),
         ("public class Subject extends Helper { class Inner { int f(Helper h) { return h.field; } } }", false),
         ("public class Subject extends Helper { java.util.function.ToIntFunction<Helper> f() { return Helper::value; } }", false),
+        ("public class Subject extends Helper { java.util.function.ToIntFunction<Subject> f() { return Helper::value; } }", false),
+        ("public class Subject extends Helper { java.util.function.ToIntFunction<Helper> f() { return a.Helper::value; } }", false),
         ("public class Subject extends Helper { java.util.function.ToIntFunction<Subject> f() { return Subject::value; } }", true),
         ("public class Subject extends Helper { java.util.function.IntSupplier f(Helper h) { return h::value; } }", false),
         ("public class Subject extends Helper { java.util.function.IntSupplier f(Subject s) { return s::value; } }", true),
@@ -902,6 +904,35 @@ fn package_move_checks_incoming_protected_access_and_preserves_public_overloads(
         ];
         assert!(crate::move_class::move_files_checked(&fx.db, &moves).is_ok());
     }
+}
+
+#[test]
+fn package_move_method_reference_keeps_the_public_overload() {
+    let fx = fixture(
+        r#"
+//- /a/Helper.java
+package a;
+public class Helper {
+    protected int value() { return 0; }
+    public int value(int n) { return n; }
+}
+//- /a/Subject.java
+package a;
+public class Subject extends Helper {
+    public interface Fn { int apply(Helper h, int n); }
+    Fn f() { return Helper::value; }
+}
+//- /b/Anchor.java
+package b;
+public class Anchor {}
+"#,
+    );
+    assert!(crate::move_class::move_to_package_checked(
+        &fx.db,
+        fx.file_by_path("/a/Subject.java").file_id,
+        "b"
+    )
+    .is_ok());
 }
 
 #[test]
