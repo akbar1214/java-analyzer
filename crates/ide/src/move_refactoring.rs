@@ -1591,7 +1591,12 @@ fn rewrite_static_refs(
             }
             continue;
         }
-        let target_expr = expr_for_class(db, sema, file, &root, target, builder);
+        // Resolving the qualifier may also add an ordinary import. Do that
+        // only for an actual replacement: a use served by the already
+        // rewritten static import (or an explicit manual-update warning)
+        // does not need the destination class imported.
+        let target_expr =
+            |builder: &mut Builder| expr_for_class(db, sema, file, &root, target, builder);
         let rewrite_receiver = |builder: &mut Builder,
                                 warnings: &mut Vec<HierarchyWarning>,
                                 receiver: Option<&ast::Expr>,
@@ -1599,6 +1604,7 @@ fn rewrite_static_refs(
             match receiver {
                 None => {
                     if !updated_import_files.contains(&reference.file_id) && !inside_moved {
+                        let target_expr = target_expr(builder);
                         builder.add(
                             db,
                             file,
@@ -1615,13 +1621,15 @@ fn rewrite_static_refs(
                     }
                     if is_class_receiver(sema, file, expr, source.class)
                         || matches!(expr, ast::Expr::ThisExpr(_) | ast::Expr::SuperExpr(_))
+                        || !has_side_effects(expr.syntax())
                     {
+                        let target_expr = target_expr(builder);
                         builder.add(
                             db,
                             file,
-                            TextEdit::replace(expr.syntax().text_range(), target_expr.clone()),
+                            TextEdit::replace(expr.syntax().text_range(), target_expr),
                         );
-                    } else if has_side_effects(expr.syntax()) {
+                    } else {
                         warnings.push(warning(
                             base_db::tr!(
                                 "这里对 `{}` 的引用有副作用，移动后需要手动更新",
@@ -1631,12 +1639,6 @@ fn rewrite_static_refs(
                             reference.file_id,
                             reference.range,
                         ));
-                    } else {
-                        builder.add(
-                            db,
-                            file,
-                            TextEdit::replace(expr.syntax().text_range(), target_expr.clone()),
-                        );
                     }
                 }
             }
@@ -1661,6 +1663,7 @@ fn rewrite_static_refs(
                 .is_some_and(|found| found.syntax().text_range() == reference.range)
             {
                 if let Some(ty) = method_ref.receiver_type() {
+                    let target_expr = target_expr(builder);
                     builder.add(
                         db,
                         file,
@@ -1679,6 +1682,7 @@ fn rewrite_static_refs(
                         })
                         .map(|token| token.text_range().start())
                         .unwrap_or(reference.range.start());
+                    let target_expr = target_expr(builder);
                     builder.add(
                         db,
                         file,
@@ -1711,6 +1715,7 @@ fn rewrite_static_refs(
         }
         // An unqualified field (or an unqualified call that is not a MethodCall child's name).
         if !updated_import_files.contains(&reference.file_id) && !inside_moved {
+            let target_expr = target_expr(builder);
             builder.add(
                 db,
                 file,
@@ -2119,6 +2124,11 @@ fn expr_for_moved_type(
             return dest.simple.clone();
         }
     }
+    // JLS 7.5: types in the unnamed package, including their member types,
+    // cannot be imported. Use the enclosing type's qualified source name instead.
+    if package_of(db, container).is_empty() {
+        return dest.qualified.clone();
+    }
     let scope = sema.type_scope(file, node);
     match resolve_simple_type(db, &scope, &dest.simple) {
         Some(TypeNs::Class(found))
@@ -2149,7 +2159,10 @@ fn rewrite_type_refs(
     dest: &TypeDest,
     builder: &mut Builder,
     warnings: &mut Vec<HierarchyWarning>,
-) {
+) -> Result<(), Vec<String>> {
+    let unnamed_destination = dest
+        .container
+        .is_some_and(|container| package_of(db, container).is_empty());
     let def = Definition::Class(moved);
     let refs = ide_db::search::find_references_with_docs(db, &def);
     let mut roots: FxHashMap<crate::FileId, SyntaxNode> = FxHashMap::default();
@@ -2182,11 +2195,42 @@ fn rewrite_type_refs(
             ));
             continue;
         }
+        // Access to types in the unnamed package is impossible from a named
+        // package, regardless of the type's public visibility.
+        if unnamed_destination && sema.parse(file).package().is_some() {
+            return Err(fail(base_db::trs!(
+                "命名包中的代码无法访问未命名包内的目标类型",
+                "A named package cannot access a destination type in the unnamed package"
+            )));
+        }
         if let Some(import) = root
             .covering_element(reference.range)
             .ancestors()
             .find_map(ast::ImportDecl::cast)
         {
+            if unnamed_destination {
+                // A direct type import becomes redundant when its references are
+                // rewritten. Member and wildcard imports can also introduce names
+                // not rewritten by this move, so refuse them rather than emit an
+                // illegal import or silently erase their bindings.
+                if import.is_on_demand()
+                    || !import
+                        .name()
+                        .and_then(|name| name.name_ref())
+                        .is_some_and(|name| name.syntax().text_range() == reference.range)
+                {
+                    return Err(fail(base_db::trs!(
+                        "无法将此导入改写为未命名包中的类型",
+                        "Cannot rewrite this import to a type in the unnamed package"
+                    )));
+                }
+                builder.add(
+                    db,
+                    file,
+                    TextEdit::replace(import.syntax().text_range(), ""),
+                );
+                continue;
+            }
             if let Some(name) = import.name() {
                 // Keep whatever follows the moved segment (`import p.Outer.Inner;`
                 // moving Outer, or the member of a static import).
@@ -2297,6 +2341,7 @@ fn rewrite_type_refs(
         }
         builder.add(db, file, TextEdit::replace(reference.range, dest_expr));
     }
+    Ok(())
 }
 
 fn type_to_class_edit(
@@ -2445,7 +2490,7 @@ fn type_to_class_edit(
         &dest,
         &mut builder,
         &mut warnings,
-    );
+    )?;
     Ok((builder.finish()?, warnings))
 }
 
@@ -2823,7 +2868,7 @@ fn type_to_new_file_edit(
         &dest,
         &mut builder,
         &mut warnings,
-    );
+    )?;
     Ok((builder.finish()?, warnings))
 }
 
@@ -3307,9 +3352,10 @@ fn instance_method_edit(
             )));
         }
         let params = erased_params(db, platform, &method_sig(db, method).params);
-        let overrides = crate::navigation::all_subclasses(db, source.class)
-            .iter()
-            .any(|sub| declares_erased(db, *sub, &method_data.name, &params));
+        let overrides =
+            crate::navigation::all_subclasses(db, base_db::WindowScope::All, source.class)
+                .iter()
+                .any(|sub| declares_erased(db, *sub, &method_data.name, &params));
         if overrides {
             return Err(fail(overriding));
         }
@@ -3554,7 +3600,7 @@ fn instance_method_edit(
         let clash = visible_method_params(db, target_platform, target_class, &method_data.name)
             .iter()
             .any(|seen| same_erased_params(db, platform, seen, &params))
-            || crate::navigation::all_subclasses(db, target_class)
+            || crate::navigation::all_subclasses(db, base_db::WindowScope::All, target_class)
                 .iter()
                 .any(|sub| declares_erased(db, *sub, &method_data.name, &params));
         if clash {
