@@ -5347,7 +5347,7 @@ fn imports_of_classes_only_the_replaced_jar_has() {
     };
     // （jar 的路径，源码）：安装在本地仓库里的版本
     let installed = [
-        ("common/1.0/common-1.0", "p/Outer", "package p; public class Outer { public class Inner {} public static class Valid {} private static class Secret {} }"),
+        ("common/1.0/common-1.0", "p/Outer", "package p; public class Outer { public class Inner {} public static class Valid { public static class Deep {} } private static class Secret {} }"),
         ("common/1.0/common-1.0", "p/Lib", "package p; public class Lib { private static final int KEY = 1; static final int NUMBER = 2; protected static final int PROT = 3; private static void hidden() {} static void func() {} protected static void run() {} private static class Secret {} static class Local {} protected static class Protected {} }"),
         ("common/1.0/common-1.0", "q/Base", "package q; public class Base { public static class Kid {} }"),
         ("common/1.0/common-1.0", "q/Both", "package q; public class Both extends Base { public class Inner {} }"),
@@ -5383,8 +5383,21 @@ fn imports_of_classes_only_the_replaced_jar_has() {
         // javac 接受，但这些写法不处理，照常报
         ("app/src/main/java/a/Star.java", "package a; import t.*; class Star { Old f; }", &["Cannot resolve import `t`", "Cannot resolve type `Old`"]),
         ("app/src/main/java/a/MovedStatic.java", "package a; import static z.Moved.N; class MovedStatic { int n = N; }", &["Cannot resolve import `z.Moved.N`"]),
-        ("app/src/main/java/a/Nested.java", "package a; import p.Outer.Valid; class Nested { Valid f; }", &["Cannot resolve import `p.Outer.Valid`"]),
-        ("app/src/main/java/a/Static.java", "package a; import static t.Old.N; class Static { int n = N; }", &["Cannot resolve import `t.Old.N`"]),
+        ("app/src/main/java/a/Nested.java", "package a; import p.Outer.Valid; class Nested { Valid f; Class<?> c = Valid.class; }", &[]),
+        ("app/src/main/java/a/NestedDeep.java", "package a; import p.Outer.Valid.Deep; class NestedDeep { Deep f; }", &[]),
+        ("app/src/main/java/a/NestedInner.java", "package a; import p.Outer.Inner; class NestedInner { Inner f; }", &[]),
+        ("app/src/main/java/a/Static.java", "package a; import static t.Old.N; class Static { int n = N; }", &[]),
+        ("app/src/main/java/a/StaticMethod.java", "package a; import static t.Old.run; class StaticMethod { void m() { run(); } }", &[]),
+        ("app/src/main/java/a/StaticType.java", "package a; import static p.Outer.Valid; class StaticType { Valid f; Class<?> c = Valid.class; }", &[]),
+        ("app/src/main/java/a/StaticDeep.java", "package a; import static p.Outer.Valid.Deep; class StaticDeep { Deep f; }", &[]),
+        ("app/src/main/java/p/PackageAccess.java", "package p; import static p.Lib.NUMBER; import static p.Lib.func; import p.Lib.Local; class PackageAccess { int n = NUMBER; Local f; void m() { func(); } }", &[]),
+        ("app/src/main/java/a/MissingNested.java", "package a; import p.Outer.Missing; class MissingNested {}", &["Cannot resolve import `p.Outer.Missing`"]),
+        ("app/src/main/java/a/PrivateNested.java", "package a; import p.Outer.Secret; class PrivateNested {}", &["Cannot resolve import `p.Outer.Secret`"]),
+        ("app/src/main/java/a/StaticNonStatic.java", "package a; import static p.Outer.Inner; class StaticNonStatic {}", &["Cannot resolve import `p.Outer.Inner`"]),
+        ("app/src/main/java/a/StaticMissing.java", "package a; import static t.Old.MISSING; class StaticMissing {}", &["Cannot resolve import `t.Old.MISSING`"]),
+        ("app/src/main/java/a/StaticValueAsType.java", "package a; import static t.Old.N; class StaticValueAsType { N f; }", &["Cannot resolve type `N`"]),
+        ("app/src/main/java/a/StaticOtherVersion.java", "package a; import static p.Outer.OnlyInNewer; class StaticOtherVersion {}", &["Cannot resolve import `p.Outer.OnlyInNewer`"]),
+        ("app/src/main/java/a/StaticTestJar.java", "package a; import static p.Outer.OnlyInTests; class StaticTestJar {}", &["Cannot resolve import `p.Outer.OnlyInTests`"]),
         ("app/src/main/java/a/StaticNested.java", "package a; import static p.Outer.*; class StaticNested { Valid f; }", &["Cannot resolve import `p.Outer`", "Cannot resolve type `Valid`"]),
         // 版本相同：工作区的源码比装好的 jar 新，类已经删掉了
         ("app/src/main/java/a/SameVersion.java", "package a; import z.Deleted; class SameVersion { Deleted f; }", &["Cannot resolve import `z.Deleted`"]),
