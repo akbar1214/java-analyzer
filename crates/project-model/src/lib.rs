@@ -1502,9 +1502,20 @@ fn link_modules_by_coordinates(
         for dependency in &mut module.dependencies {
             if let DependencyTarget::Library(lib) = dependency.target {
                 let module_id = base_db::ModuleId(i as u32);
-                let target = library_modules
-                    .get(lib.0 as usize)
-                    .and_then(|targets| targets.iter().find(|t| in_same_window(module_id, **t)));
+                let target = library_modules.get(lib.0 as usize).and_then(|targets| {
+                    let candidates = || targets.iter().filter(|t| in_same_window(module_id, **t));
+                    let wanted = &library_versions[lib.0 as usize];
+                    // A known exact (including normalized SNAPSHOT) version wins before
+                    // the existing coordinate-only source overlay. Keep its fallback
+                    // and tie-breaking unchanged when no exact version is available.
+                    wanted
+                        .as_ref()
+                        .and_then(|wanted| {
+                            candidates()
+                                .find(|t| module_versions[t.0 as usize].as_ref() == Some(wanted))
+                        })
+                        .or_else(|| candidates().next())
+                });
                 if let Some(target) = target {
                     if *target != module_id {
                         let own = &module_versions[target.0 as usize];
