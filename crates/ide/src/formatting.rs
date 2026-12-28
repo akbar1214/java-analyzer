@@ -1992,6 +1992,19 @@ mod tests {
     }
 
     #[test]
+    fn list_join_does_not_reflow_lambda_or_record_component_lists() {
+        let input = "record R(\n    int a,\n    int b\n) {}\nclass A {\n    void f() {\n        use((\n            int x,\n            int y\n        ) -> x + y);\n    }\n}\n";
+        let ordinary = margin(80);
+        let options =
+            editorconfig("[*.java]\nmax_line_length = 80\nij_java_keep_line_breaks = false\n");
+        let expected = apply(
+            input,
+            format(&CompilationUnit::parse(input), input, None, &ordinary),
+        );
+        check_with(&options, input, &expected);
+    }
+
+    #[test]
     fn list_join_does_not_change_range_formatting_or_malformed_source() {
         let input = method("        g(\n            a,\n            b\n        );\n");
         let ordinary = margin(80);

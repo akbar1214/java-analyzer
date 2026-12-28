@@ -24,10 +24,29 @@ pub(super) fn list_joins(
     // nested list, it is not eligible yet; the inner list may fit on this
     // round and the outer on the next. Avoid joining two spans that share
     // a physical line in one round, since their widths affect one another.
-    for list in root.descendants().filter(|node| match node.kind() {
-        SyntaxKind::ARG_LIST => options.join_call_parameters,
-        SyntaxKind::PARAM_LIST => options.join_method_parameters,
-        _ => false,
+    for list in root.descendants().filter(|node| {
+        let owner = node.parent().map(|parent| parent.kind());
+        match node.kind() {
+            SyntaxKind::ARG_LIST => {
+                options.join_call_parameters
+                    && matches!(
+                        owner,
+                        Some(
+                            SyntaxKind::METHOD_CALL
+                                | SyntaxKind::NEW_EXPR
+                                | SyntaxKind::EXPLICIT_CONSTRUCTOR_CALL
+                        )
+                    )
+            }
+            SyntaxKind::PARAM_LIST => {
+                options.join_method_parameters
+                    && matches!(
+                        owner,
+                        Some(SyntaxKind::METHOD_DECL | SyntaxKind::CONSTRUCTOR_DECL)
+                    )
+            }
+            _ => false,
+        }
     }) {
         let first =
             tokens.partition_point(|token| token.text_range().end() <= list.text_range().start());
@@ -104,8 +123,7 @@ fn join_list(
             continue;
         }
         let direct = |token: &SyntaxToken, a, b| {
-            matches!(token.kind(), kind if kind == a || kind == b)
-                && token.parent().as_ref() == Some(list)
+            (token.kind() == a || token.kind() == b) && token.parent().as_ref() == Some(list)
         };
         if !direct(left, SyntaxKind::L_PAREN, SyntaxKind::COMMA)
             && !direct(right, SyntaxKind::R_PAREN, SyntaxKind::COMMA)
@@ -139,14 +157,15 @@ fn join_list(
     Some((edits, joined))
 }
 
+fn significant_tokens(root: &SyntaxNode) -> impl Iterator<Item = SyntaxToken> + '_ {
+    root.descendants_with_tokens()
+        .filter_map(|element| element.into_token())
+        .filter(|token| token.kind() != SyntaxKind::WHITESPACE)
+}
+
 pub(super) fn same_tokens(before: &SyntaxNode, after: &SyntaxNode) -> bool {
-    let tokens = |root: &SyntaxNode| {
-        root.descendants_with_tokens()
-            .filter_map(|element| element.into_token())
-            .filter(|token| token.kind() != SyntaxKind::WHITESPACE)
-    };
-    let mut a = tokens(before);
-    let mut b = tokens(after);
+    let mut a = significant_tokens(before);
+    let mut b = significant_tokens(after);
     loop {
         match (a.next(), b.next()) {
             (Some(x), Some(y)) if x.kind() == y.kind() && x.text() == y.text() => {}
