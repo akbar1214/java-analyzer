@@ -109,8 +109,9 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   generated only for tests. Maven
   version ranges resolve against versions already in the local repository. When a reachable hard
   range disproves nearest-wins mediation, a complete bounded acyclic graph of ordinary or classified
-  JAR dependencies (including reactor modules) is re-collected and mediated. Cyclic, incomplete,
-  or otherwise unsupported graphs (for example relocation, non-JAR dependencies or dependency
+  JAR dependencies (including reactor modules and complete installed dependency descriptors with
+  fixed-version parents and BOM imports) is re-collected and mediated. Cyclic, incomplete,
+  or otherwise unsupported graphs (for example relocation, non-JAR dependencies or dynamic
   descriptor parent/BOM resolution) continue to use the approximate nearest-wins classpath;
   a conflict without missing artifacts is reported rather than silently accepted. Remote
   metadata is not consulted until the Maven fetch fallback runs. Maven projects that only miss
