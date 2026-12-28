@@ -4393,6 +4393,32 @@ fn assist_inline_constant_requires_an_unchanging_initializer() {
 }
 
 #[test]
+fn assist_inline_constant_preserves_qualifier_evaluation() {
+    for source in [
+        "class Main {\n    static final int LI$0MIT = 10;\n    static Main next() { return null; }\n    int f() { return next().LIMIT; }\n}\n",
+        "class Main {\n    static final int LI$0MIT = 10;\n    int f(Main[] values) { return values[0].LIMIT; }\n}\n",
+        "class Main {\n    static final int LI$0MIT = 10;\n    Main value;\n    int f(Main other) { return other.value.LIMIT; }\n}\n",
+        "class Main {\n    static final int LI$0MIT = 10;\n    int f(Object other) { return ((Main) other).LIMIT; }\n}\n",
+        "class Main {\n    static final int LI$0MIT = 10;\n    static class Holder { static Main value; }\n    int f() { return Holder.value.LIMIT; }\n}\n",
+    ] {
+        let fx = fixture(source);
+        assert!(assist(&fx, "inline_constant").is_none(), "{source}");
+    }
+
+    for source in [
+        "class Main {\n    static final int LI$0MIT = 10;\n    int f() { return Main.LIMIT; }\n}\n",
+        "class Main {\n    static final int LI$0MIT = 10;\n    int f() { return this.LIMIT; }\n}\n",
+        "class Main {\n    static final int LI$0MIT = 10;\n    int f(Main other) { return other.LIMIT; }\n}\n",
+        "class Main {\n    static final int LI$0MIT = 10;\n    int f(Main other) { return (other).LIMIT; }\n}\n",
+        "package p;\nclass Main {\n    static final int LI$0MIT = 10;\n    int f() { return p.Main.LIMIT; }\n}\n",
+    ] {
+        let fx = fixture(source);
+        let text = assist(&fx, "inline_constant").expect(source);
+        assert!(text.contains("return 10;"), "{text}");
+    }
+}
+
+#[test]
 fn assist_extract_method_from_statements() {
     let source = "class Main {\n    int f(int a, int b) {\n        int sum = a + b;\n        int twice = sum * 2;\n        return twice + a;\n    }\n}\n";
     let text = assist_on_selection(
