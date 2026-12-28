@@ -2334,6 +2334,38 @@ mkdir -p "$out" && echo '{"path":":"}' > "$out/root.json"
                 "def set = rootProject.objects.sourceDirectorySet('proto', 'proto'); \
                  set.srcDir('old/src/main/java'); source set",
             ),
+            // A plain eager task can contribute its explicitly declared output
+            // directory without running the generator or evaluating a provider.
+            (
+                "task-output-file",
+                "def generator = tasks.create('generate'); \
+                 generator.outputs.dir file('../old/src/main/java'); source generator",
+            ),
+            (
+                "task-output-string",
+                "def generator = tasks.create('generate'); \
+                 generator.outputs.dir '../old/src/main/java'; source generator",
+            ),
+            (
+                "task-output-lazy",
+                "def generator = tasks.create('generate'); \
+                 generator.outputs.dir provider { lazy() }; source generator",
+            ),
+            (
+                "task-output-mixed",
+                "def generator = tasks.create('generate'); \
+                 generator.outputs.dir '../old/src/main/java'; \
+                 generator.outputs.file '../old/src/main/java/demo/Shared.java'; source generator",
+            ),
+            (
+                "task-output-provider",
+                "source tasks.register('generate') { outputs.dir provider { lazy() } }",
+            ),
+            (
+                "task-output-copy",
+                "def generator = tasks.create('generate', Copy); \
+                 generator.into('../old/src/main/java'); source generator",
+            ),
             (
                 "lazy-task-set",
                 "def set = objects.sourceDirectorySet('proto', 'proto'); \
@@ -2483,6 +2515,8 @@ mkdir -p "$out" && echo '{"path":":"}' > "$out/root.json"
             ("string", 0),
             ("task-class-path", 0),
             ("task-filter", 1),
+            ("task-output-file", 0),
+            ("task-output-string", 0),
             ("task-set", 0),
             ("task-set-include", 0),
             ("tree", 1),
