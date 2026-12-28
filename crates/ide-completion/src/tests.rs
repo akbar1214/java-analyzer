@@ -5323,6 +5323,7 @@ public class Settings {
     Map<String, Endpoint> sites;
     Map<Integer, Endpoint> numbered;
     List<R> records;
+    List<Aliased> aliased;
     List<Endpoint> unbound;
     List<ConstructorSelected> alternate;
     List<? extends Endpoint> wildcards;
@@ -5331,6 +5332,7 @@ public class Settings {
     public void setSites(Map<String, Endpoint> v) { sites = v; }
     public void setNumbered(Map<Integer, Endpoint> v) { numbered = v; }
     public void setRecords(List<R> v) { records = v; }
+    public void setAliased(List<Aliased> v) { aliased = v; }
     public void setAlternate(List<ConstructorSelected> v) { alternate = v; }
     public void setWildcards(List<? extends Endpoint> v) { wildcards = v; }
     public void setLabels(Map<String, String> v) { labels = v; }
@@ -5351,7 +5353,9 @@ public class Settings {
         public void setHost(String host) {}
     }
     public record R(String host, int timeout) {}
+    public record Aliased(@Name("external") String internal, int timeout) {}
 }
+@interface Name { String value(); }
 @interface ConfigurationProperties { String prefix(); }
 "#,
     );
@@ -5403,6 +5407,12 @@ public class Settings {
         "app:\n  records:\n    - host: alpha\n      $0\n",
     );
     assert!(labels(&record).contains(&"timeout"));
+    let alias = complete(
+        "application.yml",
+        "app:\n  aliased:\n    - external: alpha\n      $0\n",
+    );
+    assert!(labels(&alias).contains(&"timeout"));
+    assert!(!labels(&alias).contains(&"internal"));
     let props = complete("application.properties", "app.users[12].ti$0");
     assert_eq!(
         find(&props, "app.users[12].timeout").insert_text,
