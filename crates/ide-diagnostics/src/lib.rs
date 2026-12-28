@@ -14584,6 +14584,171 @@ class Main {
         assert_eq!(assigns, ["this(2)"], "{diags:?}");
     }
 
+    #[test]
+    fn blank_final_reads_in_anonymous_initializers() {
+        let diags = check(
+            r#"
+class FieldRead {
+    final int fieldRead;
+    FieldRead() { Object a = new Object() { int x = fieldRead; }; fieldRead = 1; }
+}
+class BlockRead {
+    final int blockRead;
+    BlockRead() { Object a = new Object() { { System.out.println(blockRead); } }; blockRead = 1; }
+}
+class StaticRead {
+    static final int staticRead;
+    static { Object a = new Object() { static int x = staticRead; }; staticRead = 1; }
+}
+class NestedRead {
+    final int nestedRead;
+    NestedRead() {
+        Object a = new Object() { Object x = new Object() { int y = nestedRead; }; };
+        nestedRead = 1;
+    }
+}
+class LambdaRead {
+    final int lambdaRead;
+    LambdaRead() {
+        Object a = new Object() { Runnable r = () -> System.out.println(lambdaRead); };
+        lambdaRead = 1;
+    }
+}
+class Recovery {
+    final int recovery;
+    Recovery() {
+        Object a = new Object() { int x = recovery; int y = recovery; };
+        Object b = new Object() { int x = recovery; };
+    }
+}
+class QualifiedRead {
+    final int qualifiedRead;
+    QualifiedRead() {
+        Object a = new Object() { int x = QualifiedRead.this.qualifiedRead; int y = qualifiedRead; };
+        qualifiedRead = 1;
+    }
+}
+class InheritedRead {
+    final int inheritedRead;
+    InheritedRead() {
+        Object a = new InheritedRead(1) { int x = this.inheritedRead; };
+        inheritedRead = 1;
+    }
+    InheritedRead(int i) { inheritedRead = i; }
+}
+class StaticThisRead {
+    static final int staticThisRead;
+    static { Object a = new StaticThisRead() { int x = this.staticThisRead; }; staticThisRead = 1; }
+}
+"#,
+        );
+        let found: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UninitializedVariable)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            found,
+            [
+                "fieldRead",
+                "blockRead",
+                "staticRead",
+                "nestedRead",
+                "lambdaRead",
+                "recovery",
+                "qualifiedRead",
+                "inheritedRead",
+                "staticThisRead"
+            ],
+            "{diags:?}"
+        );
+        assert!(
+            !diags
+                .iter()
+                .any(|(code, _)| *code == DiagnosticCode::UninitializedFinalField),
+            "{diags:?}"
+        );
+
+        let clean = check(
+            r#"
+class Valid {
+    final int f;
+    Valid() {
+        class Local {
+            int x = f;
+            Local() { System.out.println(f); }
+            Runnable r = () -> System.out.println(f);
+            { System.out.println(f); }
+        }
+        new Local();
+        Object first = new Object() { int method() { return f; } };
+        Object second = new Object() { int x = Valid.this.f; };
+        Object third = new Object() { int f = 1; int x = f; };
+        Object fourth = new Object() { Object m() { return new Object() { int x = f; }; } };
+        Object fifth = new Valid(1) { int m() { return f; } };
+        Object sixth = new Object() { Runnable m() { return () -> System.out.println(f); } };
+        f = 1;
+        Object seventh = new Object() { int x = f; };
+    }
+    Valid(int i) { f = i; }
+}
+class ArgumentAssignment {
+    final int f;
+    ArgumentAssignment() { Object a = new Parent(f = 1) { int x = f; }; }
+}
+class Parent { Parent(int x) {} }
+class StaticValid {
+    static final int f;
+    static { Object a = new Object() { static int x = StaticValid.f; }; f = 1; }
+}
+"#,
+        );
+        assert!(
+            !clean.iter().any(|(code, _)| matches!(
+                code,
+                DiagnosticCode::UninitializedVariable | DiagnosticCode::UninitializedFinalField
+            )),
+            "{clean:?}"
+        );
+
+        let recovery = check(
+            r#"
+class LambdaMissing {
+    final int f;
+    LambdaMissing() {
+        Object a = new Object() { Runnable r = () -> System.out.println(f); };
+    }
+}
+class ConditionalMissing {
+    final int f;
+    ConditionalMissing(boolean b) {
+        Object a = new Object() { { if (b) System.out.println(f); } };
+    }
+}
+class StaticContextOnly {
+    final int f;
+    StaticContextOnly() { Object a = new Object() { static Object x = new Object() { int y = f; }; }; f = 1; }
+}
+"#,
+        );
+        assert_eq!(
+            recovery
+                .iter()
+                .filter(|(code, _)| *code == DiagnosticCode::UninitializedVariable)
+                .count(),
+            2,
+            "{recovery:?}"
+        );
+        assert_eq!(
+            recovery
+                .iter()
+                .filter(|(code, _)| *code == DiagnosticCode::UninitializedFinalField)
+                .count(),
+            2,
+            "{recovery:?}"
+        );
+    }
+
     /// #628：构造器里的 lambda 给 blank final 字段赋值：lambda 可能不执行（字段仍未
     /// 初始化），也可能执行多次（重复赋值），javac 两条都报。
     #[test]
