@@ -10,7 +10,6 @@
 //! 没有实现的部分（遇到时依赖会缺失，由调用方决定是否回退到 `mvn` 命令行）：
 //! 版本区间的完整语义、`settings.xml` 自己定义的 profile、改变源码目录的插件。
 
-#[cfg(test)]
 mod range_graph;
 
 use std::{
@@ -3212,6 +3211,21 @@ impl Resolver<'_> {
         }
     }
 
+    /// The streaming resolver can usually keep the nearest concrete version.
+    /// Retain a hard requirement just long enough to detect when a later edge
+    /// disproves that choice; then re-collect rather than patching its result.
+    fn pending_version(
+        &self,
+        group: &str,
+        artifact: &str,
+        spec: String,
+        suffix: &str,
+    ) -> (String, Option<String>) {
+        let version = self.resolve_version(group, artifact, &spec, suffix);
+        let hard = spec.trim_start().starts_with(['[', '(']).then_some(spec);
+        (version, hard)
+    }
+
     /// 把 `coord` 的传递依赖按 `pending` 的 scope 和排除项放进队列。
     fn enqueue_transitives(
         &mut self,
@@ -3272,10 +3286,15 @@ impl Resolver<'_> {
                 .map(|v| {
                     let v = interpolate(&v, &dep_pom.properties);
                     let suffix = artifact_suffix(transitive);
-                    self.resolve_version(&transitive.group, &transitive.artifact, &v, &suffix)
+                    self.pending_version(&transitive.group, &transitive.artifact, v, &suffix)
                 })
-                .or_else(|| self.reactor_pom(&t_coord, "").map(|_| String::new()));
-            let Some(version) = version else { continue };
+                .or_else(|| {
+                    self.reactor_pom(&t_coord, "")
+                        .map(|_| (String::new(), None))
+                });
+            let Some((version, hard_requirement)) = version else {
+                continue;
+            };
 
             let mut exclusions = (*pending.exclusions).clone();
             exclusions.extend(transitive.exclusions.iter().cloned());
@@ -3298,6 +3317,7 @@ impl Resolver<'_> {
             queue.push_back(Pending {
                 dep: transitive.clone(),
                 version,
+                hard_requirement,
                 scope,
                 exclusions: Arc::new(exclusions),
                 direct: false,
@@ -3313,21 +3333,30 @@ impl Resolver<'_> {
         let mut result: Vec<ResolvedDep> = Vec::new();
         let mut seen: FxHashMap<_, Seen> = FxHashMap::default();
         let mut queue: VecDeque<Pending> = VecDeque::new();
+        let mut hard_conflict = false;
+        let missing_before = self.missing_hits;
+        // Jar/POM coordinate facts from the streaming result are committed only
+        // after deciding whether that graph is valid. A successful graph plan
+        // replaces them with the facts for its selected occurrences.
+        let mut repository_modules = FxHashSet::default();
 
         for (position, dep) in root.deps.iter().enumerate() {
             let key = dep.managed_key();
             let managed = root.managed.get(&key);
-            let Some(version) = dep
+            let Some((version, hard_requirement)) = dep
                 .version
                 .clone()
                 .or_else(|| managed.and_then(|m| m.version.clone()))
                 .map(|v| {
                     let v = interpolate(&v, &root.properties);
                     let suffix = artifact_suffix(dep);
-                    self.resolve_version(&dep.group, &dep.artifact, &v, &suffix)
+                    self.pending_version(&dep.group, &dep.artifact, v, &suffix)
                 })
                 // reactor 里的模块用不上版本号：管理它版本的 BOM 没算全时也照样依赖这个模块
-                .or_else(|| self.reactor_pom(&dep.coord(), "").map(|_| String::new()))
+                .or_else(|| {
+                    self.reactor_pom(&dep.coord(), "")
+                        .map(|_| (String::new(), None))
+                })
             else {
                 self.messages.push(base_db::tr!(
                     "{}:{} 没有版本号（{}）",
@@ -3356,6 +3385,7 @@ impl Resolver<'_> {
             queue.push_back(Pending {
                 dep: dep.clone(),
                 version,
+                hard_requirement,
                 scope,
                 exclusions: Arc::new(exclusions),
                 direct: true,
@@ -3394,6 +3424,16 @@ impl Resolver<'_> {
             // 变宽时它的传递依赖也要按新的 scope 再走一遍，和 Maven 一样沿用胜出那条路径上的
             // 排除项：变宽的那条路径排除掉的依赖照样跟着变宽
             if let Some(seen) = seen.get_mut(&key) {
+                if pending
+                    .hard_requirement
+                    .as_deref()
+                    .and_then(parse_range)
+                    .is_some_and(|ranges| {
+                        !ranges.iter().any(|range| in_range(&seen.version, range))
+                    })
+                {
+                    hard_conflict = true;
+                }
                 if seen.direct || maven_scope_rank(pending.scope) <= maven_scope_rank(seen.scope) {
                     continue;
                 }
@@ -3457,8 +3497,7 @@ impl Resolver<'_> {
                 let suffix = artifact_suffix(&pending.dep);
                 let file = dir.join(format!("{stem}{suffix}"));
                 if file.is_file() {
-                    self.repository_modules
-                        .extend([pending.dep.coord(), coord.clone()]);
+                    repository_modules.extend([pending.dep.coord(), coord.clone()]);
                     if suffix.ends_with(".jar") {
                         let sources = dir.join(format!("{stem}-sources.jar"));
                         result.push(ResolvedDep::Library {
@@ -3499,8 +3538,7 @@ impl Resolver<'_> {
                     classifier: None,
                 });
             } else {
-                self.repository_modules
-                    .extend([pending.dep.coord(), coord.clone()]);
+                repository_modules.extend([pending.dep.coord(), coord.clone()]);
             }
 
             seen.insert(
@@ -3517,6 +3555,36 @@ impl Resolver<'_> {
             self.enqueue_transitives(root, &coord, &version, &pending, &mut queue);
         }
 
+        // Do not replay speculative constraints into the old queue: the
+        // chosen version can have an entirely different dependency tree. The
+        // graph collector has isolated state and either produces a complete
+        // ordered result or leaves this streaming result intact. Missing
+        // descriptor/artifact side effects from an incomplete streaming walk
+        // are not eligible for replacement.
+        if hard_conflict {
+            if self.missing_hits == missing_before && !root.incomplete && !root.invalid {
+                match range_graph::collect_and_select(self, root) {
+                    Ok(plan) => {
+                        self.repository_modules.extend(plan.repository_modules);
+                        return plan.dependencies;
+                    }
+                    Err(range_graph::GraphError::Selection(
+                        range_graph::SelectError::Conflict { key, requirements },
+                    )) => {
+                        self.messages.push(base_db::tr!(
+                            "Maven 依赖 {}:{} 的版本区间冲突（{}）；使用近似类路径",
+                            "Maven dependency {}:{} has conflicting version ranges ({}); using an approximate classpath",
+                            key.coord.group, key.coord.artifact, requirements.join(", ")
+                        ));
+                    }
+                    Err(error) => tracing::info!(
+                        "Cannot fully mediate Maven hard ranges for {}: {error:?}",
+                        root.artifact
+                    ),
+                }
+            }
+        }
+        self.repository_modules.extend(repository_modules);
         let mut tree_paths = vec![Vec::new(); result.len()];
         for seen in seen.into_values() {
             if let Some(index) = seen.index {
@@ -3565,6 +3633,8 @@ fn artifact_suffix(dep: &RawDep) -> String {
 struct Pending {
     dep: RawDep,
     version: String,
+    /// Original interpolated hard version specification, if any.
+    hard_requirement: Option<String>,
     scope: Scope,
     exclusions: Arc<Vec<Coord>>,
     /// 模块自己声明的依赖（不是传递来的）
