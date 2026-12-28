@@ -14349,10 +14349,144 @@ class Shadow {
                 "wrongKey",
                 "outerArgument",
                 "enclosingArgument",
+                "R",
                 "abstractParam",
                 "shadowed",
             ]
         );
+    }
+
+    fn varargs_declaration_spans(text: &str) -> Vec<String> {
+        let fx = fixture(text);
+        let file = fx.file().source;
+        let diagnostics = diagnostics(&fx.db, file, &DiagnosticsConfig::default());
+        assert_eq!(
+            diagnostics,
+            whole_file_diagnostics(&fx.db, file, &DiagnosticsConfig::default())
+        );
+        let source: &str = file.text(&fx.db);
+        diagnostics
+            .into_iter()
+            .filter(|d| {
+                d.code == DiagnosticCode::Unchecked
+                    && (d.message.contains("Possible heap pollution")
+                        || d.message.contains("可能导致堆污染"))
+            })
+            .map(|d| source[usize::from(d.range.start())..usize::from(d.range.end())].to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn unchecked_varargs_implicit_and_compact_record_constructors() {
+        let warnings = varargs_declaration_spans(
+            r#"
+import java.util.List;
+record Implicit<T>(T... implicit) {}
+record Compact<T>(T... compact) { Compact {} }
+record GenericArray<T>(T[]... matrix) {}
+record Parameterized(List<String>... parameterized) {}
+record Bounded(List<? extends Number>... bounded) {}
+record Reifiable(String... stringArray) {}
+record Wildcards(List<?>... wildcards) {}
+record NotVarargs<T>(T[] plainArray) {}
+record ComponentSuppressed<T>(@SuppressWarnings("unchecked") T... values) {}
+record CompactComponentSuppressed<T>(@SuppressWarnings("unchecked") T... values) {
+    CompactComponentSuppressed {}
+}
+@SuppressWarnings("unchecked") record RecordSuppressed<T>(T... values) {}
+record CompactSuppressed<T>(T... values) { @SuppressWarnings("unchecked") CompactSuppressed {} }
+record CompactSafe<T>(T... values) { @SafeVarargs CompactSafe {} }
+record QualifiedSafe<T>(T... values) { @java.lang.SafeVarargs QualifiedSafe {} }
+record WrongKey<T>(T... values) { @SuppressWarnings("varargs") WrongKey {} }
+record ArrayKey<T>(T... values) { @SuppressWarnings({"rawtypes", "unchecked"}) ArrayKey {} }
+record ConstantKey<T>(T... values) { @SuppressWarnings("un" + "checked") ConstantKey {} }
+record AnalyzerAll<T>(T... values) { @SuppressWarnings("all") AnalyzerAll {} }
+@SuppressWarnings("UnChecked") record AnalyzerCaseInsensitive<T>(T... values) {}
+record Explicit<T>(T... explicitValue) { Explicit(T... explicitValue) { this.explicitValue = explicitValue; } }
+record ExplicitQualified(List<String>... qualifiedValue) {
+    ExplicitQualified(java.util.List<String>... qualifiedValue) { this.qualifiedValue = qualifiedValue; }
+}
+record ExplicitSafe<T>(T... values) {
+    @SafeVarargs ExplicitSafe(T... values) { this.values = values; }
+}
+record Overload<T>(T... values) {
+    @SuppressWarnings("unchecked") Overload(int n) { this((T[]) null); }
+}
+record VarargsOverload<T>(T... values) {
+    VarargsOverload(List<String>... otherVarargs) { this((T[]) null); }
+}
+record SafeOverload<T>(T... values) {
+    @SafeVarargs SafeOverload(List<String>... otherSafeVarargs) { this((T[]) null); }
+}
+record SameArity<T>(T... values) { SameArity(String value) { this((T[]) null); } }
+class Shadow {
+    @interface SafeVarargs {}
+    record ShadowSafe<U>(U... values) { @SafeVarargs ShadowSafe {} }
+}
+class FakeSuppress {
+    @interface SuppressWarnings { String value(); }
+    @SuppressWarnings("unchecked") record FakeRecord<U>(U... values) {}
+    record FakeCompact<U>(U... values) { @SuppressWarnings("unchecked") FakeCompact {} }
+}
+class Enclosing {
+    @SuppressWarnings("unchecked") void f() { record Local<U>(U... values) {} }
+}
+//noinspection unchecked
+record NoInspection<T>(T... values) {}
+record CompactNoInspection<T>(T... values) {
+    //noinspection unchecked
+    CompactNoInspection {}
+}
+//- /SafeVarargs.java
+package java.lang;
+public @interface SafeVarargs {}
+"#,
+        );
+        assert_eq!(
+            warnings,
+            [
+                "Implicit",
+                "Compact",
+                "GenericArray",
+                "Parameterized",
+                "Bounded",
+                "ComponentSuppressed",
+                "CompactComponentSuppressed",
+                "WrongKey",
+                "explicitValue",
+                "qualifiedValue",
+                "Overload",
+                "VarargsOverload",
+                "otherVarargs",
+                "SafeOverload",
+                "SameArity",
+                "ShadowSafe",
+                "FakeRecord",
+                "FakeCompact",
+            ]
+        );
+    }
+
+    #[test]
+    fn record_varargs_does_not_guess_missing_canonical_constructors() {
+        let unchecked = varargs_declaration_spans(
+            r#"
+record ArityMismatch<T>(T... values) {
+    ArityMismatch(T[] values) { this.values = values; }
+}
+record Uncertain<T>(T... values) {
+    Uncertain(Missing values) { this((T[]) null); }
+}
+record ErasureClash<T>(T... values) {
+    ErasureClash(Object[] values) { this((T[]) null); }
+}
+record DuplicateCompact<T>(T... values) {
+    DuplicateCompact {}
+    DuplicateCompact {}
+}
+"#,
+        );
+        assert!(unchecked.is_empty(), "{unchecked:?}");
     }
 
     /// #640：`@SafeVarargs` 只能用在变长参数的方法 / 构造器上，实例方法还要 final 或 private。
