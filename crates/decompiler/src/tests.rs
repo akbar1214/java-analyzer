@@ -278,6 +278,86 @@ fn constructor_argument_real_local_updates_fail_closed() {
     );
 }
 
+/// Recover a one-use branch-local pattern binding as a guarded cast,
+/// preserving the virtual receiver, null behavior and constructor order.
+#[test]
+fn decompiles_constructor_argument_pattern_receiver() {
+    let src = r#"public class PatternCtor {
+ static String trace = "";
+ final int result;
+ final Object source;
+ static class Value {
+   int read() { trace += "B"; return 7; }
+ }
+ static class More extends Value {
+   @Override int read() { trace += "V"; return 8; }
+ }
+ static int fallback() { trace += "F"; return -1; }
+ PatternCtor(Object x, boolean flag) { this(x, flag, x instanceof Value v ? v.read() : fallback()); }
+ PatternCtor(Object x, boolean flag, int value) { source = x; result = value; }
+ static class Base {
+   final int value;
+   Base(int value) { this.value = value; }
+ }
+ static class Derived extends Base {
+   Derived(Object x) { super(x instanceof Value v ? v.read() : fallback()); }
+ }
+}
+"#;
+    let driver = r#"class Driver {
+ public static void main(String[] args) {
+   PatternCtor.trace = "";
+   Object value = new PatternCtor.More();
+   PatternCtor p = new PatternCtor(value, true);
+   System.out.println(p.result+":"+PatternCtor.trace+":"+(p.source==value));
+   PatternCtor.trace = "";
+   p = new PatternCtor(null, false);
+   System.out.println(p.result+":"+PatternCtor.trace+":"+(p.source==null));
+   PatternCtor.trace = "";
+   p = new PatternCtor("other", true);
+   System.out.println(p.result+":"+PatternCtor.trace);
+   PatternCtor.trace = "";
+   System.out.println(new PatternCtor.Derived(new PatternCtor.Value()).value+":"+PatternCtor.trace);
+ }
+}
+"#;
+    check_constructor_roundtrip(
+        "PatternCtor",
+        src,
+        driver,
+        "8:V:true\n-1:F:true\n-1:F\n7:B\n",
+    );
+}
+
+/// Multiple binding uses or a non-parameter scrutinee are deliberately
+/// outside the narrow constructor pattern rewrite.
+#[test]
+fn constructor_argument_pattern_receiver_fails_closed_for_uncertain_bindings() {
+    let src = r#"public class PatternUnsupported {
+ static class Value { int read(){return 7;} }
+ static Object make(){return new Value();}
+ final int result;
+ PatternUnsupported(Object x){ this(x instanceof Value v ? v.read()+v.read() : 0); }
+ PatternUnsupported(boolean unused){ this(make() instanceof Value v ? v.read() : 0); }
+ PatternUnsupported(int value){ result=value; }
+}
+"#;
+    let Some(classes) = compile("PatternUnsupported.java", src, true) else {
+        return;
+    };
+    let env = MapEnv { classes };
+    let mut stats = DecompileStats::default();
+    let text = decompile_class_text(&env.classes["PatternUnsupported"], &env, &mut stats).unwrap();
+    assert_eq!(stats.methods, 6, "{text}");
+    assert_eq!(stats.decompiled, 4, "{text}");
+    assert_eq!(
+        stats.failures.get("不能将构造器参数还原到首条构造器调用"),
+        Some(&2),
+        "{:?}:\n{text}",
+        stats.failures
+    );
+}
+
 fn check_constructor_roundtrip(class: &str, src: &str, driver: &str, expected: &str) {
     let file = format!("{class}.java");
     let Some(classes) = compile(&file, &format!("{src}\n{driver}"), true) else {
