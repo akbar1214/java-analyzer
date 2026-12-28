@@ -11,6 +11,8 @@ use std::{cmp::Ordering, collections::VecDeque, path::PathBuf, sync::Arc};
 use base_db::Scope;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::inputs::Probe;
+
 use super::{
     artifact_extension, artifact_suffix, combine_scope, compare_versions, in_range, interpolate,
     is_excluded, maven_scope_rank, parse_range, parse_scope, Coord, Effective, PomRole, RangeBound,
@@ -623,7 +625,7 @@ impl Collector<'_, '_> {
             let pom = self
                 .resolver
                 .repo_pom(&coord.group, &coord.artifact, &version);
-            if jar.is_file() || pom.is_file() {
+            if jar.probe_file() || pom.probe_file() {
                 versions.push(version);
             }
         }
@@ -686,7 +688,7 @@ impl Collector<'_, '_> {
                 let pom = self
                     .resolver
                     .repo_pom(&coord.group, &coord.artifact, version);
-                if !jar.is_file() || !pom.is_file() {
+                if !jar.probe_file() || !pom.probe_file() {
                     return Err(GraphError::Incomplete);
                 }
                 let sources = dir.join(format!("{}-{version}-sources.jar", coord.artifact));
@@ -694,7 +696,7 @@ impl Collector<'_, '_> {
                     pom,
                     Origin::Repository {
                         jar,
-                        sources: sources.is_file().then_some(sources),
+                        sources: sources.probe_file().then_some(sources),
                     },
                     PomRole::Descriptor,
                 )

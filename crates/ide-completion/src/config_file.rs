@@ -173,6 +173,29 @@ fn properties_keys(
         );
         scored.push((score - if deprecated { 1000 } else { 0 }, item));
     }
+    // Dynamic indexed / map element keys are contextual. Do not put them
+    // into the global completion index or infer arbitrary map names.
+    if let Some((parent, member)) = typed.rsplit_once('.') {
+        let query = member.to_lowercase();
+        for field in set.collection_element_properties(db, parent) {
+            let Some(score) = fuzzy_score(&query, &field.name) else {
+                continue;
+            };
+            let name = format!("{parent}.{}", field.name);
+            if scored.iter().any(|(_, item)| item.label == name) {
+                continue;
+            }
+            let insert_text = if has_separator {
+                name.clone()
+            } else {
+                format!("{name}=")
+            };
+            scored.push((
+                score,
+                key_item(name, insert_text, range, Some(field.ty), None, false, None),
+            ));
+        }
+    }
     finish(scored, config.limit, !typed.is_empty())
 }
 
@@ -199,7 +222,9 @@ fn yaml_keys(
     indent: usize,
     limit: usize,
 ) -> CompletionList {
-    if parent.contains('[') {
+    let element_fields = set.collection_element_properties(db, parent);
+    let indexed = parent.contains('[');
+    if indexed && element_fields.is_empty() {
         return CompletionList::default();
     }
     let parent_canonical = canonical(parent);
@@ -213,6 +238,53 @@ fn yaml_keys(
         return CompletionList::default();
     };
     let keys = spring::yaml_keys(doc);
+    let mut element_scored = Vec::new();
+    if !element_fields.is_empty() {
+        // Preserve the concrete list index / map key including its spelling.
+        // Only suppress sibling fields in the same element and YAML document.
+        let siblings: rustc_hash::FxHashSet<String> = keys
+            .iter()
+            .filter_map(|(key, span)| {
+                let span = *span + TextSize::from(doc_start as u32);
+                if span.contains_range(range) || range.contains_range(span) {
+                    return None;
+                }
+                let (head, name) = key.rsplit_once('.')?;
+                (head == parent).then(|| canonical(name))
+            })
+            .collect();
+        let query = typed.to_lowercase();
+        element_scored = element_fields
+            .into_iter()
+            .filter_map(|field| {
+                if siblings.contains(&canonical(&field.name)) {
+                    return None;
+                }
+                let score = fuzzy_score(&query, &field.name)?;
+                let insert_text = if has_separator {
+                    field.name.clone()
+                } else {
+                    format!("{}: ", field.name)
+                };
+                Some((
+                    score,
+                    key_item(
+                        field.name,
+                        insert_text,
+                        range,
+                        Some(field.ty),
+                        None,
+                        false,
+                        None,
+                    ),
+                ))
+            })
+            .collect();
+    }
+    if indexed {
+        return finish(element_scored, limit, !typed.is_empty());
+    }
+
     let siblings: rustc_hash::FxHashSet<String> = keys
         .iter()
         .filter_map(|(key, span)| {
@@ -404,6 +476,16 @@ fn yaml_keys(
             item.lookup = lookup;
             item.additional_edits.extend(additional_edit);
             scored.push((score - 10 - if deprecated { 1000 } else { 0 }, item));
+        }
+    }
+    // Static metadata (including explicit children of open maps) takes
+    // priority when both paths suggest the same field.
+    for candidate in element_scored {
+        if !scored
+            .iter()
+            .any(|(_, item)| item.label == candidate.1.label)
+        {
+            scored.push(candidate);
         }
     }
     finish(scored, limit, !typed.is_empty())
