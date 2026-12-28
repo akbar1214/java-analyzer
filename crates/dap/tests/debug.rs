@@ -6108,6 +6108,68 @@ public class Main {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+// Stacked validation only: the explicit REPL entry point must use the same
+// corrected passive/static assignment path as the existing logpoint writer.
+#[test]
+fn repl_static_assignment_uses_corrected_initialization_order() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("repl-static-init-order");
+    let source = dir.join("src/demo/Main.java");
+    let text = r#"package demo;
+public class Main {
+    static String trace="";
+    static int rhs(){trace+="R";return 7;}
+    static int init(String s){trace+=s;return 1;}
+    static class Late { static int value=init("L"); }
+    static class FinalLate { static final int value=init("F"); }
+    public static void main(String[] args){
+        System.out.println("stop"); // breakpoint
+        System.out.println(Late.value + ":" + trace);
+    }
+}
+"#;
+    write(&source, text);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Main","projectRoot":dir,"classPaths":[out],"javaExec":java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source},"breakpoints":[{"line":line_of(text,"// breakpoint")}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    let response = client.response(
+        "evaluate",
+        json!({"expression":"FinalLate.value = rhs()","frameId":frame,"context":"repl"}),
+    );
+    assert_eq!(response["success"], json!(false));
+    assert!(
+        response["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("final field"),
+        "{response}"
+    );
+    assert_eq!(client.evaluate(frame, "trace"), "\"\"");
+    let response = client.request(
+        "evaluate",
+        json!({"expression":"Late.value = rhs()","frameId":frame,"context":"repl"}),
+    );
+    assert_eq!(response["result"], json!("7"));
+    assert_eq!(client.evaluate(frame, "trace"), "\"RL\"");
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_event("terminated");
+    assert!(client.output.contains("7:RL"), "{}", client.output);
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn logpoint_assignments_follow_java_rules() {
     let jdk = require_jdk!();
