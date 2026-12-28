@@ -345,6 +345,7 @@ fn function_breakpoints_match_overloads_and_late_classes_without_debug_info() {
         r#"package demo;
 public class Main implements MainContract {
     static int value;
+    public void other() {}
     static void tick(int n) { value += n; }
     static void tick(String s) { value += s.length(); }
     static class Nested { static void own() { value += 10; } }
@@ -354,6 +355,7 @@ public class Main implements MainContract {
     }
 }
 interface MainContract {
+    void other();
     default void defaultMethod() { Main.value += 100; }
 }
 "#,
@@ -377,6 +379,9 @@ interface MainContract {
             {"name": "demo.Main.tick(int)", "hitCondition": "2"},
             {"name": "demo.Main$Nested.own"},
             {"name": "demo.MainContract.defaultMethod()"},
+            {"name": "demo.Main.tick", "hitCondition": "3"},
+            {"name": "demo.Main.tick(boolean)"},
+            {"name": "demo.MainContract.other()"},
             {"name": "demo.Main.noSuchMethod"},
             {"name": "tick"},
             {"name": "java.lang.System.nanoTime()"}
@@ -391,7 +396,7 @@ interface MainContract {
             b["id"].as_i64().unwrap()
         })
         .collect();
-    assert_eq!(ids.len(), 6);
+    assert_eq!(ids.len(), 9);
     client.request(
         "launch",
         json!({"mainClass":"demo.Main", "projectRoot":dir,
@@ -409,7 +414,14 @@ interface MainContract {
     {
         let stop = client.wait_event("stopped");
         assert_eq!(stop["reason"], json!("breakpoint"), "{stop}");
-        assert_eq!(stop["hitBreakpointIds"], json!([ids[index]]), "{stop}");
+        let mut hits = stop["hitBreakpointIds"].as_array().unwrap().clone();
+        hits.sort_by_key(|id| id.as_i64().unwrap());
+        let expected = if index == 0 {
+            json!([ids[0], ids[3]])
+        } else {
+            json!([ids[index]])
+        };
+        assert_eq!(json!(hits), expected, "{stop}");
         let thread = stop["threadId"].as_i64().unwrap();
         let (_, name, _, _) = client.top_frame(thread);
         assert_eq!(&name, method);
@@ -421,7 +433,7 @@ interface MainContract {
         "{}",
         client.output
     );
-    for id in &ids[..3] {
+    for id in &ids[..4] {
         assert!(
             client.transcript.iter().any(|m| m["event"] == "breakpoint"
                 && m["body"]["breakpoint"]["id"] == json!(id)
@@ -430,7 +442,7 @@ interface MainContract {
         );
     }
     assert!(!client.transcript.iter().any(|m| m["event"] == "breakpoint"
-        && ids[3..]
+        && ids[4..]
             .iter()
             .any(|id| m["body"]["breakpoint"]["id"] == json!(id))
         && m["body"]["breakpoint"]["verified"] == json!(true)));
