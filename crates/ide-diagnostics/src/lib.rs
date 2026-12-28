@@ -10785,6 +10785,60 @@ class Main<E> {
     }
 
     #[test]
+    fn unchecked_explicit_lambda_parameter_types() {
+        let diags = check(
+            r#"
+import java.util.List;
+interface Consume<T> { void accept(T value); }
+interface Both<T, U> { void accept(T first, U second); }
+class Main {
+    static void take(List<String> v) {}
+    void explicit() {
+        Consume<List> first = (List raw) -> {
+            raw.add("x");
+            List<String> copy = raw;
+            take(raw);
+        };
+        Both<List, List<String>> second = (List raw, List<String> typed) -> {
+            typed = raw;
+            raw.add("y");
+        };
+        Consume<List<String>> typed = (List<String> values) -> values.add("safe");
+        Consume<List<?>> wildcard = (List<?> values) -> { List<?> same = values; values.size(); };
+        Consume<List> rawSafe = (List values) -> { List<?> same = values; values.size(); };
+        Consume<? super List> ground = (List raw) -> raw.add("ground");
+        Consume<List> implicit = raw -> raw.add("implicit");
+        Consume<List> inferred = (var raw) -> raw.add("var");
+        @SuppressWarnings("unchecked") Consume<List> suppressed = (List raw) -> raw.add("suppressed");
+    }
+    @SuppressWarnings("unchecked")
+    void methodSuppressed() {
+        Consume<List> suppressed = (List raw) -> { raw.add("x"); List<String> copy=raw; };
+    }
+    void parameterSuppression() {
+        Consume<List> p = (@SuppressWarnings("unchecked") List raw) -> raw.add("param");
+    }
+    void nested() {
+        Consume<List> c = (List raw) -> {
+            Runnable nested = () -> raw.add("nested");
+        };
+    }
+}
+"#,
+        );
+        let warnings: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::Unchecked)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            warnings,
+            ["add", "raw", "take", "raw", "raw", "add", "add", "add", "add"],
+            "{diags:?}"
+        );
+    }
+
+    #[test]
     fn unchecked_var_with_explicit_initializer_type() {
         let diags = check(
             r#"
