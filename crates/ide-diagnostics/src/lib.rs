@@ -10784,6 +10784,65 @@ class Main<E> {
         assert_eq!(unchecked, ["raw", "add", "List<String>", "T"], "{diags:?}");
     }
 
+    #[test]
+    fn unchecked_var_with_explicit_initializer_type() {
+        let diags = check(
+            r#"
+import java.util.ArrayList;
+import java.util.List;
+class Main {
+    static void inspect(Object object, List rawArg) {
+        var raw = new ArrayList();
+        raw.add("x");
+        List<String> typed = raw;
+        var castRaw = (List) object;
+        castRaw.add("y");
+        List<String> castTyped = castRaw;
+        var typedLocal = new ArrayList<String>();
+        typedLocal = raw;
+        var typedCast = (List<String>) object;
+        typedCast = castRaw;
+        var diamond = new ArrayList<>();
+        diamond.add("z");
+        var safe = new ArrayList<String>();
+        safe.add("z");
+        List<?> wildcard = raw;
+        raw.size();
+        var escape = (List<?>) object;
+        escape.size();
+        var anonymous = new ArrayList() {};
+        var inferred = rawArg;
+        var shadow = new ArrayList<String>();
+        shadow.clear();
+    }
+    @SuppressWarnings("unchecked")
+    void quiet() {
+        var raw = new ArrayList();
+        raw.add("x");
+    }
+}
+"#,
+        );
+        let unchecked: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::Unchecked)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            unchecked,
+            [
+                "add",
+                "raw",
+                "add",
+                "castRaw",
+                "raw",
+                "List<String>",
+                "castRaw"
+            ],
+            "{diags:?}"
+        );
+    }
+
     /// #276：`instanceof` / 强制转换的测试类型是参数化类型时，不变位置上的类型实参确定
     /// 对不上要报（`List<String>` 不能转成 `List<Integer>`）。通配符、原始类型和相容的
     /// 实参照旧接受；普通引用类型的不兼容也照旧报。
