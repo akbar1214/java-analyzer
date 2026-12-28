@@ -362,12 +362,87 @@ pub(super) fn extract_field(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     else {
         return;
     };
+    let whole_statement = stmt.kind() == SyntaxKind::EXPR_STMT
+        && stmt.children().next().as_ref() == Some(expr.syntax());
+    // A local-dependent field has to be assigned at the original evaluation
+    // time. Keep ordinary statement extraction, but do not hoist across
+    // conditional/repeated evaluation, earlier operands, or local declarations.
+    if uses_locals
+        && expr
+            .syntax()
+            .ancestors()
+            .take_while(|n| n != &member)
+            .any(|n| n.kind() == SyntaxKind::EXPLICIT_CONSTRUCTOR_CALL)
+    {
+        return;
+    }
+    let in_place = uses_locals
+        && !whole_statement
+        && (!super::hoistable(expr.syntax(), &stmt)
+            || super::reorders_evaluation(ctx, &expr, &stmt)
+            || super::uses_inner_local(ctx, &expr, &stmt)
+            // Even a read or an implicit conversion in an earlier operand can
+            // throw. A primitive assignment at the original site avoids
+            // moving any evaluation across that operand.
+            || (ty.is_primitive()
+                && stmt.descendants().any(|node| {
+                    ast::Expr::can_cast(node.kind())
+                        && node.text_range().end() <= range.start()
+                }))
+            || matches!(stmt.kind(), SyntaxKind::ASSERT_STMT | SyntaxKind::TRY_STMT));
+    if in_place {
+        // Reference/poly expressions can change target typing when put inside
+        // an assignment. Limit the in-place form to primitive values, and do
+        // not replace constant expressions or constant-required contexts.
+        let Some(body) = ctx.sema.body_of(ctx.file, expr.syntax()) else {
+            return;
+        };
+        let standalone_call = match &expr {
+            ast::Expr::MethodCall(call) => call.name_ref().is_some_and(|name| {
+                matches!(
+                    ctx.sema.classify_name_ref(ctx.file, &name),
+                    Some(Definition::Method(id)) if hir::method_sig(db, id).ret == ty
+                )
+            }),
+            _ => true,
+        };
+        if !ty.is_primitive()
+            || !standalone_call
+            || hir::strict_expr_constant(db, &ctx.sema.infer(body), expr.syntax()).is_ok()
+            || expr
+                .syntax()
+                .ancestors()
+                .take_while(|n| n != &member)
+                .any(|n| matches!(n.kind(), SyntaxKind::SWITCH_LABEL | SyntaxKind::ANNOTATION))
+        {
+            return;
+        }
+        let mut target = expr.syntax().clone();
+        while let Some(parent) = target.parent() {
+            if parent.kind() == SyntaxKind::PAREN_EXPR {
+                target = parent;
+            } else {
+                if super::refactor::write_target(&parent)
+                    .flatten()
+                    .is_some_and(|lhs| lhs.syntax() == &target)
+                {
+                    return;
+                }
+                break;
+            }
+        }
+    }
     // 字段名：按表达式起名，避开已有的字段和体里用到的名字
     let mut name = super::fresh_local_name(&expr, &stmt);
     let fields = super::fields_of(&class_decl);
+    let local_names = if uses_locals {
+        local_names_around(ctx, expr.syntax())
+    } else {
+        Vec::new()
+    };
     let base = name.clone();
     let mut n = 2;
-    while fields.iter().any(|f| f.name == name) {
+    while fields.iter().any(|f| f.name == name) || local_names.iter().any(|local| local == &name) {
         name = format!("{base}{n}");
         n += 1;
     }
@@ -400,13 +475,22 @@ pub(super) fn extract_field(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             format!("this.{name}")
         };
         // 表达式就是整条表达式语句时直接换成赋值
-        let is_whole_statement = stmt.kind() == SyntaxKind::EXPR_STMT
-            && stmt.children().next().as_ref() == Some(expr.syntax());
-        if is_whole_statement {
-            edits.push(TextEdit::replace(
-                expr.syntax().text_range(),
-                format!("{qualified} = {expr_text}"),
-            ));
+        if whole_statement || in_place {
+            let assignment = format!("{qualified} = {expr_text}");
+            // Parenthesize assignment values, except when Java requires a
+            // statement expression (including an unbraced body or for update).
+            let statement_expression = expr.syntax().parent().is_some_and(|parent| {
+                matches!(
+                    parent.kind(),
+                    SyntaxKind::EXPR_STMT | SyntaxKind::FOR_INIT | SyntaxKind::FOR_UPDATE
+                )
+            });
+            let replacement = if whole_statement || statement_expression {
+                assignment
+            } else {
+                format!("({assignment})")
+            };
+            edits.push(TextEdit::replace(expr.syntax().text_range(), replacement));
         } else {
             edits.push(TextEdit::insert(
                 stmt.text_range().start(),
@@ -418,7 +502,13 @@ pub(super) fn extract_field(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         edits.push(TextEdit::replace(expr.syntax().text_range(), name.clone()));
     }
     let anchor = uses_locals.then_some(&stmt);
-    let other_occurrences = super::occurrences::equivalent_occurrences(ctx, &expr, anchor);
+    // An in-place assignment is deliberately evaluated once per original
+    // use. Do not offer a replace-all variant that reuses a stale field.
+    let other_occurrences = if in_place {
+        Vec::new()
+    } else {
+        super::occurrences::equivalent_occurrences(ctx, &expr, anchor)
+    };
     let make_edits = |replace_all: bool| {
         let mut edits = edits.clone();
         if replace_all {
