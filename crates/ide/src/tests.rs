@@ -3059,6 +3059,23 @@ fn assist_organize_imports() {
 }
 
 #[test]
+fn generate_delegates_qualifies_a_shadowed_field() {
+    let fx = fixture(
+        "interface Backend {\n    int load(String backend);\n    int read(Backend backend);\n    void save(String key);\n}\nclass Main {\n    Backend back$0end;\n}\n",
+    );
+    let text = assist(&fx, "generate_delegates").unwrap();
+    assert!(
+        text.contains("return this.backend.load(backend);"),
+        "{text}"
+    );
+    assert!(
+        text.contains("return this.backend.read(backend);"),
+        "{text}"
+    );
+    assert!(text.contains("backend.save(key);"), "{text}");
+}
+
+#[test]
 fn assist_generate_constructor_and_accessors() {
     let fx = fixture("class Point {\n    private final int x;\n    private int y;\n    $0\n}\n");
     let text = assist(&fx, "generate_constructor").unwrap();
