@@ -6335,6 +6335,97 @@ public class Main {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// A logpoint's simple super-field assignment selects the lexical superclass,
+/// not a field hidden by the current or runtime class.
+#[test]
+fn logpoint_super_field_assignments() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("logpoint-super-fields");
+    let source = dir.join("src/demo/Main.java");
+    let text = r#"package demo;
+interface Marker { int ambiguous = 90; int interfaceOnly = 91; }
+class Grand extends foreign.Root {
+    public int inherited = 11;
+    public int ambiguous = 12;
+}
+class Base<T> extends Grand implements Marker {
+    public int hidden = 21;
+    public static int stat = 22;
+    int pkg = 23;
+    protected byte small = 24;
+    private int secret = 25;
+    public final int fixed = 26;
+    public String label = "before";
+    public static Object any = "before";
+    public T typed;
+}
+class Child extends Base<String> {
+    public int hidden = 31;
+    public static int stat = 32;
+    public int childOnly = 33;
+    void stop() {
+        System.out.println("fields=" + super.hidden + ":" + super.stat + ":" + super.pkg
+            + ":" + super.small + ":" + super.inherited + ":" + hidden + ":" + stat
+            + ":" + super.fixed + ":" + Main.calls + ":" + super.label
+            + ":" + super.any + ":" + super.typed + ":" + ((Runtime)this).hidden); // instance
+    }
+    static void staticStop() { System.out.println("static=" + Main.calls); } // static
+}
+class Runtime extends Child { public int hidden = 71; }
+public class Main {
+    static int calls;
+    static int touch() { return ++calls + 40; }
+    public static void main(String[] args) { new Runtime().stop(); Child.staticStop(); }
+}
+"#;
+    write(&source, text);
+    let root = dir.join("src/foreign/Root.java");
+    write(
+        &root,
+        "package foreign; public class Root { int foreign = 81; }",
+    );
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source, &root]);
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Main", "projectRoot":dir, "classPaths":[out], "javaExec":java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    // The output statement spans several lines, so use the first executable
+    // line rather than the line with the marker at its end.
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source}, "breakpoints":[
+            {"line":line_of(text,"System.out.println(\"fields="), "logMessage":
+             "writes={super.hidden = Main.touch()}:{super.stat = 52}:{super.pkg = 53}:{super.small = 127}:{super.inherited = 55} refs={super.label = \"done\"}:{super.any = null} invalid={super.small = 128}:{super.label = 99}:{super.typed = Main.touch()}:{super.fixed = Main.touch()}:{super.secret = Main.touch()}:{super.foreign = Main.touch()}:{super.childOnly = Main.touch()}:{super.ambiguous = Main.touch()}:{super.interfaceOnly = Main.touch()}:{Child.super.hidden = Main.touch()}"},
+            {"line":line_of(text,"// static"), "logMessage":"static-error={super.stat = Main.touch()}"}
+        ]}),
+    );
+    client.request("configurationDone", json!({}));
+    client.wait_event("terminated");
+    let output = client.output.replace("\r\n", "\n");
+    for expected in [
+        "writes=41:52:53:127:55",
+        "fields=41:52:53:127:55:31:32:26:1:done:null:null:71",
+        "Incompatible types: int cannot be converted to byte",
+        "Incompatible types: int cannot be converted to java.lang.String",
+        "Generic super field assignment is not supported",
+        "Cannot assign a value to the final field `fixed`",
+        "Private super field access is not supported",
+        "Package-private super field is not accessible",
+        "Superclass has no field `childOnly`",
+        "Super field lookup with an interface candidate is not supported",
+        "Qualified super field access is not supported",
+        "There is no super in a static method",
+        "static=1",
+    ] {
+        assert!(output.contains(expected), "{expected}: {output}");
+    }
+    client.finish();
+    std::fs::remove_dir_all(dir).ok();
+}
+
 #[test]
 fn logpoint_assignments_follow_java_rules() {
     let jdk = require_jdk!();
