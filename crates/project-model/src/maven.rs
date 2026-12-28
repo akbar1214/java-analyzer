@@ -11049,7 +11049,20 @@ The following files have been resolved:\n\
     /// The whole selected graph (jar, classifier, scope and DFS order) is checked.
     #[test]
     fn hard_version_range_arbitration_matches_maven_graph() {
-        let dir = temp_dir("hard-range-arbitration");
+        hard_range_arbitration_matrix(false);
+    }
+
+    #[test]
+    fn hard_range_collector_matches_maven_graph() {
+        hard_range_arbitration_matrix(true);
+    }
+
+    fn hard_range_arbitration_matrix(use_graph: bool) {
+        let dir = temp_dir(if use_graph {
+            "hard-range-collector"
+        } else {
+            "hard-range-arbitration"
+        });
         let repo = dir.join("repo");
         for version in ["1.0", "1.1", "1.2", "1.3", "2.0"] {
             install_version(&repo, "leaf", version, "");
@@ -11453,7 +11466,17 @@ The following files have been resolved:\n\
             write(&root, &format!("<project><groupId>g</groupId><artifactId>{name}</artifactId><version>1</version>{body}</project>"));
             let mut resolver = resolver(repo.clone());
             let effective = resolver.effective(&root, 0).unwrap();
-            let resolved = resolver.resolve_dependencies(&effective);
+            let resolved = if use_graph {
+                match range_graph::collect_and_select(&resolver, &effective) {
+                    Ok(plan) => plan.dependencies,
+                    Err(error) => {
+                        wrong.push(format!("{name}: collector {error:?}"));
+                        continue;
+                    }
+                }
+            } else {
+                resolver.resolve_dependencies(&effective)
+            };
             let actual: Vec<_> = resolved
                 .into_iter()
                 .filter_map(|dep| match dep {
@@ -11486,7 +11509,20 @@ The following files have been resolved:\n\
     /// conflicting direct dependency's installed jar or its transitive leaf.
     #[test]
     fn hard_range_can_select_a_reactor_module_over_a_nearer_repository_version() {
-        let dir = temp_dir("hard-range-reactor");
+        hard_range_reactor_matrix(false);
+    }
+
+    #[test]
+    fn hard_range_collector_can_select_reactor_module() {
+        hard_range_reactor_matrix(true);
+    }
+
+    fn hard_range_reactor_matrix(use_graph: bool) {
+        let dir = temp_dir(if use_graph {
+            "hard-range-collector-reactor"
+        } else {
+            "hard-range-reactor"
+        });
         let repo = dir.join("repo");
         for version in ["1.0", "1.2"] {
             install_version(&repo, "leaf", version, "");
@@ -11500,8 +11536,14 @@ The following files have been resolved:\n\
         let mut resolver = resolver(repo);
         resolver.index_reactor(&[lib.clone(), app.clone()]);
         let effective = resolver.effective(&app, 0).unwrap();
-        let actual: Vec<_> = resolver
-            .resolve_dependencies(&effective)
+        let resolved = if use_graph {
+            range_graph::collect_and_select(&resolver, &effective)
+                .unwrap()
+                .dependencies
+        } else {
+            resolver.resolve_dependencies(&effective)
+        };
+        let actual: Vec<_> = resolved
             .into_iter()
             .map(|dep| match dep {
                 ResolvedDep::Library { name, .. } => name,
@@ -11511,6 +11553,49 @@ The following files have been resolved:\n\
             .collect();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(actual, ["g:range_exact:1", "reactor-lib:1.2", "g:leaf:1.2"]);
+    }
+
+    #[test]
+    fn hard_range_collector_reports_disjoint_constraints_without_import_side_effects() {
+        let dir = temp_dir("hard-range-collector-disjoint");
+        let repo = dir.join("repo");
+        for version in ["1.0", "1.1", "1.2"] {
+            install_version(&repo, "lib", version, "");
+        }
+        install_version(&repo, "range", "1", &lib_dep("[1.1,2.0)"));
+        let root = dir.join("app/pom.xml");
+        write(&root, &pom("g", "app", "<dependency><groupId>g</groupId><artifactId>lib</artifactId><version>[1.0]</version></dependency><dependency><groupId>g</groupId><artifactId>range</artifactId><version>1</version></dependency>"));
+        let mut resolver = resolver(repo);
+        let effective = resolver.effective(&root, 0).unwrap();
+        assert!(matches!(
+            range_graph::collect_and_select(&resolver, &effective),
+            Err(range_graph::GraphError::Selection(
+                range_graph::SelectError::Conflict { .. }
+            ))
+        ));
+        assert!(resolver.missing.is_empty());
+        assert!(resolver.repository_modules.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hard_range_collector_declines_incomplete_candidates_without_import_side_effects() {
+        let dir = temp_dir("hard-range-collector-incomplete");
+        let repo = dir.join("repo");
+        install_version(&repo, "lib", "1.0", "");
+        install_version(&repo, "lib", "1.1", "");
+        std::fs::remove_file(repo.join("g/lib/1.1/lib-1.1.jar")).unwrap();
+        let root = dir.join("app/pom.xml");
+        write(&root, &format!("<project><groupId>g</groupId><artifactId>app</artifactId><version>1</version>{}</project>", lib_dep("[1.0,2.0)")));
+        let mut resolver = resolver(repo);
+        let effective = resolver.effective(&root, 0).unwrap();
+        assert!(matches!(
+            range_graph::collect_and_select(&resolver, &effective),
+            Err(range_graph::GraphError::Incomplete)
+        ));
+        assert!(resolver.missing.is_empty());
+        assert!(resolver.repository_modules.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 元版本 `RELEASE` / `LATEST`：没有 metadata 时取本地最高的（`RELEASE` 不算 SNAPSHOT），
