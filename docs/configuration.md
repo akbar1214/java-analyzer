@@ -320,7 +320,9 @@ bean diagnostics.
 `lombok.builder.className`, `lombok.fieldNameConstants.innerTypeName`,
 `lombok.fieldNameConstants.uppercase`, `lombok.fieldDefaults.defaultFinal` and
 `lombok.fieldDefaults.defaultPrivate`. The last two apply only to classes that use
-Lombok annotations themselves.
+Lombok annotations themselves. Setting `lombok.getter.noIsPrefix = true` also keeps
+primitive boolean field names intact in setter and wither names (for example,
+`getIsReady`, `setIsReady`, and `withIsReady` for `boolean isReady`).
 The server reads configuration from the repository and module roots down to the source
 file's directory. Inner files override outer ones. `+=` and `-=` update inherited
 values, `clear` removes one, and `config.stopBubbling = true` stops lookup above

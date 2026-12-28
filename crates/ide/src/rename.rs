@@ -315,7 +315,7 @@ pub(crate) fn accessor_origin(db: &dyn Db, method: MethodId) -> Option<(FieldId,
             // 构建器里存放设置项的合成字段和设置方法同一个声明位置，不是访问器的来源
             .filter(|(_, f)| f.decl == Some(decl) && !f.flags.contains(Modifiers::SYNTHETIC))
             .find_map(|(idx, f)| {
-                AccessorKind::of(f, m).map(|kind| {
+                AccessorKind::of_in_class(db, owner, f, m).map(|kind| {
                     (
                         FieldId {
                             class: owner,
@@ -356,7 +356,7 @@ pub(crate) fn field_accessors(db: &dyn Db, field: FieldId) -> Vec<(MethodId, Acc
             {
                 continue;
             }
-            if let Some(kind) = AccessorKind::of(field_data, m) {
+            if let Some(kind) = AccessorKind::of_in_class(db, field.class, field_data, m) {
                 res.push((
                     MethodId {
                         class,
@@ -837,7 +837,7 @@ pub(crate) fn rename(
                     .and_then(|d| d.fields.get(field.idx as usize).cloned())
                     .ok_or(base_db::trs!("找不到字段", "Cannot find the field"))?;
                 let field_name = kind
-                    .field_name_for(&field_data, new_name)
+                    .field_name_for_in_class(db, field.class, &field_data, new_name)
                     .filter(|name| is_valid_identifier(name))
                     .ok_or_else(|| {
                         base_db::tr!(
@@ -977,7 +977,7 @@ pub(crate) fn rename(
                     ..field_data
                 };
                 for (accessor, kind) in field_accessors(db, *field) {
-                    let accessor_name = kind.name_for(&renamed);
+                    let accessor_name = kind.name_for_in_class(db, field.class, &renamed);
                     add_references_as(&Definition::Method(accessor), &accessor_name, &mut items);
                 }
                 for (builder_field, suffix) in builder_fields(db, *field) {
