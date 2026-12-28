@@ -743,18 +743,46 @@ fn setter_name(method: &hir::MethodData) -> Option<String> {
     {
         return None;
     }
-    Some(to_dashed(rest))
+    let name = to_dashed(rest);
+    valid_property_segment(&name).then_some(name)
+}
+
+fn valid_property_segment(name: &str) -> bool {
+    name.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn plain_bean_constructor(data: &hir::ClassData, require_public: bool) -> bool {
+    let mut constructors = data.methods.iter().filter(|method| method.is_constructor);
+    constructors.next().is_some_and(|method| {
+        method.params.is_empty() && (!require_public || method.flags.contains(Modifiers::PUBLIC))
+    }) && constructors.next().is_none()
 }
 
 /// A conservative subset of JavaBean binding: explicitly declared, public,
 /// non-static, non-generic, unambiguous void setters. Don't infer writable
 /// properties from private fields, read-only getters, or overloaded setters.
 fn bean_properties(db: &dyn Db, class: ClassId, data: &hir::ClassData) -> Vec<(String, Ty)> {
+    let mut overloads = FxHashMap::<&str, usize>::default();
+    for method in &data.methods {
+        if !method.is_constructor
+            && !method.flags.is_static()
+            && method.flags.contains(Modifiers::PUBLIC)
+            && method.params.len() == 1
+        {
+            *overloads.entry(method.name.as_str()).or_default() += 1;
+        }
+    }
     let mut candidates = FxHashMap::<String, Option<Ty>>::default();
     for (idx, method) in data.methods.iter().enumerate() {
         let Some(name) = setter_name(method) else {
             continue;
         };
+        if overloads.get(method.name.as_str()) != Some(&1) {
+            continue;
+        }
         let sig = hir::method_sig(
             db,
             MethodId {
@@ -809,8 +837,12 @@ fn plain_record_properties(
             {
                 return None;
             }
+            let name = to_dashed(&field.name);
+            if !valid_property_segment(&name) {
+                return None;
+            }
             Some((
-                to_dashed(&field.name),
+                name,
                 hir::field_ty(
                     db,
                     FieldId {
@@ -842,10 +874,12 @@ fn writable_collection_type(db: &dyn Db, property: &PropertyMeta) -> Option<Ty> 
     if !data.is_source {
         return None;
     }
-    let candidates = if data.kind == ClassKind::Record {
-        plain_record_properties(db, owner, &data)
-    } else {
-        bean_properties(db, owner, &data)
+    let candidates = match data.kind {
+        ClassKind::Record => plain_record_properties(db, owner, &data),
+        ClassKind::Class if plain_bean_constructor(&data, false) => {
+            bean_properties(db, owner, &data)
+        }
+        _ => return None,
     };
     candidates
         .into_iter()
@@ -970,7 +1004,9 @@ impl MetadataSet {
         let Some((base, selector, bracketed)) = collection_element_parent(parent) else {
             return Vec::new();
         };
-        let Some(property) = self.property(base) else {
+        // Dynamic completion relies on source declarations only. Keep the
+        // common non-collection completion path to one source-layer lookup.
+        let Some(property) = self.layers[0].property(base) else {
             return Vec::new();
         };
         // Explicit metadata for a concrete group/key always takes priority.
@@ -1021,9 +1057,7 @@ impl MetadataSet {
             ClassKind::Class if data.outer.is_none() || data.flags.is_static() => {
                 // A public no-argument constructor provides JavaBean binding;
                 // avoid choosing a constructor-binding strategy speculatively.
-                if !data.methods.iter().any(|m| {
-                    m.is_constructor && m.params.is_empty() && m.flags.contains(Modifiers::PUBLIC)
-                }) {
+                if !plain_bean_constructor(&data, true) {
                     return Vec::new();
                 }
                 bean_properties(db, *class, &data)
