@@ -36,6 +36,7 @@ mod cmd {
     pub const RT_METHODS: (u8, u8) = (2, 5);
     pub const RT_GET_VALUES: (u8, u8) = (2, 6);
     pub const RT_SOURCE_FILE: (u8, u8) = (2, 7);
+    pub const RT_NESTED_TYPES: (u8, u8) = (2, 8);
     pub const RT_STATUS: (u8, u8) = (2, 9);
     pub const RT_INTERFACES: (u8, u8) = (2, 10);
     pub const RT_CLASS_OBJECT: (u8, u8) = (2, 11);
@@ -1010,6 +1011,21 @@ impl Vm {
             }
         }
         anyhow::bail!("No generic metadata for resolved field")
+    }
+
+    /// ReferenceType.NestedTypes: proof for a qualified lexical receiver.
+    pub(crate) fn is_directly_nested_type(&self, outer: u64, inner: u64) -> anyhow::Result<bool> {
+        let mut w = self.writer();
+        w.ref_type(outer);
+        let data = self.send(cmd::RT_NESTED_TYPES, w.finish())?;
+        let mut r = Reader::new(&data, self.sizes);
+        for _ in 0..r.count()? {
+            let _tag = r.u8()?;
+            if r.ref_type()? == inner {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// 父类；接口、`java.lang.Object` 和数组类型返回 `None`。

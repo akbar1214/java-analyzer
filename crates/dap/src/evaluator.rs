@@ -844,12 +844,116 @@ impl Session {
         }
     }
 
-    /// Resolve an unqualified super field strictly in the lexical
+    /// Prove the named lexical enclosing receiver without invoking code in
+    /// the debuggee. Require a direct JDWP nested-type identity and a unique
+    /// synthetic outer reference at each hop, not just a binary-name prefix.
+    fn qualified_super_field_receiver(
+        &mut self,
+        cx: &mut Cx,
+        mut object: u64,
+        qualifier: &ast::Expr,
+    ) -> anyhow::Result<(u64, u64)> {
+        fn name_path(expr: &ast::Expr, out: &mut Vec<String>) -> Option<()> {
+            match expr {
+                ast::Expr::NameExpr(name) => out.push(name.name_ref()?.text().to_string()),
+                ast::Expr::FieldAccess(field) => {
+                    name_path(&field.receiver()?, out)?;
+                    out.push(field.name_ref()?.text().to_string());
+                }
+                _ => return None,
+            }
+            Some(())
+        }
+        let unsupported = || {
+            trs!(
+                "找不到可验证的限定 super 字段接收者",
+                "Cannot prove the enclosing receiver of qualified super field access"
+            )
+        };
+        let mut segments = Vec::new();
+        name_path(qualifier, &mut segments).with_context(unsupported)?;
+        let (first, rest) = segments.split_first().context(incomplete())?;
+        let vm = cx.vm.clone();
+        let previous = std::mem::replace(&mut cx.allow_invoke, false);
+        let resolved = self.resolve_simple_type_in_scope(cx, first, false);
+        cx.allow_invoke = previous;
+        let resolved = match resolved? {
+            Some(found) if rest.is_empty() => Some(found),
+            Some((_, signature)) => self.loaded_class_by_name(
+                &vm,
+                &format!(
+                    "{}{}{}",
+                    signature_to_type_name(&signature),
+                    '$',
+                    rest.join("$")
+                ),
+            )?,
+            None if !rest.is_empty() => self.loaded_class_by_name(&vm, &segments.join("."))?,
+            None => None,
+        };
+        let (target, _) = resolved.context(unsupported())?;
+        anyhow::ensure!(!vm.is_interface(target)?, unsupported());
+        let mut lexical = cx.frame.location.class;
+        for _ in 0..16 {
+            if lexical == target {
+                return Ok((lexical, object));
+            }
+            let signature = vm.class_signature(lexical)?;
+            let (outer_name, member_name) = signature
+                .strip_suffix(';')
+                .and_then(|name| name.rsplit_once('$'))
+                .context(unsupported())?;
+            anyhow::ensure!(
+                !member_name.is_empty() && !member_name.starts_with(|ch: char| ch.is_ascii_digit()),
+                unsupported()
+            );
+            let outer_signature = format!("{outer_name};");
+            let loader = vm.class_loader(lexical)?;
+            let mut outer = None;
+            for (_, candidate, status) in vm.classes_by_signature(&outer_signature)? {
+                if status & jdwp::CLASS_STATUS_PREPARED != 0
+                    && vm.class_loader(candidate)? == loader
+                    && vm.is_directly_nested_type(candidate, lexical)?
+                {
+                    anyhow::ensure!(outer.replace(candidate).is_none(), unsupported());
+                }
+            }
+            let outer = outer.context(unsupported())?;
+            let fields = vm.fields(lexical)?;
+            let mut references = fields.iter().filter(|field| {
+                field.name.starts_with("this$")
+                    && field.is_synthetic()
+                    && field.is_final()
+                    && !field.is_static()
+                    && field.signature == outer_signature
+            });
+            let field = references.next().context(unsupported())?;
+            anyhow::ensure!(references.next().is_none(), unsupported());
+            let values = vm.object_values(object, &[field.id])?;
+            object = values
+                .first()
+                .and_then(Value::object_id)
+                .context(unsupported())?;
+            anyhow::ensure!(
+                has_supertype_id(&vm, vm.object_type(object)?, outer)?,
+                unsupported()
+            );
+            lexical = outer;
+        }
+        bail!(unsupported())
+    }
+
+    /// Resolve a super field strictly in the lexical
     /// superclass chain. Interface candidates require a full Java member
     /// lookup and can conflict with inherited class members; do not guess.
     /// Return the same lexical place for reads and explicit logpoint writes.
-    fn super_field_place(&self, cx: &Cx, name: &str) -> anyhow::Result<Place> {
-        let vm = &cx.vm;
+    fn super_field_place(
+        &mut self,
+        cx: &mut Cx,
+        name: &str,
+        qualifier: Option<ast::Expr>,
+    ) -> anyhow::Result<Place> {
+        let vm = cx.vm.clone();
         let this = vm
             .this_object(cx.frame.thread, cx.frame.frame)?
             .object_id()
@@ -857,7 +961,10 @@ impl Session {
                 "静态方法里没有 super",
                 "There is no super in a static method"
             ))?;
-        let lexical = cx.frame.location.class;
+        let (lexical, this) = match qualifier {
+            Some(qualifier) => self.qualified_super_field_receiver(cx, this, &qualifier)?,
+            None => (cx.frame.location.class, this),
+        };
         let superclass = vm.superclass(lexical)?.context(trs!(
             "当前类没有父类",
             "The current class has no superclass"
@@ -940,13 +1047,13 @@ impl Session {
         if let ast::Expr::SuperExpr(receiver) = &receiver_expr {
             // Never fall back to the receiver's runtime class for super.
             anyhow::ensure!(
-                receiver.qualifier().is_none(),
+                !defer_null_check || receiver.qualifier().is_none(),
                 trs!(
-                    "不支持限定的 super 字段访问",
-                    "Qualified super field access is not supported"
+                    "不支持限定的 super 字段赋值",
+                    "Qualified super field assignment is not supported"
                 )
             );
-            let place = self.super_field_place(cx, &name)?;
+            let place = self.super_field_place(cx, &name, receiver.qualifier())?;
             if defer_null_check {
                 let Place::Field {
                     declaring, field, ..

@@ -265,9 +265,11 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   Synchronized returns with primitive or null literals stored in stack temporaries after
   monitor exit can be recovered; unsupported monitor control-flow patterns still fall back.
 - **Debugger**: does not build the project; evaluation does not support lambdas or anonymous classes.
-  Lexical unqualified superclass field reads are supported for accessible class fields; qualified
-  `super` field access, private superclass fields and interface field lookup through `super` remain
-  unsupported. Simple assignments to unqualified accessible non-generic superclass fields are
+  Lexical unqualified superclass field reads are supported for accessible class fields. Simple
+  qualified `super` field reads in watches and hover also support a proven named enclosing
+  instance chain, without invoking methods. Uncertain, local / anonymous or static-enclosing
+  instance chains, qualified reads in code fragments, private superclass fields and interface
+  field lookup through `super` remain unsupported. Simple assignments to unqualified accessible non-generic superclass fields are
   supported in logpoint expressions; qualified, generic, compound and increment/decrement writes
   remain unsupported. Code fragments support partially sized arrays but assign only to their own
   declared variables (not array elements or fields).

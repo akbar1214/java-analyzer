@@ -6513,7 +6513,7 @@ public class Main {
         "Package-private super field is not accessible",
         "Superclass has no field `childOnly`",
         "Super field lookup with an interface candidate is not supported",
-        "Qualified super field access is not supported",
+        "Qualified super field assignment is not supported",
         "There is no super in a static method",
         "static=1",
     ] {
