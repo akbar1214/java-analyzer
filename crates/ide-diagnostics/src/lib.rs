@@ -14584,6 +14584,105 @@ class Main {
         assert_eq!(assigns, ["this(2)"], "{diags:?}");
     }
 
+    #[test]
+    fn blank_final_nested_constructor_delegation() {
+        let diags = check(
+            r#"
+class MissingNested {
+    final int f;
+    MissingNested() { class Local { Local() { this(1); } Local(int x) {} } }
+}
+class MissingLambda {
+    final int f;
+    MissingLambda() {
+        Runnable r = () -> { class Local { Local() { this(1); } Local(int x) {} } };
+    }
+}
+class MissingAnonymous {
+    final int f;
+    MissingAnonymous() {
+        Object a = new Object() { void m() { class Local { Local() { this(1); } Local(int x) {} } } };
+    }
+}
+class MissingSuper {
+    final int f;
+    MissingSuper() { super(); class Local { Local() { this(1); } Local(int x) {} } }
+}
+class Outer { class Base {} }
+class MissingQualifiedSuper extends Outer.Base {
+    final int f;
+    MissingQualifiedSuper(Outer o) { o.super(); class Local { Local() { this(1); } Local(int x) {} } }
+}
+class DuplicateInitializer {
+    final int f;
+    { f = 1; }
+    DuplicateInitializer() { class Local { Local() { this(1); } Local(int x) {} } f = 2; }
+}
+class DuplicateDirect {
+    final int f;
+    DuplicateDirect() { this(1); class Local { Local() { this(1); } Local(int x) {} } f = 2; }
+    DuplicateDirect(int x) { f = x; }
+}
+"#,
+        );
+        assert_eq!(
+            diags
+                .iter()
+                .filter(|(code, _)| *code == DiagnosticCode::UninitializedFinalField)
+                .count(),
+            5,
+            "{diags:?}"
+        );
+        assert_eq!(
+            diags
+                .iter()
+                .filter(|(code, _)| *code == DiagnosticCode::AssignToFinal)
+                .count(),
+            2,
+            "{diags:?}"
+        );
+
+        let clean = check(
+            r#"
+class AssignedNested {
+    final int f;
+    AssignedNested() { class Local { Local() { this(1); } Local(int x) {} } f = 1; }
+}
+class AssignedInitializer {
+    final int f;
+    { f = 1; }
+    AssignedInitializer() { class Local { Local() { this(1); } Local(int x) {} } }
+}
+class DirectDelegate {
+    final int f;
+    DirectDelegate() { this(1); class Local { Local() { this(1); } Local(int x) {} } }
+    DirectDelegate(int x) { f = x; }
+}
+class FlexibleDelegate {
+    final int f;
+    FlexibleDelegate() { int n = 1; this(n); }
+    FlexibleDelegate(int x) { f = x; }
+}
+class Outer { class Base {} }
+class QualifiedSuper extends Outer.Base {
+    final int f;
+    QualifiedSuper(Outer o) { o.super(); class Local { Local() { this(1); } Local(int x) {} } f = 1; }
+}
+class NestedSuper {
+    final int f;
+    NestedSuper() { class Local { Local() { super(); } } f = 1; }
+}
+"#,
+        );
+        assert!(
+            !clean.iter().any(|(code, _)| matches!(
+                code,
+                DiagnosticCode::UninitializedFinalField | DiagnosticCode::AssignToFinal
+            )),
+            "{clean:?}"
+        );
+    }
+
     /// #628：构造器里的 lambda 给 blank final 字段赋值：lambda 可能不执行（字段仍未
     /// 初始化），也可能执行多次（重复赋值），javac 两条都报。
     #[test]
