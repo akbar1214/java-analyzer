@@ -463,7 +463,7 @@ impl ScalarAliases<'_> {
 /// collection). Discard earlier knowledge and don't reinterpret the rest of
 /// the document as known anchors: it may be opaque scalar content.
 fn forget_opaque_anchors(text: &str, anchors: &mut ScalarAliases<'_>) {
-    if text.contains('&') {
+    if !anchors.blocked && text.contains('&') {
         anchors.block();
     }
 }
@@ -471,7 +471,7 @@ fn forget_opaque_anchors(text: &str, anchors: &mut ScalarAliases<'_>) {
 fn forget_unmodeled_value_anchors(raw: &str, anchors: &mut ScalarAliases<'_>) {
     // A literal ampersand in an ordinary plain or quoted scalar cannot
     // declare an anchor. Flow collections and tagged nodes can do so.
-    if raw.starts_with(['{', '[', '!', '&', '?']) {
+    if !anchors.blocked && raw.starts_with(['{', '[', '!', '&', '?']) {
         forget_opaque_anchors(raw, anchors);
     }
 }
@@ -494,11 +494,12 @@ fn yaml_anchor_token(text: &str, indicator: char) -> Option<(&str, &str)> {
 /// accepting a prefix of a multi-line plain/quoted scalar as its full value.
 fn yaml_has_scalar_continuation(rest: &str, indent: usize) -> bool {
     rest.lines()
-        .find(|line| {
+        .find_map(|line| {
             let content = line.trim_start();
-            !content.is_empty() && !content.starts_with('#')
+            (!content.is_empty() && !content.starts_with('#'))
+                .then_some(line.len() - content.len() > indent)
         })
-        .is_some_and(|line| line.len() - line.trim_start().len() > indent)
+        .unwrap_or(false)
 }
 
 fn yaml_scalar_alias<'a>(
