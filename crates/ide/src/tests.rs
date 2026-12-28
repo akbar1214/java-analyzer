@@ -4408,6 +4408,34 @@ fn assist_extract_method_from_statements() {
 }
 
 #[test]
+fn assist_inline_constant_preserves_primitive_assignment_type() {
+    for (ty, value, expected) in [
+        ("long", "1", "(long) 1"),
+        ("byte", "1", "(byte) 1"),
+        ("short", "2", "(short) 2"),
+        ("char", "65", "(char) 65"),
+        ("float", "16777217", "(float) 16777217"),
+        ("double", "1f", "(double) 1f"),
+        ("long", "1 + 2", "(long) (1 + 2)"),
+        ("long", "1L", "1L"),
+        ("int", "1", "1"),
+        ("char", "'A'", "'A'"),
+    ] {
+        let source = format!(
+            "class Main {{\n    static final {ty} VA$0LUE = {value};\n    void f() {{ pick(VALUE); }}\n    void pick(long n) {{}}\n    void pick(int n) {{}}\n    void pick(float n) {{}}\n    void pick(double n) {{}}\n    void pick(char n) {{}}\n    void pick(byte n) {{}}\n    void pick(short n) {{}}\n}}\n"
+        );
+        let text = assist(&fixture(&source), "inline_constant").expect(&source);
+        assert!(text.contains(&format!("pick({expected});")), "{text}");
+    }
+
+    let fx = fixture(
+        "class Main {\n    static final long VA$0LUE = 1 + 2;\n    long f() { return VALUE * 4; }\n}\n",
+    );
+    let text = assist(&fx, "inline_constant").unwrap();
+    assert!(text.contains("return ((long) (1 + 2)) * 4;"), "{text}");
+}
+
+#[test]
 fn assist_extract_method_rejects_escaping_control_flow() {
     let source = "class Main {\n    int f(int a) {\n        if (a > 0) return 1;\n        return 2;\n    }\n}\n";
     assert!(assist_on_selection(source, "if (a > 0) return 1;", "extract_method").is_none());
