@@ -2253,6 +2253,16 @@ impl<'a> Refactoring<'a> {
                 }
             }
             if self.new.is_ctor {
+                if !self.added_checked_exceptions.is_empty() {
+                    // Unparameterized constructor references are parsed as
+                    // expressions (Foo::new, pkg.Foo::new), not CLASS_TYPE.
+                    // Inspect the complete reference, not just its name token.
+                    for reference in root.descendants().filter_map(ast::MethodRef::cast) {
+                        if reference.is_constructor() {
+                            self.check_constructor_reference(file, &reference)?;
+                        }
+                    }
+                }
                 for call in root
                     .descendants()
                     .filter_map(ast::ExplicitConstructorCall::cast)
@@ -2437,11 +2447,42 @@ impl<'a> Refactoring<'a> {
                     if !self.params_unchanged() {
                         return Err(method_ref_error(db, file, grand.text_range().start()));
                     }
-                    self.ensure_exception_coverage(file, &grand, false)?;
                 }
                 Ok(())
             }
             _ => Ok(()),
+        }
+    }
+
+    fn check_constructor_reference(
+        &self,
+        file: SourceFile,
+        reference: &ast::MethodRef,
+    ) -> Result<(), String> {
+        match self.sema.constructor_ref_target(file, reference.syntax()) {
+            Some(Definition::Method(target)) if target == self.method => {
+                self.ensure_exception_coverage(file, reference.syntax(), false)
+            }
+            Some(Definition::Method(_)) => Ok(()),
+            _ => {
+                // If the receiver is this class but overload resolution is
+                // inconclusive, don't silently assume a different constructor.
+                // Array constructor references are not class constructors.
+                let ty = reference
+                    .receiver_type()
+                    .map(|ty| self.sema.resolve_type(file, &ty))
+                    .or_else(|| {
+                        reference
+                            .receiver_expr()
+                            .and_then(|expr| self.expr_receiver_ty(file, &expr))
+                    });
+                if matches!(ty, Some(Ty::Class(class, _)) if class == self.method.class) {
+                    Err(self
+                        .unhandled_exception_error(file, reference.syntax().text_range().start()))
+                } else {
+                    Ok(())
+                }
+            }
         }
     }
 
