@@ -547,7 +547,15 @@ pub(super) fn generate_delegates(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             let names: Vec<String> = sig.throws.iter().map(|t| t.display(db)).collect();
             format!(" throws {}", names.join(", "))
         };
-        let call = format!("{field_name}.{}({})", method.name, args.join(", "));
+        // A forwarded parameter can have the same name as the backing
+        // field. In that case an unqualified receiver binds the parameter,
+        // not the field (and may even dispatch to a different object).
+        let prefix = if args.contains(&field_name.as_str()) {
+            "this."
+        } else {
+            ""
+        };
+        let call = format!("{prefix}{field_name}.{}({})", method.name, args.join(", "));
         let body = if ret == Ty::Void {
             format!("    {call};")
         } else {
