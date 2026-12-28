@@ -77,8 +77,8 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   - An instance-method move leaves call sites it cannot rewrite (a receiver with side effects, a
     method reference, an instance that cannot be named) as warnings for a manual update instead
     of applying a wrong edit.
-  - Moving a type into a class of the default package imports the enclosing type, which Java does
-    not allow; the import then has to be removed by hand.
+  - Moving a type into a class of the default package refuses references from named packages
+    or imports of its members or wildcards, which cannot be updated to legal imports.
   Extract interface only creates the new interface in the class's own package. Change signature
   refuses method references that no longer fit and explicit type arguments when the method stays
   generic but its type parameter count changes; adding a checked exception updates the
