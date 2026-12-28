@@ -1720,8 +1720,52 @@ class Static { int call() { return n(); } }
     assert!(get("Same.java").contains("import newpkg.Moved;"));
     assert!(get("Explicit.java").contains("import newpkg.Moved;"));
     assert!(get("Wildcard.java").contains("import newpkg.Moved;"));
+    assert!(get("Wildcard.java").contains("import old.*;"));
     assert!(get("Static.java").contains("import static newpkg.Moved.n;"));
     assert!(actions.iter().any(|a| a.id == "move_to_package"));
+}
+
+#[test]
+fn assist_package_mismatch_removes_wildcards_when_old_package_vanishes() {
+    let mut fx = fixture(
+        r#"
+//- /app/src/main/java/newpkg/Moved.java
+package old.de$0ep;
+import old.deep.*;
+public class Moved { public static int n() { return 7; } }
+//- /app/src/main/java/client/Used.java
+package client;
+import old.deep.*;
+class Used { int n() { return Moved.n(); } }
+//- /app/src/main/java/client/Unused.java
+package client;
+import old.deep.*;
+class Unused {}
+//- /app/src/main/java/client/StaticWildcard.java
+package client;
+import static old.deep.Moved.*;
+class StaticWildcard { int call() { return n(); } }
+"#,
+    );
+    assign_source_roots(
+        &mut fx,
+        &[("/app/src/main/java", base_db::SourceRootKind::Main)],
+    );
+    let actions = package_mismatch_actions(&fx, crate::WindowScope::All);
+    let fix = actions.iter().find(|a| a.id == "change_package").unwrap();
+    let edited = apply_change(&fx, &fix.change);
+    let get = |name: &str| {
+        edited
+            .iter()
+            .find(|(path, _)| path.ends_with(name))
+            .map(|(_, text)| text.as_str())
+            .unwrap_or_else(|| panic!("{name} missing from edits: {edited:?}"))
+    };
+    assert!(!get("Moved.java").contains("import old.deep.*;"));
+    assert!(!get("Used.java").contains("import old.deep.*;"));
+    assert!(get("Used.java").contains("import newpkg.Moved;"));
+    assert!(!get("Unused.java").contains("import old.deep.*;"));
+    assert!(get("StaticWildcard.java").contains("import static newpkg.Moved.*;"));
 }
 
 #[test]
