@@ -3573,15 +3573,22 @@ impl Resolver<'_> {
                     requirements,
                 })) => {
                     self.messages.push(base_db::tr!(
-                            "Maven 依赖 {}:{} 的版本区间冲突（{}）；使用近似类路径",
-                            "Maven dependency {}:{} has conflicting version ranges ({}); using an approximate classpath",
+                            "Maven 依赖 {}:{} 没有满足全部版本区间（{}）的本地版本；使用近似类路径",
+                            "No local version of Maven dependency {}:{} satisfies all version ranges ({}); using an approximate classpath",
                             key.coord.group, key.coord.artifact, requirements.join(", ")
                         ));
                 }
-                Err(error) => tracing::info!(
-                    "Cannot fully mediate Maven hard ranges for {}: {error:?}",
-                    root.artifact
-                ),
+                Err(error) => {
+                    tracing::info!(
+                        "Cannot fully mediate Maven hard ranges for {}: {error:?}",
+                        root.artifact
+                    );
+                    self.messages.push(base_db::tr!(
+                        "不能完整仲裁 {} 的 Maven 版本区间；使用近似类路径",
+                        "Could not fully mediate Maven hard version ranges for {}; using an approximate classpath",
+                        root.artifact
+                    ));
+                }
             }
         }
         self.repository_modules.extend(repository_modules);
@@ -11645,6 +11652,16 @@ The following files have been resolved:\n\
         ));
         assert!(resolver.missing.is_empty());
         assert!(resolver.repository_modules.is_empty());
+        let result = resolver.resolve_dependencies(&effective);
+        assert!(
+            !result.is_empty(),
+            "retain a best-effort classpath for editing"
+        );
+        assert!(
+            resolver.missing.is_empty(),
+            "do not fabricate a missing artifact for a range conflict"
+        );
+        assert_eq!(resolver.messages.len(), 1, "{:?}", resolver.messages);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -11665,6 +11682,57 @@ The following files have been resolved:\n\
         ));
         assert!(resolver.missing.is_empty());
         assert!(resolver.repository_modules.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hard_range_mediation_commits_only_selected_repository_facts() {
+        let dir = temp_dir("hard-range-selected-facts");
+        let repo = dir.join("repo");
+        install_version(&repo, "old_child", "1", "");
+        install_version(&repo, "new_child", "1", "");
+        install_version(
+            &repo,
+            "lib",
+            "1.0",
+            &format!("<dependencies>{}</dependencies>", dep("old_child", "")),
+        );
+        install_version(
+            &repo,
+            "lib",
+            "1.1",
+            &format!("<dependencies>{}</dependencies>", dep("new_child", "")),
+        );
+        install_version(&repo, "range", "1", &lib_dep("[1.1,2.0)"));
+        let (libs, resolver) = resolve_root(&dir, repo, "<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version></dependency><dependency><groupId>g</groupId><artifactId>range</artifactId><version>1</version></dependency></dependencies>");
+        assert_eq!(libs, ["g:range:1", "g:lib:1.1", "g:new_child:1"]);
+        let mut facts: Vec<_> = resolver
+            .repository_modules
+            .iter()
+            .map(|coord| coord.artifact.as_str())
+            .collect();
+        facts.sort_unstable();
+        assert_eq!(facts, ["lib", "new_child", "range"]);
+        assert!(resolver.missing.is_empty());
+        assert!(resolver.messages.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incomplete_hard_range_conflict_preserves_warned_best_effort_graph() {
+        let dir = temp_dir("hard-range-incomplete-fallback");
+        let repo = dir.join("repo");
+        for version in ["1.0", "1.1", "1.2"] {
+            install_version(&repo, "lib", version, "");
+        }
+        // Existing local import can use 1.1, but Maven might select the 1.2
+        // descriptor. Do not claim a complete graph without its jar.
+        std::fs::remove_file(repo.join("g/lib/1.2/lib-1.2.jar")).unwrap();
+        install_version(&repo, "range", "1", &lib_dep("[1.1,2.0)"));
+        let (libs, resolver) = resolve_root(&dir, repo, "<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version></dependency><dependency><groupId>g</groupId><artifactId>range</artifactId><version>1</version></dependency></dependencies>");
+        assert_eq!(libs, ["g:lib:1.0", "g:range:1"]);
+        assert!(resolver.missing.is_empty());
+        assert_eq!(resolver.messages.len(), 1, "{:?}", resolver.messages);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

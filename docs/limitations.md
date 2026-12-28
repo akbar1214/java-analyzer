@@ -107,8 +107,12 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   import. Eclipse PDE bundle dependencies resolve within a Maven reactor or against the local
   p2 cache. Generated sources are not split into main and test, so main code can see classes
   generated only for tests. Maven
-  version ranges resolve against versions already in the local repository; nearest-wins arbitration
-  does not re-check hard ranges (direct `lib:1.0` vs transitive `lib:[1.1,2.0)` keeps 1.0); remote
+  version ranges resolve against versions already in the local repository. When a reachable hard
+  range disproves nearest-wins mediation, a complete bounded acyclic graph of ordinary or classified
+  JAR dependencies (including reactor modules) is re-collected and mediated. Cyclic, incomplete,
+  or otherwise unsupported graphs (for example relocation, non-JAR dependencies or dependency
+  descriptor parent/BOM resolution) continue to use the approximate nearest-wins classpath;
+  a conflict without missing artifacts is reported rather than silently accepted. Remote
   metadata is not consulted until the Maven fetch fallback runs. Maven projects that only miss
   each other's modules are checked in one Maven run, which reads their workspace POMs: a published
   version of such a module that the fetch could not download is not found, and the module is linked
