@@ -11,7 +11,7 @@ use std::{
     sync::Arc,
 };
 
-use base_db::{workspace, Db, FileKind, SourceFile, SourceRootKind};
+use base_db::{workspace, Db, FileKind, SourceFile};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
 
@@ -467,7 +467,7 @@ fn register_backed_packages(
         } => match base_db::source_root_package_dir(db, file) {
             Some((root, relative)) => {
                 add(&relative);
-                if root == SourceRootKind::Generated {
+                if root.is_generated() {
                     add(declared);
                 }
             }

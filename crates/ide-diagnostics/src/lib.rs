@@ -4672,6 +4672,53 @@ class C { }
         }
     }
 
+    #[test]
+    fn duplicate_classes_include_generated_sources_of_the_same_compilation() {
+        let mut fx = fixture(
+            r#"
+//- /a/main/p/C.java
+package p;
+class C {}
+//- /a/generated-main/p/C.java
+package p;
+class C {}
+//- /a/test/p/C.java
+package p;
+class C {}
+//- /a/generated-test/p/C.java
+package p;
+class C {}
+"#,
+        );
+        assign_modules(
+            &mut fx,
+            &[
+                ("/a/main/p/C.java", 0, SourceRootKind::Main),
+                ("/a/generated-main/p/C.java", 0, SourceRootKind::Generated),
+                ("/a/test/p/C.java", 0, SourceRootKind::Test),
+                (
+                    "/a/generated-test/p/C.java",
+                    0,
+                    SourceRootKind::GeneratedTest,
+                ),
+            ],
+        );
+        let mut counts = [0usize, 0usize];
+        for (path, test) in [
+            ("/a/main/p/C.java", false),
+            ("/a/generated-main/p/C.java", false),
+            ("/a/test/p/C.java", true),
+            ("/a/generated-test/p/C.java", true),
+        ] {
+            let file = fx.file_by_path(path).source;
+            counts[usize::from(test)] += diagnostics(&fx.db, file, &DiagnosticsConfig::default())
+                .iter()
+                .filter(|d| d.code == DiagnosticCode::DuplicateClass)
+                .count();
+        }
+        assert_eq!(counts, [1, 1]);
+    }
+
     /// 同一个上下文里的两个同名顶层类，即使全局索引的主副本在另一个模块里，也要报；
     /// 报在编译顺序靠后的那个文件上，靠前的仍然干净。
     #[test]
@@ -7453,6 +7500,117 @@ class GeneratedMain { TestOnly test; }
                 .filter(|d| d.code == DiagnosticCode::UnresolvedType)
                 .count();
             assert_eq!(unresolved, expected, "{path}: {diags:?}");
+        }
+    }
+
+    #[test]
+    fn generated_test_source_visibility_matches_maven_compilations() {
+        let mut fx = fixture(
+            r#"
+//- /app/src/main/java/demo/Main.java
+package demo;
+class Main { GeneratedMain main; GeneratedTest missing; }
+//- /app/src/test/java/demo/Tests.java
+package demo;
+class Tests { GeneratedMain main; GeneratedTest test; }
+//- /app/target/generated-sources/annotations/demo/GeneratedMain.java
+package demo;
+class GeneratedMain { Tests missing; GeneratedTest missingToo; }
+//- /app/target/generated-test-sources/test-annotations/nonmatching/GeneratedTest.java
+package demo;
+class GeneratedTest { GeneratedMain main; Tests tests; }
+"#,
+        );
+        assign_source_roots(
+            &mut fx,
+            &[
+                ("/app/src/main/java", SourceRootKind::Main),
+                ("/app/src/test/java", SourceRootKind::Test),
+                (
+                    "/app/target/generated-sources/annotations",
+                    SourceRootKind::Generated,
+                ),
+                (
+                    "/app/target/generated-test-sources/test-annotations",
+                    SourceRootKind::GeneratedTest,
+                ),
+            ],
+        );
+        let db = &mut fx.db;
+        let ws = workspace(db);
+        let mut project = (**ws.project(db)).clone();
+        project.modules[0].language_level = Some(17);
+        project.modules[0].test_language_level = Some(21);
+        ws.set_project(db).to(Arc::new(project));
+        for (path, expected, level) in [
+            ("/app/src/main/java/demo/Main.java", 1, 17),
+            ("/app/src/test/java/demo/Tests.java", 0, 21),
+            ("/app/target/generated-sources/annotations/demo/GeneratedMain.java", 2, 17),
+            ("/app/target/generated-test-sources/test-annotations/nonmatching/GeneratedTest.java", 0, 21),
+        ] {
+            let file = fx.file_by_path(path).source;
+            assert_eq!(language_level::language_level(&fx.db, file), Some(level));
+            let diags = diagnostics(&fx.db, file, &DiagnosticsConfig::default());
+            assert_eq!(diags.iter().filter(|d| d.code == DiagnosticCode::UnresolvedType).count(), expected, "{path}: {diags:?}");
+            assert!(!diags.iter().any(|d| d.code == DiagnosticCode::PackageMismatch), "{path}: {diags:?}");
+        }
+    }
+
+    #[test]
+    fn generated_test_classes_are_visible_through_test_jar_dependencies_only() {
+        let mut fx = fixture(
+            r#"
+//- /lib/main/demo/GeneratedMain.java
+package demo;
+public class GeneratedMain {}
+//- /lib/test/demo/GeneratedTest.java
+package demo;
+public class GeneratedTest {}
+//- /app/demo/Use.java
+package demo;
+class Use { GeneratedMain main; GeneratedTest missing; }
+//- /test-jar/demo/Use.java
+package demo;
+class Use { GeneratedTest test; }
+"#,
+        );
+        assign_modules_with_deps(
+            &mut fx,
+            &[
+                (
+                    "/lib/main/demo/GeneratedMain.java",
+                    0,
+                    SourceRootKind::Generated,
+                ),
+                (
+                    "/lib/test/demo/GeneratedTest.java",
+                    0,
+                    SourceRootKind::GeneratedTest,
+                ),
+                ("/app/demo/Use.java", 1, SourceRootKind::Main),
+                ("/test-jar/demo/Use.java", 2, SourceRootKind::Main),
+            ],
+            &[(1, 0)],
+        );
+        let db = &mut fx.db;
+        let ws = workspace(db);
+        let mut project = (**ws.project(db)).clone();
+        project.modules[2].dependencies.push(Dependency {
+            target: DependencyTarget::ModuleTests(ModuleId(0)),
+            scope: Scope::Compile,
+        });
+        ws.set_project(db).to(Arc::new(project));
+        for (path, expected) in [("/app/demo/Use.java", 1), ("/test-jar/demo/Use.java", 0)] {
+            let file = fx.file_by_path(path).source;
+            let diags = diagnostics(&fx.db, file, &DiagnosticsConfig::default());
+            assert_eq!(
+                diags
+                    .iter()
+                    .filter(|d| d.code == DiagnosticCode::UnresolvedType)
+                    .count(),
+                expected,
+                "{path}: {diags:?}"
+            );
         }
     }
 

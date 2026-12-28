@@ -3760,10 +3760,16 @@ fn source_roots(eff: &Effective) -> Vec<SourceRoot> {
         add(eff.dir.join("src/test/groovy"), SourceRootKind::Test, false);
     }
     // 注解处理器等生成的源码
-    for generated in ["target/generated-sources", "target/generated-test-sources"] {
+    for (generated, kind) in [
+        ("target/generated-sources", SourceRootKind::Generated),
+        (
+            "target/generated-test-sources",
+            SourceRootKind::GeneratedTest,
+        ),
+    ] {
         if let Ok(entries) = std::fs::read_dir(eff.dir.join(generated)) {
             for entry in entries.flatten() {
-                add(entry.path(), SourceRootKind::Generated, false);
+                add(entry.path(), kind, false);
             }
         }
     }

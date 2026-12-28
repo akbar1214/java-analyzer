@@ -1582,7 +1582,11 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
             let root = |dir: &PathBuf| SourceRoot {
                 path: dir.clone(),
                 kind: if dir.starts_with(&project.build_dir) {
-                    SourceRootKind::Generated
+                    if is_test {
+                        SourceRootKind::GeneratedTest
+                    } else {
+                        SourceRootKind::Generated
+                    }
                 } else {
                     kind
                 },
@@ -1687,16 +1691,19 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
         }
 
         // 注解处理器生成的源码目录
-        for generated in [
-            "generated/sources/annotationProcessor/java/main",
-            "generated/sources/annotationProcessor/java/test",
+        for (generated, kind) in [
+            (
+                "generated/sources/annotationProcessor/java/main",
+                SourceRootKind::Generated,
+            ),
+            (
+                "generated/sources/annotationProcessor/java/test",
+                SourceRootKind::GeneratedTest,
+            ),
         ] {
             let dir = project.build_dir.join(generated);
             if dir.is_dir() && !source_roots.iter().any(|r| r.path == dir) {
-                source_roots.push(SourceRoot {
-                    path: dir,
-                    kind: SourceRootKind::Generated,
-                });
+                source_roots.push(SourceRoot { path: dir, kind });
             }
         }
 

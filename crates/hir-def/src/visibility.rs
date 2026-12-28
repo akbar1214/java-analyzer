@@ -136,7 +136,9 @@ fn visibility_index(db: &dyn Db, ws: Workspace) -> Arc<VisibilityIndex> {
         } = entry.kind
         {
             match root {
-                SourceRootKind::Test => all_tests.insert(module.0 as usize),
+                SourceRootKind::Test | SourceRootKind::GeneratedTest => {
+                    all_tests.insert(module.0 as usize)
+                }
                 SourceRootKind::Main | SourceRootKind::Generated => {
                     all_main.insert(module.0 as usize)
                 }
@@ -255,7 +257,7 @@ fn file_sight(db: &dyn Db, file: SourceFile) -> Option<(ModuleId, bool)> {
         FileKind::Workspace {
             module: Some(module),
             root,
-        } => (module, root != SourceRootKind::Main),
+        } => (module, root.is_test()),
         _ => return None,
     };
     let index = visibility_index(db, workspace(db));
@@ -263,13 +265,13 @@ fn file_sight(db: &dyn Db, file: SourceFile) -> Option<(ModuleId, bool)> {
     (!sight[test as usize].all).then_some((module, test))
 }
 
-/// 文件所在的模块和是不是测试代码（生成代码按测试代码宽松处理）。散落文件、库源码文件为 `None`。
+/// 文件所在的模块和是不是测试代码。散落文件、库源码文件为 `None`。
 fn file_place(db: &dyn Db, file: SourceFile) -> Option<(ModuleId, bool)> {
     match file_kind_of(db, file)? {
         FileKind::Workspace {
             module: Some(module),
             root,
-        } => Some((module, root != SourceRootKind::Main)),
+        } => Some((module, root.is_test())),
         _ => None,
     }
 }
@@ -366,7 +368,7 @@ pub fn lookup_class_from(
         },
     )) = source
     {
-        let own_tests = root == SourceRootKind::Test;
+        let own_tests = root.is_test();
         if owner == module && own_tests == test {
             return Some(primary);
         }
@@ -576,7 +578,7 @@ impl Sight {
                     root,
                 }) => {
                     let visible = match root {
-                        SourceRootKind::Test => &self.tests,
+                        SourceRootKind::Test | SourceRootKind::GeneratedTest => &self.tests,
                         SourceRootKind::Main | SourceRootKind::Generated => &self.main,
                     };
                     visible.contains(owner as usize)
@@ -597,7 +599,7 @@ impl Sight {
                     module: Some(owner),
                     root,
                 }) => {
-                    let test_code = root == SourceRootKind::Test;
+                    let test_code = root.is_test();
                     if owner == module {
                         return match (test_code, test) {
                             (true, true) => Some(RANK_OWN_TESTS),

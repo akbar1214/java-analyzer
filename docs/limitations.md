@@ -105,8 +105,7 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   not completed or checked. HTTP client interfaces are linked to shared contracts by simple name.
 - **Projects**: Java analysis covers source files, while Gradle scripts are used for project
   import. Eclipse PDE bundle dependencies resolve within a Maven reactor or against the local
-  p2 cache. Generated sources are not split into main and test, so main code can see classes
-  generated only for tests. Maven
+  p2 cache. Maven
   version ranges resolve against versions already in the local repository; nearest-wins arbitration
   does not re-check hard ranges (direct `lib:1.0` vs transitive `lib:[1.1,2.0)` keeps 1.0); remote
   metadata is not consulted until the Maven fetch fallback runs. Maven projects that only miss

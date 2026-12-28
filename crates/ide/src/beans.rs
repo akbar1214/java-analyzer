@@ -15,7 +15,7 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use base_db::{workspace, Db, FileId, FileKind, ModuleId, SourceFile, SourceRootKind};
+use base_db::{workspace, Db, FileId, FileKind, ModuleId, SourceFile};
 use hir::{
     class_data, lower_type, lower_type_ref, source_map, ClassId, Definition, MethodId, Semantics,
     Ty, TypeRef, TypeScope,
@@ -116,7 +116,7 @@ struct InjectionPoint {
 /// 文件所在的模块，以及是不是测试代码。
 pub(crate) fn location(db: &dyn Db, file_id: FileId) -> (Option<ModuleId>, bool) {
     match workspace(db).files(db).get(file_id).map(|entry| entry.kind) {
-        Some(FileKind::Workspace { module, root }) => (module, root == SourceRootKind::Test),
+        Some(FileKind::Workspace { module, root }) => (module, root.is_test()),
         _ => (None, false),
     }
 }

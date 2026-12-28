@@ -5,11 +5,11 @@
 //! 各写一个，都算重复，报在后面的声明上（编译顺序里靠后的那个）。报文用点分的全名。
 //!
 //! 不算重复的：顶层类和它的成员类同名；局部类 / 匿名类和任何类同名；不同包里的同名
-//! 顶层类；不同编译上下文（不同工程模块，或同一模块的 main 和 test / generated 源码根）
+//! 顶层类；不同编译上下文（不同工程模块，或同一模块的 main 和 test 源码根（含各自生成代码））
 //! 里的同名顶层类——javac 分开编译它们；类路径 / 依赖库里的类（那是多副本，不是
 //! duplicate class）。紧凑源文件的隐式类没有名字节点，靠另一边声明处的跨文件检查覆盖。
 
-use base_db::{Db, FileKind, SourceFile, SourceRootKind};
+use base_db::{Db, FileKind, SourceFile};
 use rustc_hash::FxHashSet;
 use syntax::{
     ast::{self, AstNode},
@@ -18,8 +18,8 @@ use syntax::{
 
 use crate::{Diagnostic, DiagnosticCode, Severity};
 
-/// javac 会放在一起编译的文件：同一个工程模块、同一类源码根（main 和 test / generated
-/// 分开编译）。散落文件（不在任何已知源码根下）算一组。
+/// javac 会放在一起编译的文件：同一个工程模块、同一编译阶段（main 和 test 分开编译，
+/// 含各自生成代码）。散落文件（不在任何已知源码根下）算一组。
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct CompileContext {
     module: Option<u32>,
@@ -30,7 +30,7 @@ fn compile_context(kind: FileKind) -> Option<CompileContext> {
     match kind {
         FileKind::Workspace { module, root } => Some(CompileContext {
             module: module.map(|m| m.0),
-            test: root != SourceRootKind::Main,
+            test: root.is_test(),
         }),
         _ => None,
     }
