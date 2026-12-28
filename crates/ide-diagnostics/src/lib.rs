@@ -21423,6 +21423,74 @@ class Box<K> { }
         );
     }
 
+    #[test]
+    fn qualified_super_constructor_receiver_compatibility() {
+        let diags = without_unused(check(
+            r#"
+class Outer { class Inner { <T> Inner(T x) {} } static class Nested { <T> Nested(T x) {} } }
+class Other {}
+class Top { <T> Top(T x) {} }
+class Derived extends Outer {}
+class Bad1 extends Outer.Inner { Bad1(Other wrong) { wrong.super(1); } }
+class Bad2 extends Outer.Inner { Bad2(Object obj) { obj.<Integer>super(1); } }
+class Bad3 extends Top { Bad3(Outer topQualifier) { topQualifier.super(1); } }
+class Bad4 extends Outer.Nested { Bad4(Outer staticQualifier) { staticQualifier.<Integer>super(1); } }
+class Good1 extends Outer.Inner { Good1(Outer outer) { outer.super(1); } }
+class Good2 extends Outer.Inner { Good2(Derived outer) { outer.<Integer>super(1); } }
+class Good3 extends Outer.Inner { Good3(Outer[] arr) { arr[0].super(1); } }
+class Good4 extends Outer.Inner { Good4(Object x) { ((Outer)x).super(1); } }
+class G<T> { class Inner { <U> Inner(U u) {} } }
+class Good5 extends G<String>.Inner { Good5(G<String> g) { g.<Integer>super(1); } }
+class Good6 extends G.Inner { Good6(G g) { g.super(1); } }
+class Bad5 extends G<String>.Inner { Bad5(G<Integer> wrongGeneric) { wrongGeneric.super(1); } }
+class Bad6 extends Outer.Inner { Bad6(int n) { (n).super(1); } }
+class Bad7 extends Outer.Inner { Bad7() { ((Object)null).super(1); } }
+class Good7 extends Outer.Inner { Good7() { ((Outer)null).super(1); } }
+class GDer extends G<String> {}
+class OtherGDer extends G<Integer> {}
+class Good8 extends G<String>.Inner { Good8(GDer g) { g.super(1); } }
+class Bad8 extends G<String>.Inner { Bad8(OtherGDer wrongSubtype) { wrongSubtype.super(1); } }
+class RawDer extends G {}
+class RawQualifier extends G<String>.Inner { RawQualifier(RawDer raw) { raw.super(1); } }
+class RawDirect extends G<String>.Inner { RawDirect(G raw) { raw.super(1); } }
+class Generic<T> extends G<T>.Inner { Generic(G<T> g) { g.super(1); } }
+class Unqualified extends Top { Unqualified() { <Integer>super(1); } }
+class Box<A> { class Member<B> { Member(B b) {} } }
+class BothGood extends Box<String>.Member<Integer> { BothGood(Box<String> outer) { outer.super(1); } }
+class BothBad extends Box<String>.Member<Integer> { BothBad(Box<Integer> wrongBoth) { wrongBoth.super(1); } }
+class BothRaw extends Box<String>.Member<Integer> { BothRaw(Box raw) { raw.super(1); } }
+class BothGeneric<T> extends Box<T>.Member<Integer> { BothGeneric(Box<T> outer) { outer.super(1); } }
+class ConcreteBox extends Box<String> {}
+class BothGoodSub extends Box<String>.Member<Integer> { BothGoodSub(ConcreteBox outer) { outer.super(1); } }
+class OtherBox extends Box<Integer> {}
+class BothBadSub extends Box<String>.Member<Integer> { BothBadSub(OtherBox wrongBothSubtype) { wrongBothSubtype.super(1); } }
+class Uncertain extends Outer.Inner { Uncertain(Missing missing) { missing.super(1); } }
+class UnknownSuper extends Missing { UnknownSuper(Outer outer) { outer.super(1); } }
+"#,
+        ));
+        let mismatches: Vec<_> = diags
+            .into_iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text)
+            .collect();
+        assert_eq!(
+            mismatches,
+            [
+                "wrong",
+                "obj",
+                "topQualifier",
+                "staticQualifier",
+                "wrongGeneric",
+                "(n)",
+                "((Object)null)",
+                "wrongSubtype",
+                "wrongBoth",
+                "wrongBothSubtype",
+            ],
+            "{mismatches:?}"
+        );
+    }
+
     /// #504：构造器的显式类型实参固定它自己的类型参数，实参按代换后的形参检查。
     #[test]
     fn explicit_constructor_type_witness() {
