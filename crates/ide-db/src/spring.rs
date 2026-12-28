@@ -203,7 +203,7 @@ pub fn parse_properties(text: &str, push: &mut impl FnMut(String, String, TextRa
 }
 
 /// YAML 的常见子集：按缩进嵌套的映射、`- ` 列表项（展开成 `key[0]`）、`---` 分隔的多个文档、
-/// `|` / `>` 块标量，以及单行流式映射和列表。锚点和多行流式集合不展开。
+/// `|` / `>` 块标量，以及单行流式映射和列表、简单的同文档标量锚点。复杂锚点和多行流式集合不展开。
 pub fn parse_yaml(text: &str, push: &mut impl FnMut(String, String, TextRange)) {
     parse_yaml_impl(text, false, push)
 }
@@ -222,6 +222,8 @@ fn parse_yaml_impl(text: &str, parents: bool, push: &mut impl FnMut(String, Stri
     // 每个父键下已经出现的列表项个数
     let mut list_counts: Vec<(String, usize)> = Vec::new();
     let mut block_indent: Option<usize> = None;
+    // Ordinary YAML never allocates or checks the anchor table per scalar.
+    let mut anchors = text.contains('&').then(rustc_hash::FxHashMap::default);
     let mut offset = 0;
     for raw in text.split_inclusive('\n') {
         let line_start = offset;
@@ -231,6 +233,11 @@ fn parse_yaml_impl(text: &str, parents: bool, push: &mut impl FnMut(String, Stri
         let content = line[indent..].trim_end();
         if let Some(block) = block_indent {
             if content.is_empty() || indent > block {
+                // In an opaque multi-line collection an anchor may shadow a
+                // previously known scalar. Never carry that stale value on.
+                if let Some(anchors) = anchors.as_mut() {
+                    forget_opaque_anchors(content, anchors);
+                }
                 continue;
             }
             block_indent = None;
@@ -238,7 +245,12 @@ fn parse_yaml_impl(text: &str, parents: bool, push: &mut impl FnMut(String, Stri
         if content.is_empty() || content.starts_with('#') {
             continue;
         }
-        if content == "---" || content == "..." {
+        if indent == 0 && yaml_document_marker(content) {
+            if let Some(anchors) = anchors.as_mut() {
+                anchors.clear();
+            }
+            // A document boundary can also carry an inline root value; the
+            // existing YAML subset only models standalone boundary lines.
             stack.clear();
             list_counts.clear();
             continue;
@@ -251,6 +263,9 @@ fn parse_yaml_impl(text: &str, parents: bool, push: &mut impl FnMut(String, Stri
         }
         let parent = stack.last().map(|(_, k, _)| k.clone()).unwrap_or_default();
         if content.starts_with(['{', '[']) {
+            if let Some(anchors) = anchors.as_mut() {
+                forget_opaque_anchors(content, anchors);
+            }
             let root = if parent.is_empty() && content.starts_with('[') {
                 "document"
             } else {
@@ -292,7 +307,17 @@ fn parse_yaml_impl(text: &str, parents: bool, push: &mut impl FnMut(String, Stri
             key_start += skipped;
             item_indent = indent + skipped;
             entry = rest.trim_start();
+            if let Some(anchors) = anchors.as_mut() {
+                if let Some(value) = yaml_scalar_alias(entry, &text[offset..], item_indent, anchors)
+                {
+                    push(prefix, value, range(key_start, key_start + entry.len()));
+                    continue;
+                }
+            }
             if entry.starts_with(['{', '[']) {
+                if let Some(anchors) = anchors.as_mut() {
+                    forget_opaque_anchors(entry, anchors);
+                }
                 if let Some(entries) = flow_collection(entry, key_start, &prefix, parents, None) {
                     for (key, value, span) in entries {
                         push(key, value, span);
@@ -316,6 +341,9 @@ fn parse_yaml_impl(text: &str, parents: bool, push: &mut impl FnMut(String, Stri
                     stack.push((indent, prefix.clone(), true));
                 }
                 None => {
+                    if let Some(anchors) = anchors.as_mut() {
+                        forget_opaque_anchors(entry, anchors);
+                    }
                     if !entry.is_empty() {
                         let value = yaml_scalar(entry);
                         push(prefix, value, range(key_start, key_start + entry.len()));
@@ -327,6 +355,9 @@ fn parse_yaml_impl(text: &str, parents: bool, push: &mut impl FnMut(String, Stri
             }
         }
         let Some((key, value)) = split_yaml_entry(entry) else {
+            if let Some(anchors) = anchors.as_mut() {
+                forget_opaque_anchors(entry, anchors);
+            }
             continue;
         };
         let full = if prefix.is_empty() {
@@ -337,6 +368,20 @@ fn parse_yaml_impl(text: &str, parents: bool, push: &mut impl FnMut(String, Stri
         let key_offset = entry.find(key).unwrap_or(0);
         let key_range = range(key_start + key_offset, key_start + key_offset + key.len());
         let raw_value = value.trim_start();
+        if let Some(anchors) = anchors.as_mut() {
+            forget_opaque_anchors(key, anchors);
+            // YAML merge keys are not ordinary scalar properties. Their
+            // collection aliases remain opaque to this narrow decoder.
+            if key != "<<" {
+                if let Some(value) =
+                    yaml_scalar_alias(raw_value, &text[offset..], item_indent, anchors)
+                {
+                    push(full, value, key_range);
+                    continue;
+                }
+            }
+            forget_opaque_anchors(raw_value, anchors);
+        }
         if raw_value.starts_with(['{', '[']) {
             // Use the raw text: an inline quoted scalar can contain a hash,
             // which is not the start of a comment on the outer mapping.
@@ -369,6 +414,117 @@ fn parse_yaml_impl(text: &str, parents: bool, push: &mut impl FnMut(String, Stri
             push(full, yaml_scalar(value), key_range);
         }
     }
+}
+
+/// A YAML document marker at indentation zero, including comment or an
+/// inline root value. Aliases never cross this boundary.
+fn yaml_document_marker(content: &str) -> bool {
+    content
+        .strip_prefix("---")
+        .or_else(|| content.strip_prefix("..."))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
+}
+
+/// An unsupported anchor may redefine *any* known name (e.g. inside a flow
+/// collection). Discard earlier knowledge instead of returning a stale value.
+fn forget_opaque_anchors(text: &str, anchors: &mut rustc_hash::FxHashMap<&str, String>) {
+    if text.contains('&') {
+        anchors.clear();
+    }
+}
+
+fn yaml_anchor_token(text: &str, indicator: char) -> Option<(&str, &str)> {
+    let rest = text.strip_prefix(indicator)?;
+    let end = rest.find([' ', '\t']).unwrap_or(rest.len());
+    let name = &rest[..end];
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return None;
+    }
+    Some((name, rest[end..].trim_start_matches([' ', '\t'])))
+}
+
+/// Only anchor a complete, directly represented single-line scalar. Avoid
+/// accepting a prefix of a multi-line plain/quoted scalar as its full value.
+fn yaml_has_scalar_continuation(rest: &str, indent: usize) -> bool {
+    rest.lines()
+        .find(|line| {
+            let content = line.trim_start();
+            !content.is_empty() && !content.starts_with('#')
+        })
+        .is_some_and(|line| line.len() - line.trim_start().len() > indent)
+}
+
+fn yaml_scalar_alias<'a>(
+    raw: &'a str,
+    remaining: &str,
+    indent: usize,
+    anchors: &mut rustc_hash::FxHashMap<&'a str, String>,
+) -> Option<String> {
+    if raw.starts_with('&') {
+        let decoded = yaml_anchor_token(raw, '&').and_then(|(name, value)| {
+            if yaml_has_scalar_continuation(remaining, indent) {
+                return None;
+            }
+            Some((name, alias_scalar_value(value)?))
+        });
+        if let Some((name, value)) = decoded {
+            // A later anchor with the same name is the new target.
+            anchors.insert(name, value.clone());
+            Some(value)
+        } else {
+            // Complex/tagged/unsupported or unfinished anchors can shadow
+            // known scalar anchors. Never resolve an old target afterwards.
+            anchors.clear();
+            None
+        }
+    } else if raw.starts_with('*') {
+        let (name, tail) = yaml_anchor_token(raw, '*')?;
+        if !(tail.is_empty() || tail.starts_with('#'))
+            || yaml_has_scalar_continuation(remaining, indent)
+        {
+            return None;
+        }
+        anchors.get(name).cloned()
+    } else {
+        None
+    }
+}
+
+fn alias_scalar_value(raw: &str) -> Option<String> {
+    if raw.starts_with(['"', '\'']) {
+        let end = yaml_closing_quote(raw)?;
+        let rest = &raw[end + 1..];
+        let tail = rest.trim_start_matches([' ', '\t']);
+        if !(tail.is_empty() || rest.len() != tail.len() && tail.starts_with('#')) {
+            return None;
+        }
+        return supported_yaml_quoted_scalar(&raw[..=end], end);
+    }
+    let raw = yaml_value_text(raw);
+    if raw.is_empty()
+        || raw.starts_with(['[', '{', '&', '*', '!', '|', '>', '?', '@', '`', '%', '#'])
+        || raw
+            .match_indices(':')
+            .any(|(i, _)| raw[i + 1..].is_empty() || raw[i + 1..].starts_with([' ', '\t']))
+    {
+        return None;
+    }
+    if let Some(value) = flow_implicit_scalar(raw) {
+        return Some(value.to_owned());
+    }
+    // Do not guess SnakeYAML numeric/date/float coercion (hex, octal,
+    // scientific notation, timestamps, etc.). Canonical decimal integers
+    // have the same property spelling; other plain strings are unchanged.
+    if raw.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '+' | '-' | '.'))
+        && raw.parse::<i64>().ok().is_none_or(|n| n.to_string() != raw)
+    {
+        return None;
+    }
+    Some(raw.to_owned())
 }
 
 /// Parse a complete single-line flow collection as one transaction. Unsupported
@@ -576,22 +732,9 @@ impl<'a> FlowCollection<'a> {
         if rest.starts_with(['"', '\'']) {
             let end = yaml_closing_quote(rest)?;
             let raw = &rest[..=end];
-            if raw.starts_with('"') {
-                let mut chars = raw[1..end].chars();
-                while let Some(c) = chars.next() {
-                    if c == '\\'
-                        && !chars
-                            .next()
-                            .is_some_and(|next| matches!(next, 'n' | 't' | '"' | '\\' | '/' | ' '))
-                    {
-                        // Leave escapes not understood by the scalar decoder
-                        // opaque rather than report a wrong value.
-                        return None;
-                    }
-                }
-            }
+            let value = supported_yaml_quoted_scalar(raw, end)?;
             self.pos += end + 1;
-            return Some(yaml_scalar(raw));
+            return Some(value);
         }
         let end = rest.find([',', '}', ']'])?;
         let raw = rest[..end].trim_end();
@@ -614,6 +757,23 @@ impl<'a> FlowCollection<'a> {
                 .unwrap_or_else(|| yaml_scalar(raw)),
         )
     }
+}
+
+fn supported_yaml_quoted_scalar(raw: &str, end: usize) -> Option<String> {
+    if raw.starts_with('"') {
+        let mut chars = raw[1..end].chars();
+        while let Some(c) = chars.next() {
+            if c == '\\'
+                && !chars
+                    .next()
+                    .is_some_and(|next| matches!(next, 'n' | 't' | '"' | '\\' | '/' | ' '))
+            {
+                // Leave escapes not understood by the scalar decoder opaque.
+                return None;
+            }
+        }
+    }
+    Some(yaml_scalar(raw))
 }
 
 fn flow_implicit_scalar(value: &str) -> Option<&'static str> {
@@ -1177,7 +1337,7 @@ fn yaml_cursor(text: &str, offset: usize) -> Option<ConfigCursor> {
     let line = &text[line_start..line_end];
     let indent = line.len() - line.trim_start().len();
     let content = line[indent..].trim_end();
-    if content.starts_with('#') || content == "---" || content == "..." {
+    if content.starts_with('#') || indent == 0 && yaml_document_marker(content) {
         return None;
     }
     // 列表项的 `- ` 前缀
@@ -1190,7 +1350,7 @@ fn yaml_cursor(text: &str, offset: usize) -> Option<ConfigCursor> {
     let entry_col = indent + item_prefix;
     let entry_start = line_start + entry_col;
     let entry = &content[item_prefix..];
-    if entry.starts_with(['{', '[']) {
+    if entry.starts_with(['{', '[', '&', '*']) {
         return None;
     }
     let dash = if item_prefix > 0 {
@@ -1230,9 +1390,9 @@ fn yaml_cursor(text: &str, offset: usize) -> Option<ConfigCursor> {
         let replacement = format!("{dash}{}: x", &entry[..sep]);
         let key = yaml_key_with_line(text, line_start, line_end, &replacement, entry_start)?;
         let after = &entry[sep + 1..];
-        if after.trim_start().starts_with(['{', '[']) {
-            // The cursor's parent and replacement span are not modeled for
-            // inline collections. Do not replace a whole collection as a scalar.
+        if after.trim_start().starts_with(['{', '[', '&', '*']) {
+            // Do not replace an entire inline collection, anchor or alias
+            // as a scalar. Their cursor replacement span is not modeled.
             return None;
         }
         let lead = after.len() - after.trim_start().len();
