@@ -5868,6 +5868,7 @@ public class Main {
     static class Base { static int value=init("A"); }
     static class Sub extends Base { static int other=init("S"); }
     static class Prepared { static int value=init("P"); }
+    static class Narrow { static byte value=(byte)init("Q"); }
     static Sub absent=null;
     public static void main(String[] args){
         Prepared.class.getDeclaredFields();
@@ -5890,6 +5891,12 @@ public class Main {
         trace="";
         System.out.println("case previously loaded class"); // prepared
         System.out.println("prepared="+trace+":"+Prepared.value);
+        trace="";
+        System.out.println("case conversion failure"); // conversion
+        System.out.println("conversion="+trace);
+        trace="";
+        System.out.println("case constant narrowing"); // narrow
+        System.out.println("narrow="+trace+":"+Narrow.value);
     }
 }
 "#;
@@ -5909,6 +5916,8 @@ public class Main {
         ("// init-boom", "{Broken.value = rhs()}"),
         ("// inherited", "{absent.value = rhs()}"),
         ("// prepared", "{Prepared.value = rhs()}"),
+        ("// conversion", "{Narrow.value = rhs()}"),
+        ("// narrow", "{Narrow.value = 1 + 2}"),
     ];
     let breakpoints: Vec<_> = cases
         .into_iter()
@@ -5928,6 +5937,8 @@ public class Main {
         "init-boom=RX\n",
         "inherited=RA:7\n",
         "prepared=RP:7\n",
+        "conversion=R\n",
+        "narrow=Q:3\n",
         "Cannot assign a value to the final field `value`",
         "IllegalStateException",
         "ExceptionInInitializerError",
