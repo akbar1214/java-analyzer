@@ -63,6 +63,10 @@ pub fn gradle_reload(root: &Path) -> Result<(), String> {
 /// settings = "/opt/maven/conf/settings.xml"
 /// local_repository = "/data/m2/repository"
 ///
+/// # Optional assumed Spring application profiles (not inferred from runtime configuration).
+/// [spring]
+/// active_profiles = ["dev", "metrics"]
+///
 /// [[module]]
 /// name = "app"
 /// root = "."
@@ -82,8 +86,30 @@ pub fn gradle_reload(root: &Path) -> Result<(), String> {
 pub struct ManualConfig {
     pub jdk: Option<JdkConfig>,
     pub maven: Option<MavenSetup>,
+    /// Kept as a TOML value so an invalid optional assumption does not discard the import config.
+    pub spring: Option<toml::Value>,
     #[serde(rename = "module")]
     pub modules: Vec<ManualModule>,
+}
+
+impl ManualConfig {
+    fn spring_active_profiles(&self) -> Option<Vec<String>> {
+        let values = self.spring.as_ref()?.get("active_profiles")?.as_array()?;
+        let mut profiles: Vec<String> = values
+            .iter()
+            .map(|value| {
+                let name = value.as_str()?;
+                (!name.is_empty()
+                    && name.bytes().all(|c| {
+                        c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b'+' | b'@')
+                    }))
+                .then(|| name.to_owned())
+            })
+            .collect::<Option<_>>()?;
+        profiles.sort();
+        profiles.dedup();
+        Some(profiles)
+    }
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -519,6 +545,7 @@ fn manual_graph(root: &Path, config: &ManualConfig, messages: &mut Vec<String>) 
             encoding: None,
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
+            spring_active_profiles: None,
             transitive_dependencies: false,
         });
     }
@@ -632,6 +659,7 @@ fn plain_graph(root: &Path) -> ProjectGraph {
             encoding: None,
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
+            spring_active_profiles: None,
             transitive_dependencies: false,
         }],
         libraries: Vec::new(),
@@ -830,6 +858,11 @@ fn load_root(
     } else {
         (ProjectKind::Plain, plain_graph(root))
     };
+
+    let profiles = config.spring_active_profiles();
+    for module in &mut graph.modules {
+        module.spring_active_profiles = profiles.clone();
+    }
 
     // 没有显式配置时按工程要求的版本重新挑
     let requested_jdk = if configured {
@@ -1746,6 +1779,10 @@ fn merge_graph(
         .into_iter()
         .map(|module| {
             if let Some(&idx) = paths.modules.get(&module.root) {
+                let existing = &mut into.modules[idx as usize];
+                if existing.spring_active_profiles != module.spring_active_profiles {
+                    existing.spring_active_profiles = None;
+                }
                 return base_db::ModuleId(idx);
             }
             let idx = into.modules.len() as u32;
@@ -2065,6 +2102,7 @@ mod tests {
                 .iter()
                 .map(|jar| ((*jar).clone(), Scope::Compile))
                 .collect(),
+            spring_active_profiles: None,
             transitive_dependencies: false,
         };
         let missing = dir.join("missing.jar");
@@ -2271,6 +2309,7 @@ mod tests {
             encoding: None,
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
+            spring_active_profiles: None,
             transitive_dependencies: false,
         };
         let jar = |name: &str| LibraryData {
@@ -2376,6 +2415,95 @@ mod tests {
 
     /// `java-analyzer.toml` 手动配置的工程：显式的输出目录、classpath 里的 jar、模块之间的依赖。
     #[test]
+    fn spring_profile_assumptions_are_opt_in_and_invalid_values_do_not_break_import() {
+        let dir = std::env::temp_dir().join(format!("ja-spring-profiles-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let module = "
+[[module]]
+name = \"app\"
+sources = [\"src\"]
+";
+        let options = LoadOptions {
+            maven_use_cli: false,
+            gradle_allow_run: false,
+            ..LoadOptions::default()
+        };
+        for (spring, expected) in [
+            ("", None),
+            (
+                "[spring]
+active_profiles = [\"prod\", \"dev\", \"prod\"]",
+                Some(vec!["dev".to_owned(), "prod".to_owned()]),
+            ),
+            (
+                "[spring]
+active_profiles = []",
+                Some(Vec::new()),
+            ),
+            (
+                "[spring]
+active_profiles = [\"dev\", 1]",
+                None,
+            ),
+            (
+                "[spring]
+active_profiles = [\"!dev\"]",
+                None,
+            ),
+            (
+                "[spring]
+active_profiles = \"dev\"",
+                None,
+            ),
+            ("spring = 42", None),
+        ] {
+            std::fs::write(dir.join(CONFIG_FILE_NAME), format!("{spring}{module}")).unwrap();
+            let loaded = load_project(&dir, &options);
+            assert_eq!(loaded.kind, ProjectKind::Manual);
+            assert_eq!(loaded.graph.modules.len(), 1);
+            assert_eq!(loaded.graph.modules[0].spring_active_profiles, expected);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn conflicting_spring_profiles_for_duplicate_modules_are_unknown() {
+        let config = |profile: &str| ModuleData {
+            name: "app".into(),
+            root: PathBuf::from("/project/app"),
+            source_roots: vec![],
+            compilations: Default::default(),
+            language_level: None,
+            test_language_level: None,
+            api_release: None,
+            preview: false,
+            dependencies: vec![],
+            replaced_jars: vec![],
+            repackaged_jars: vec![],
+            output_dirs: vec![],
+            encoding: None,
+            spring_active_profiles: Some(vec![profile.into()]),
+            transitive_dependencies: false,
+        };
+        let graph = |profile: &str| ProjectGraph {
+            modules: vec![config(profile)],
+            ..ProjectGraph::default()
+        };
+        let mut first = graph("dev");
+        let mut paths = MergedPaths::new(&first);
+        merge_graph(&mut first, &mut paths, graph("dev"));
+        assert_eq!(
+            first.modules[0].spring_active_profiles,
+            Some(vec!["dev".into()])
+        );
+        merge_graph(&mut first, &mut paths, graph("prod"));
+        assert_eq!(first.modules[0].spring_active_profiles, None);
+        merge_graph(&mut first, &mut paths, graph("dev"));
+        assert_eq!(first.modules[0].spring_active_profiles, None);
+    }
+
+    #[test]
     fn runtime_class_path_of_manual_modules() {
         let dir = std::env::temp_dir().join(format!("ja-manual-runtime-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2474,6 +2602,7 @@ mod tests {
             encoding: None,
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
+            spring_active_profiles: None,
             transitive_dependencies: false,
         };
         let graph = |modules| ProjectGraph {
@@ -2571,6 +2700,7 @@ mod tests {
             encoding: None,
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
+            spring_active_profiles: None,
             transitive_dependencies: false,
         };
         let dep = |target| Dependency {
@@ -2667,6 +2797,7 @@ mod tests {
             encoding: None,
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
+            spring_active_profiles: None,
             transitive_dependencies: false,
         };
         let dep = |target| Dependency {

@@ -1733,6 +1733,7 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
             encoding: project.encoding.clone().filter(|e| !e.trim().is_empty()),
             replaced_jars: Vec::new(),
             repackaged_jars,
+            spring_active_profiles: None,
             transitive_dependencies: false,
         });
     }

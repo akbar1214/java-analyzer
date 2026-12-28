@@ -5181,6 +5181,7 @@ fn import_once(
                 encoding: None,
                 replaced_jars: Vec::new(),
                 repackaged_jars: Vec::new(),
+                spring_active_profiles: None,
                 transitive_dependencies: false,
             });
             continue;
@@ -5378,6 +5379,7 @@ fn import_once(
             encoding: eff.encoding.clone(),
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
+            spring_active_profiles: None,
             transitive_dependencies: true,
         });
     }

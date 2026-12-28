@@ -206,6 +206,7 @@ mod tests {
             encoding: (name == "app").then(|| "UTF-8".to_owned()),
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
+            spring_active_profiles: None,
             transitive_dependencies: false,
             root,
         }

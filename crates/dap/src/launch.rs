@@ -1067,6 +1067,7 @@ mod tests {
             encoding: encoding.map(str::to_owned),
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
+            spring_active_profiles: None,
             transitive_dependencies: false,
         };
         let graph = |a: Option<&str>, b: Option<&str>| ProjectGraph {
@@ -1147,6 +1148,7 @@ mod tests {
                     encoding: None,
                     replaced_jars: Vec::new(),
                     repackaged_jars: Vec::new(),
+                    spring_active_profiles: None,
                     transitive_dependencies: false,
                 },
                 ModuleData {
@@ -1169,6 +1171,7 @@ mod tests {
                     encoding: None,
                     replaced_jars: Vec::new(),
                     repackaged_jars: Vec::new(),
+                    spring_active_profiles: None,
                     transitive_dependencies: false,
                 },
             ],
