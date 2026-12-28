@@ -5324,12 +5324,14 @@ public class Settings {
     Map<Integer, Endpoint> numbered;
     List<R> records;
     List<Endpoint> unbound;
+    List<ConstructorSelected> alternate;
     List<? extends Endpoint> wildcards;
     Map<String, String> labels;
     public void setUsers(List<Endpoint> v) { users = v; }
     public void setSites(Map<String, Endpoint> v) { sites = v; }
     public void setNumbered(Map<Integer, Endpoint> v) { numbered = v; }
     public void setRecords(List<R> v) { records = v; }
+    public void setAlternate(List<ConstructorSelected> v) { alternate = v; }
     public void setWildcards(List<? extends Endpoint> v) { wildcards = v; }
     public void setLabels(Map<String, String> v) { labels = v; }
     public static class Endpoint {
@@ -5342,6 +5344,11 @@ public class Settings {
         public void setAmbiguous(String v) {}
         public void setAmbiguous(int v) {}
         public String getReadOnly() { return ""; }
+    }
+    public static class ConstructorSelected {
+        public ConstructorSelected() {}
+        public ConstructorSelected(int parameter) {}
+        public void setHost(String host) {}
     }
     public record R(String host, int timeout) {}
 }
@@ -5401,6 +5408,16 @@ public class Settings {
         find(&props, "app.users[12].timeout").insert_text,
         "app.users[12].timeout="
     );
+    let existing_separator = complete("application.properties", "app.users[12].ti$0=10");
+    assert_eq!(
+        find(&existing_separator, "app.users[12].timeout").insert_text,
+        "app.users[12].timeout"
+    );
+    let distinct_map_key = complete(
+        "application.yml",
+        "app:\n  sites:\n    a-b:\n      host: alpha\n    ab:\n      $0\n",
+    );
+    assert!(labels(&distinct_map_key).contains(&"host"));
     let bracket = complete("application.properties", "app.sites[example.com].ho$0");
     assert!(labels(&bracket).contains(&"app.sites[example.com].host"));
     for (prefix, invalid) in [
@@ -5408,6 +5425,7 @@ public class Settings {
         ("app.numbered.7.ho$0", "app.numbered.7.host"),
         ("app.labels.tenant.ho$0", "app.labels.tenant.host"),
         ("app.unbound[0].ho$0", "app.unbound[0].host"),
+        ("app.alternate[0].ho$0", "app.alternate[0].host"),
         ("app.wildcards[0].ho$0", "app.wildcards[0].host"),
         ("app.users[no].ho$0", "app.users[no].host"),
     ] {
