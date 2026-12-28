@@ -15,7 +15,7 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use base_db::{workspace, Db, FileId, FileKind, ModuleId, SourceFile, SourceRootKind};
+use base_db::{workspace, Db, FileId, FileKind, ModuleId, SourceFile};
 use hir::{
     class_data, lower_type, lower_type_ref, source_map, ClassId, Definition, MethodId, Semantics,
     Ty, TypeRef, TypeScope,
@@ -83,6 +83,7 @@ struct Bean {
     names: Vec<SmolStr>,
     /// `@Qualifier` 的值
     qualifiers: Vec<SmolStr>,
+    custom_qualifiers: Vec<CustomQualifier>,
     primary: bool,
     /// 类本身，或 `@Bean` 方法的返回类型
     ty: Ty,
@@ -100,6 +101,7 @@ struct InjectionPoint {
     ty: Ty,
     /// `@Qualifier("x")` / `@Named("x")`
     qualifier: Option<SmolStr>,
+    custom_qualifiers: Vec<CustomQualifier>,
     /// `@Resource`：先按名字找
     by_name: bool,
     /// `@Resource(name = "x")`
@@ -116,7 +118,7 @@ struct InjectionPoint {
 /// 文件所在的模块，以及是不是测试代码。
 pub(crate) fn location(db: &dyn Db, file_id: FileId) -> (Option<ModuleId>, bool) {
     match workspace(db).files(db).get(file_id).map(|entry| entry.kind) {
-        Some(FileKind::Workspace { module, root }) => (module, root == SourceRootKind::Test),
+        Some(FileKind::Workspace { module, root }) => (module, root.is_test()),
         _ => (None, false),
     }
 }
@@ -230,6 +232,336 @@ pub(crate) fn composed_annotations(db: &dyn Db, seeds: &[&str]) -> Vec<SmolStr> 
     res
 }
 
+/// Source annotation names that may be qualifiers. This is only a cheap
+/// syntax prefilter; exact Java identity and runtime meta-annotations are
+/// checked in the semantic stage, never by simple name alone.
+#[salsa::tracked(returns(clone))]
+fn custom_qualifier_names(db: &dyn Db) -> Arc<Vec<SmolStr>> {
+    let mut names = composed_annotations(db, &["Qualifier"]);
+    names.retain(|name| name != "Qualifier");
+    Arc::new(names)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum QualifierValue {
+    String(SmolStr),
+    Boolean(bool),
+    Int(i32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QualifierValueKind {
+    String,
+    Boolean,
+    Int,
+}
+
+impl QualifierValue {
+    fn kind(&self) -> QualifierValueKind {
+        match self {
+            Self::String(_) => QualifierValueKind::String,
+            Self::Boolean(_) => QualifierValueKind::Boolean,
+            Self::Int(_) => QualifierValueKind::Int,
+        }
+    }
+}
+
+/// Unresolved or unsupported attributes remain unknown rather than matching
+/// a partial spelling. This keeps custom constraints conservative.
+fn qualifier_value(expr: &ast::Expr) -> Option<QualifierValue> {
+    if let Some(value) = literal_concat(expr) {
+        return Some(QualifierValue::String(value.into()));
+    }
+    match expr {
+        ast::Expr::ParenExpr(paren) => qualifier_value(&paren.expr()?),
+        ast::Expr::Literal(literal) => {
+            let token = literal.token()?;
+            match token.kind() {
+                SyntaxKind::TRUE_KW => Some(QualifierValue::Boolean(true)),
+                SyntaxKind::FALSE_KW => Some(QualifierValue::Boolean(false)),
+                SyntaxKind::INT_LITERAL => {
+                    let text = token.text();
+                    // Only canonical decimal int literals: octal, hexadecimal,
+                    // unary operators and constants are not guessed.
+                    let value = text.parse::<i32>().ok()?;
+                    (value.to_string() == text).then_some(QualifierValue::Int(value))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+type QualifierAttributes = Vec<(SmolStr, QualifierValue)>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct QualifierSyntax {
+    path: Vec<SmolStr>,
+    attributes: Option<QualifierAttributes>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CustomQualifier {
+    annotation: Option<ClassId>,
+    attributes: Option<QualifierAttributes>,
+}
+
+fn custom_qualifier_syntax(
+    list: &[(String, ast::Annotation)],
+    names: &[SmolStr],
+) -> Vec<QualifierSyntax> {
+    list.iter()
+        .filter(|(name, _)| names.iter().any(|candidate| candidate == name))
+        .filter_map(|(_, annotation)| {
+            let path = annotation.name()?.segments();
+            let attributes = (|| {
+                let mut values = Vec::new();
+                for arg in annotation.arg_list().iter().flat_map(|list| list.args()) {
+                    let name = arg
+                        .name_ref()
+                        .map_or_else(|| SmolStr::new("value"), |name| name.text());
+                    if values.iter().any(|(existing, _)| *existing == name) {
+                        return None;
+                    }
+                    values.push((name, qualifier_value(&arg.value_expr()?)?));
+                }
+                Some(values)
+            })();
+            Some(QualifierSyntax { path, attributes })
+        })
+        .collect()
+}
+
+const SPRING_QUALIFIER: &str = "org/springframework/beans/factory/annotation/Qualifier";
+
+fn source_type_decl(db: &dyn Db, class: ClassId) -> Option<(SourceFile, ast::TypeDecl)> {
+    let source = Definition::Class(class).source(db)?;
+    if !matches!(
+        workspace(db).files(db).get(source.file.file_id(db))?.kind,
+        FileKind::Workspace { .. }
+    ) {
+        return None;
+    }
+    let root = base_db::parse(db, source.file).syntax_node();
+    let decl = root
+        .covering_element(source.full_range)
+        .ancestors()
+        .find(|node| {
+            ast::TypeDecl::can_cast(node.kind()) && node.text_range() == source.full_range
+        })?;
+    Some((source.file, ast::TypeDecl::cast(decl)?))
+}
+
+fn source_annotation_decl(db: &dyn Db, class: ClassId) -> Option<(SourceFile, ast::TypeDecl)> {
+    let (file, decl) = source_type_decl(db, class)?;
+    (decl.syntax().kind() == SyntaxKind::ANNOTATION_TYPE_DECL).then_some((file, decl))
+}
+
+fn has_meta_qualifier(db: &dyn Db, class: ClassId, depth: u8, seen: &mut Vec<ClassId>) -> bool {
+    if class.binary_name(db) == SPRING_QUALIFIER {
+        return true;
+    }
+    if depth == 0 || seen.contains(&class) {
+        return false;
+    }
+    let Some((file, decl)) = source_annotation_decl(db, class) else {
+        return false;
+    };
+    seen.push(class);
+    let found =
+        crate::aop_markers::resolved_annotations(db, &Semantics::new(db), file, decl.syntax())
+            .iter()
+            .any(|(meta, _)| has_meta_qualifier(db, *meta, depth - 1, seen));
+    seen.pop();
+    found
+}
+
+#[derive(Debug)]
+struct QualifierAttribute {
+    name: SmolStr,
+    kind: QualifierValueKind,
+    default: Option<QualifierValue>,
+}
+
+enum QualifierDefinition {
+    Ignored,
+    Unsupported,
+    Attributes(Vec<QualifierAttribute>),
+}
+
+fn runtime_retention(
+    db: &dyn Db,
+    file: SourceFile,
+    class: ClassId,
+    retention: &ast::Annotation,
+) -> Option<bool> {
+    let expr = retention.arg_list()?.args().next()?.value_expr()?;
+    let name = match &expr {
+        ast::Expr::NameExpr(name) => name.name_ref()?,
+        ast::Expr::FieldAccess(access) => access.name_ref()?,
+        _ => return None,
+    };
+    let resolution = hir::infer_annotation_value(db, file, class, &expr);
+    let hir::Resolution::Field(field) = resolution.resolution(name.syntax().text_range())? else {
+        return None;
+    };
+    (field.class.binary_name(db) == "java/lang/annotation/RetentionPolicy")
+        .then(|| name.text() == "RUNTIME")
+}
+
+fn qualifier_definition(db: &dyn Db, class: ClassId) -> QualifierDefinition {
+    let Some((file, decl)) = source_annotation_decl(db, class) else {
+        return QualifierDefinition::Ignored;
+    };
+    let sema = Semantics::new(db);
+    let metas = crate::aop_markers::resolved_annotations(db, &sema, file, decl.syntax());
+    let Some((_, qualifier)) = metas
+        .iter()
+        .find(|(meta, _)| meta.binary_name(db) == SPRING_QUALIFIER)
+    else {
+        // An indirect composed qualifier has different Spring semantics. A
+        // same-simple-name unrelated annotation is not a qualifier at all.
+        return if metas
+            .iter()
+            .any(|(meta, _)| has_meta_qualifier(db, *meta, 4, &mut vec![class]))
+        {
+            QualifierDefinition::Unsupported
+        } else {
+            QualifierDefinition::Ignored
+        };
+    };
+    let retention = metas
+        .iter()
+        .find(|(meta, _)| meta.binary_name(db) == "java/lang/annotation/Retention");
+    match retention.map(|(_, retention)| runtime_retention(db, file, class, retention)) {
+        Some(Some(true)) => {}
+        Some(Some(false)) => return QualifierDefinition::Ignored,
+        Some(None) => return QualifierDefinition::Unsupported,
+        None if find(&annotations(decl.syntax()), &["Retention"]).is_some() => {
+            return QualifierDefinition::Unsupported
+        }
+        None => return QualifierDefinition::Ignored,
+    }
+    // Fixed meta-qualifier values and inherited custom annotations need
+    // separate metadata resolution. Do not falsely narrow these points.
+    let meta_args: Vec<_> = qualifier
+        .arg_list()
+        .iter()
+        .flat_map(|args| args.args())
+        .collect();
+    let empty_meta_value = meta_args.is_empty()
+        || matches!(meta_args.as_slice(), [arg] if arg.name_ref().is_none_or(|name| name.text() == "value") && arg.value_expr().and_then(|expr| literal_concat(&expr)).is_some_and(|value| value.is_empty()));
+    if !empty_meta_value
+        || metas
+            .iter()
+            .any(|(meta, _)| meta.binary_name(db) == "java/lang/annotation/Inherited")
+    {
+        return QualifierDefinition::Unsupported;
+    }
+    let Some(body) = decl.body() else {
+        return QualifierDefinition::Unsupported;
+    };
+    let mut attributes = Vec::new();
+    for element in body.syntax().children().filter_map(ast::MethodDecl::cast) {
+        if find(&annotations(element.syntax()), &["AliasFor"]).is_some() {
+            return QualifierDefinition::Unsupported;
+        }
+        let (Some(name), Some(ty)) = (element.name(), element.return_type()) else {
+            return QualifierDefinition::Unsupported;
+        };
+        let kind = match sema.resolve_type(file, &ty) {
+            Ty::Class(class, _) if class.binary_name(db) == "java/lang/String" => {
+                QualifierValueKind::String
+            }
+            Ty::Primitive(hir::PrimitiveType::Boolean) => QualifierValueKind::Boolean,
+            Ty::Primitive(hir::PrimitiveType::Int) => QualifierValueKind::Int,
+            _ => return QualifierDefinition::Unsupported,
+        };
+        let default = match element.default_value() {
+            Some(default) => match default.expr().and_then(|expr| qualifier_value(&expr)) {
+                Some(value) if value.kind() == kind => Some(value),
+                _ => return QualifierDefinition::Unsupported,
+            },
+            None => None,
+        };
+        attributes.push(QualifierAttribute {
+            name: name.text(),
+            kind,
+            default,
+        });
+    }
+    QualifierDefinition::Attributes(attributes)
+}
+
+fn resolve_custom_qualifiers(
+    db: &dyn Db,
+    scope: TypeScope,
+    uses: &[QualifierSyntax],
+) -> Vec<CustomQualifier> {
+    let scope = TypeScope {
+        annotation_name: true,
+        ..scope
+    };
+    uses.iter()
+        .filter_map(|usage| {
+            let class = match hir::resolve_type_path(db, &scope, &usage.path) {
+                Some(hir::TypeNs::Class(class)) => class,
+                _ => {
+                    return Some(CustomQualifier {
+                        annotation: None,
+                        attributes: None,
+                    })
+                }
+            };
+            let attributes = match qualifier_definition(db, class) {
+                QualifierDefinition::Ignored => return None,
+                QualifierDefinition::Unsupported => None,
+                QualifierDefinition::Attributes(definitions) => (|| {
+                    let written = usage.attributes.as_ref()?;
+                    if written
+                        .iter()
+                        .any(|(name, _)| !definitions.iter().any(|def| def.name == *name))
+                    {
+                        return None;
+                    }
+                    definitions
+                        .into_iter()
+                        .map(|def| {
+                            let value = written
+                                .iter()
+                                .find(|(name, _)| *name == def.name)
+                                .map(|(_, value)| value.clone())
+                                .or(def.default)?;
+                            (value.kind() == def.kind).then_some((def.name, value))
+                        })
+                        .collect::<Option<QualifierAttributes>>()
+                })(),
+            };
+            Some(CustomQualifier {
+                annotation: Some(class),
+                attributes,
+            })
+        })
+        .collect()
+}
+
+/// Spring finds direct qualifiers on a declared bean return type when the
+/// factory method does not declare the same qualifier annotation itself.
+fn bean_type_qualifiers(db: &dyn Db, class: ClassId, names: &[SmolStr]) -> Vec<CustomQualifier> {
+    if names.is_empty()
+        || !class_data(db, class)
+            .is_some_and(|data| names.iter().any(|name| data.has_annotation(name)))
+    {
+        return Vec::new();
+    }
+    let Some((_, decl)) = source_type_decl(db, class) else {
+        return Vec::new();
+    };
+    let uses = custom_qualifier_syntax(&annotations(decl.syntax()), names);
+    resolve_custom_qualifiers(db, TypeScope::class_header(db, class), &uses)
+}
+
 /// 让类成为 Bean 的注解：[`STEREOTYPES`]，加上工作区里（直接或间接）被它们标注的注解。
 #[salsa::tracked(returns(clone))]
 fn stereotypes(db: &dyn Db) -> Arc<Vec<SmolStr>> {
@@ -295,6 +627,7 @@ struct ClassSyntax {
     names: Vec<SmolStr>,
     /// `None` 表示自己没有写 `@Qualifier`，要看父类
     qualifiers: Option<Vec<SmolStr>>,
+    custom_qualifiers: Vec<QualifierSyntax>,
     primary: bool,
     /// 没有注解的接口：继承了 Spring Data 的 `Repository` 才是 Bean
     only_spring_data: bool,
@@ -306,6 +639,7 @@ struct MethodSyntax {
     focus_range: TextRange,
     names: Vec<SmolStr>,
     qualifiers: Vec<SmolStr>,
+    custom_qualifiers: Vec<QualifierSyntax>,
     primary: bool,
     ty: TypeSyntax,
 }
@@ -317,6 +651,7 @@ struct PointSyntax {
     name: SmolStr,
     ty: TypeSyntax,
     qualifier: Option<SmolStr>,
+    custom_qualifiers: Vec<QualifierSyntax>,
     by_name: bool,
     resource_name: Option<SmolStr>,
     derived: bool,
@@ -377,15 +712,18 @@ impl TypeSyntax {
         })
     }
 
-    fn resolve(&self, db: &dyn Db, file: SourceFile, class: ClassId) -> Ty {
-        let scope = TypeScope {
+    fn scope(&self, db: &dyn Db, file: SourceFile, class: ClassId) -> TypeScope {
+        TypeScope {
             class: Some(class),
             method: self.method(db, class),
             in_class_header: self.owner == TypeOwner::Header,
             decl_limit: Some(self.decl_limit),
             ..TypeScope::file(file)
-        };
-        lower_type_ref(db, &scope, &self.ty)
+        }
+    }
+
+    fn resolve(&self, db: &dyn Db, file: SourceFile, class: ClassId) -> Ty {
+        lower_type_ref(db, &self.scope(db, file, class), &self.ty)
     }
 }
 
@@ -394,6 +732,7 @@ fn class_syntax(
     decl: &ast::TypeDecl,
     list: &[(String, ast::Annotation)],
     stereotypes: &[SmolStr],
+    qualifier_names: &[SmolStr],
 ) -> Option<ClassSyntax> {
     let mut only_spring_data = false;
     match decl.syntax().kind() {
@@ -417,12 +756,18 @@ fn class_syntax(
         names: vec![explicit.unwrap_or_else(|| decapitalize(&name.text()))],
         qualifiers: find(list, &["Qualifier"])
             .map(|a| first_string(a, &["value"]).into_iter().collect()),
+        custom_qualifiers: custom_qualifier_syntax(list, qualifier_names),
         primary: find(list, &["Primary"]).is_some(),
         only_spring_data,
     })
 }
 
-fn bean_methods(db: &dyn Db, file: SourceFile, decl: &ast::TypeDecl) -> Vec<MethodSyntax> {
+fn bean_methods(
+    db: &dyn Db,
+    file: SourceFile,
+    decl: &ast::TypeDecl,
+    qualifier_names: &[SmolStr],
+) -> Vec<MethodSyntax> {
     let mut res = Vec::new();
     let Some(body) = decl.body() else { return res };
     for method in body.syntax().children().filter_map(ast::MethodDecl::cast) {
@@ -449,6 +794,7 @@ fn bean_methods(db: &dyn Db, file: SourceFile, decl: &ast::TypeDecl) -> Vec<Meth
             focus_range: name.syntax().text_range(),
             names,
             qualifiers,
+            custom_qualifiers: custom_qualifier_syntax(&method_annotations, qualifier_names),
             primary: find(&method_annotations, &["Primary"]).is_some(),
             ty: TypeSyntax::new(db, file, &ret),
         });
@@ -469,6 +815,7 @@ fn file_bean_syntax(db: &dyn Db, file: SourceFile) -> Arc<Vec<BeanSyntax>> {
     if !maybe {
         return Arc::default();
     }
+    let qualifier_names = custom_qualifier_names(db);
     let sema = Semantics::new(db);
     let root = base_db::parse(db, file).syntax_node();
     let mut res = Vec::new();
@@ -476,8 +823,13 @@ fn file_bean_syntax(db: &dyn Db, file: SourceFile) -> Arc<Vec<BeanSyntax>> {
         let Some(binary_name) = sema.binary_name_of_decl(file, &decl) else {
             continue;
         };
-        let class = class_syntax(&decl, &annotations(decl.syntax()), &stereotypes);
-        let methods = bean_methods(db, file, &decl);
+        let class = class_syntax(
+            &decl,
+            &annotations(decl.syntax()),
+            &stereotypes,
+            &qualifier_names,
+        );
+        let methods = bean_methods(db, file, &decl, &qualifier_names);
         if class.is_some() || !methods.is_empty() {
             res.push(BeanSyntax {
                 binary_name: binary_name.into(),
@@ -507,6 +859,11 @@ fn file_beans(db: &dyn Db, file: SourceFile) -> Arc<Vec<Bean>> {
                         Some(own) => own.clone(),
                         None => inherited_qualifier(db, class).into_iter().collect(),
                     },
+                    custom_qualifiers: resolve_custom_qualifiers(
+                        db,
+                        TypeScope::class_header(db, class),
+                        &syntax.custom_qualifiers,
+                    ),
                     primary: syntax.primary,
                     ty: Ty::class(class),
                     module: None,
@@ -522,12 +879,29 @@ fn file_beans(db: &dyn Db, file: SourceFile) -> Arc<Vec<Bean>> {
             let Some(method_id) = method.ty.method(db, class) else {
                 continue;
             };
+            let mut custom_qualifiers = resolve_custom_qualifiers(
+                db,
+                method.ty.scope(db, file, class),
+                &method.custom_qualifiers,
+            );
+            if let Some(return_class) = ty.as_class() {
+                let inherited = bean_type_qualifiers(db, return_class, &custom_qualifier_names(db));
+                for qualifier in inherited {
+                    if !custom_qualifiers
+                        .iter()
+                        .any(|own| own.annotation == qualifier.annotation)
+                    {
+                        custom_qualifiers.push(qualifier);
+                    }
+                }
+            }
             res.push(Bean {
                 def: Definition::Method(method_id),
                 file_id,
                 focus_range: method.focus_range,
                 names: method.names.clone(),
                 qualifiers: method.qualifiers.clone(),
+                custom_qualifiers,
                 primary: method.primary,
                 ty,
                 module: None,
@@ -586,6 +960,7 @@ enum LombokConstructor {
 struct PointCollector<'a> {
     db: &'a dyn Db,
     file: SourceFile,
+    qualifier_names: &'a [SmolStr],
     out: Vec<PointSyntax>,
 }
 
@@ -605,6 +980,7 @@ impl PointCollector<'_> {
             ty: TypeSyntax::new(self.db, self.file, ty),
             qualifier: find(list, &["Qualifier", "Named"])
                 .and_then(|a| first_string(a, &["value"])),
+            custom_qualifiers: custom_qualifier_syntax(list, self.qualifier_names),
             by_name: resource.is_some(),
             resource_name: resource.and_then(|a| first_string(a, &["name"])),
             derived,
@@ -772,6 +1148,7 @@ fn file_point_syntax(db: &dyn Db, file: SourceFile) -> Arc<Vec<(SmolStr, Vec<Poi
     if !maybe {
         return Arc::default();
     }
+    let qualifier_names = custom_qualifier_names(db);
     let sema = Semantics::new(db);
     let root = base_db::parse(db, file).syntax_node();
     let mut res = Vec::new();
@@ -782,6 +1159,7 @@ fn file_point_syntax(db: &dyn Db, file: SourceFile) -> Arc<Vec<(SmolStr, Vec<Poi
         let mut collector = PointCollector {
             db,
             file,
+            qualifier_names: &qualifier_names,
             out: Vec::new(),
         };
         collector.type_decl(&decl, &stereotypes);
@@ -826,6 +1204,11 @@ fn file_injection_points(db: &dyn Db, file: SourceFile) -> Arc<Vec<InjectionPoin
                 name: point.name.clone(),
                 ty,
                 qualifier: point.qualifier.clone(),
+                custom_qualifiers: resolve_custom_qualifiers(
+                    db,
+                    point.ty.scope(db, file, owner),
+                    &point.custom_qualifiers,
+                ),
                 by_name: point.by_name,
                 resource_name: point.resource_name.clone(),
                 owner,
@@ -939,6 +1322,32 @@ fn point_platform(db: &dyn Db, point: &InjectionPoint) -> hir::Platform {
     hir::Platform::of_class(db, point.owner)
 }
 
+/// Spring compares all effective annotation attributes. A single String
+/// `value` additionally matches the bean name or alias, even when a candidate
+/// declares a different qualifier value. Other attributes disable that fallback.
+fn custom_qualifier_matches(bean: &Bean, required: &CustomQualifier) -> Option<bool> {
+    let annotation = required.annotation?;
+    let attrs = required.attributes.as_ref()?;
+    if let [(key, QualifierValue::String(value))] = attrs.as_slice() {
+        if key == "value" && bean.names.contains(value) {
+            return Some(true);
+        }
+    }
+    let mut uncertain = false;
+    for candidate in &bean.custom_qualifiers {
+        match candidate.annotation {
+            Some(id) if id == annotation => match &candidate.attributes {
+                Some(candidate_attrs) if candidate_attrs == attrs => return Some(true),
+                Some(_) => {}
+                None => uncertain = true,
+            },
+            None => uncertain = true,
+            _ => {}
+        }
+    }
+    (!uncertain).then_some(false)
+}
+
 /// 注入点收到的 Bean。
 fn candidates<'a>(db: &dyn Db, point: &InjectionPoint, beans: &'a [Bean]) -> Vec<&'a Bean> {
     let platform = point_platform(db, point);
@@ -965,7 +1374,34 @@ fn candidates<'a>(db: &dyn Db, point: &InjectionPoint, beans: &'a [Bean]) -> Vec
     }
     if let Some(qualifier) = &point.qualifier {
         found.retain(|bean| bean.qualifiers.contains(qualifier) || bean.names.contains(qualifier));
-        return found;
+        if point.custom_qualifiers.is_empty() {
+            return found;
+        }
+    }
+    if !point.custom_qualifiers.is_empty() {
+        if point
+            .custom_qualifiers
+            .iter()
+            .any(|q| q.annotation.is_none() || q.attributes.is_none())
+        {
+            return Vec::new();
+        }
+        let mut uncertain = false;
+        found.retain(|bean| {
+            let mut unknown = false;
+            for qualifier in &point.custom_qualifiers {
+                match custom_qualifier_matches(bean, qualifier) {
+                    Some(false) => return false,
+                    Some(true) => {}
+                    None => unknown = true,
+                }
+            }
+            uncertain |= unknown;
+            !unknown
+        });
+        if uncertain {
+            return Vec::new();
+        }
     }
     if multiple || found.len() <= 1 {
         return found;
@@ -1247,8 +1683,12 @@ class Consumer { @Autowired Service serv$0ice; }
         let (_, file_id, offset) = fx.position();
         let file = base_db::source_file(&fx.db, file_id).unwrap();
         let markers = super::bean_markers(&fx.db, file);
-        let implementation =
-            navigation::goto_implementation(&fx.db, FilePosition { file_id, offset }).unwrap();
+        let implementation = navigation::goto_implementation(
+            &fx.db,
+            crate::WindowScope::All,
+            FilePosition { file_id, offset },
+        )
+        .unwrap();
         let to_bean: Vec<_> = markers
             .iter()
             .filter(|m| m.direction == super::BeanMarkerDirection::ToBean)
@@ -1343,6 +1783,210 @@ class Consumer {
                 ("special".to_owned(), "OwnPool".to_owned()),
                 ("queued".to_owned(), "SlowAsyncPool".to_owned()),
                 ("escaped".to_owned(), "East".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn source_custom_qualifiers_filter_before_primary_and_include_defaults() {
+        let fx = test_fixture::fixture(
+            r#"
+//- /java/lang/annotation/Retention.java
+package java.lang.annotation; public @interface Retention { RetentionPolicy value(); }
+//- /java/lang/annotation/RetentionPolicy.java
+package java.lang.annotation; public enum RetentionPolicy { SOURCE, CLASS, RUNTIME }
+//- /java/lang/annotation/Target.java
+package java.lang.annotation; public @interface Target { ElementType[] value(); }
+//- /java/lang/annotation/ElementType.java
+package java.lang.annotation; public enum ElementType { TYPE, FIELD, PARAMETER, METHOD }
+//- /org/springframework/stereotype/Component.java
+package org.springframework.stereotype;
+public @interface Component { String value() default ""; }
+//- /org/springframework/stereotype/Service.java
+package org.springframework.stereotype;
+@Component
+public @interface Service { String value() default ""; }
+//- /org/springframework/stereotype/Controller.java
+package org.springframework.stereotype;
+@Component
+public @interface Controller { String value() default ""; }
+//- /org/springframework/context/annotation/Configuration.java
+package org.springframework.context.annotation;
+public @interface Configuration { String value() default ""; }
+//- /org/springframework/context/annotation/Bean.java
+package org.springframework.context.annotation;
+public @interface Bean { String[] value() default {}; String[] name() default {}; }
+//- /org/springframework/context/annotation/Primary.java
+package org.springframework.context.annotation;
+public @interface Primary {}
+//- /org/springframework/beans/factory/annotation/Autowired.java
+package org.springframework.beans.factory.annotation;
+public @interface Autowired { boolean required() default true; }
+//- /org/springframework/beans/factory/annotation/Qualifier.java
+package org.springframework.beans.factory.annotation;
+public @interface Qualifier { String value() default ""; }
+//- /q/Fast.java
+package q;
+import java.lang.annotation.*;
+import org.springframework.beans.factory.annotation.Qualifier;
+@Qualifier @Retention(RetentionPolicy.RUNTIME) @Target({ElementType.TYPE,ElementType.FIELD,ElementType.PARAMETER,ElementType.METHOD}) public @interface Fast {}
+//- /q/Region.java
+package q;
+import java.lang.annotation.*;
+import org.springframework.beans.factory.annotation.Qualifier;
+@Qualifier @Retention(RetentionPolicy.RUNTIME) @Target({ElementType.TYPE,ElementType.FIELD,ElementType.PARAMETER,ElementType.METHOD}) public @interface Region { String value(); String tier() default "std"; }
+//- /q/Zone.java
+package q;
+import java.lang.annotation.*;
+import org.springframework.beans.factory.annotation.Qualifier;
+@Qualifier @Retention(RetentionPolicy.RUNTIME) @Target({ElementType.TYPE,ElementType.FIELD,ElementType.PARAMETER,ElementType.METHOD}) public @interface Zone { String value(); }
+//- /fake/Fast.java
+package fake;
+import java.lang.annotation.*;
+@Retention(RetentionPolicy.RUNTIME) @Target({ElementType.TYPE,ElementType.FIELD,ElementType.PARAMETER,ElementType.METHOD}) public @interface Fast {}
+//- /p/Beans.java
+package p;
+import q.*;
+import org.springframework.stereotype.Component;
+import org.springframework.context.annotation.*;
+interface Service { String id(); }
+@Component @Fast @Region("east") class /*@eastBean*/East implements Service { public String id(){return "east";} }
+@Component @Fast @Region(value="east",tier="premium") class /*@premiumBean*/Premium implements Service { public String id(){return "premium";} }
+@Component @Region("west") @fake.Fast class /*@westBean*/West implements Service { public String id(){return "west";} }
+@Component @Fast @Region("south") @Primary class /*@southBean*/South implements Service { public String id(){return "south";} }
+@Configuration class Config {
+ @Bean @Fast @Region("north") Service /*@northBean*/northFactory(){return ()->"north";}
+ @Bean("nameOnly") Service /*@nameBean*/unmarked(){return ()->"nameOnly";}
+ @Bean @Zone("explicit") Service /*@zoneBean*/zoneFactory(){return ()->"zone";}
+}
+//- /p/Consumer.java
+package p;
+import q.*;
+import java.util.*;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.stereotype.Component;
+@Component class Consumer {
+ @Autowired @Fast Service /*@fastPoint*/fast;
+ @Autowired @Region("east") Service /*@eastPoint*/east;
+ @Autowired @Region(value="east",tier="premium") Service /*@premiumPoint*/premium;
+ @Autowired @Region("north") Service /*@factoryPoint*/fromFactory;
+ @Autowired @Fast Service[] /*@listPoint*/fastList;
+ @Autowired @Fast @Region("east") Service /*@andPoint*/multipleQualifiers;
+ @Autowired @Zone("nameOnly") Service /*@namePoint*/nameFallback;
+ @Autowired @Zone("explicit") Service /*@zonePoint*/explicitZone;
+ @Autowired @fake.Fast Service /*@fakePoint*/fakeIgnored;
+ final Service constructor;
+ Consumer(@Region("west") Service /*@ctorPoint*/constructor){this.constructor=constructor;}
+ @Autowired @Region("nameOnly") Service noMatch;
+ @Autowired @Fast @Region("missing") Service missing;
+}
+"#,
+        );
+        let consumer = fx.file_by_path("/p/Consumer.java");
+        let markers = super::bean_markers(&fx.db, consumer.source);
+        let expected: &[(&str, &[&str])] = &[
+            ("fast", &["south"]),
+            ("east", &["east"]),
+            ("premium", &["premium"]),
+            ("fromFactory", &["northFactory"]),
+            ("fastList", &["east", "northFactory", "premium", "south"]),
+            ("multipleQualifiers", &["east"]),
+            ("nameFallback", &["nameOnly"]),
+            ("explicitZone", &["zoneFactory"]),
+            ("fakeIgnored", &["south"]),
+            ("constructor", &["west"]),
+        ];
+        for (name, wanted) in expected {
+            let rows: Vec<_> = markers
+                .iter()
+                .filter(|m| {
+                    m.direction == super::BeanMarkerDirection::ToBean && m.name.as_str() == *name
+                })
+                .collect();
+            assert!(!rows.is_empty(), "{name}: {markers:?}");
+            for row in rows {
+                let mut actual: Vec<_> = row
+                    .targets
+                    .iter()
+                    .map(|t| t.label.split(" · ").next().unwrap())
+                    .collect();
+                actual.sort_unstable();
+                assert_eq!(&actual, wanted, "{name}: {row:?}");
+                assert!(row.targets.iter().all(|t| t.resolved), "{row:?}");
+            }
+        }
+        assert!(
+            !markers
+                .iter()
+                .any(|m| m.name.as_str() == "noMatch" || m.name.as_str() == "missing"),
+            "{markers:?}"
+        );
+    }
+
+    #[test]
+    fn custom_qualifier_literal_attributes_and_factory_type_precedence_are_conservative() {
+        let fx = test_fixture::fixture(
+            r#"
+//- /java/lang/annotation/Retention.java
+package java.lang.annotation; public @interface Retention { RetentionPolicy value(); }
+//- /java/lang/annotation/RetentionPolicy.java
+package java.lang.annotation; public enum RetentionPolicy { SOURCE, CLASS, RUNTIME }
+//- /org/springframework/beans/factory/annotation/Qualifier.java
+package org.springframework.beans.factory.annotation; public @interface Qualifier { String value() default ""; }
+//- /p/Fixture.java
+package p;
+import java.lang.annotation.*;
+import org.springframework.beans.factory.annotation.Qualifier;
+@interface Bean { String value() default ""; }
+@interface Autowired { boolean required() default true; }
+@interface Primary {}
+@Qualifier @Retention(RetentionPolicy.RUNTIME) @interface Mode { boolean enabled() default true; int limit() default 1; }
+@Qualifier @Retention(RetentionPolicy.RUNTIME) @interface Zone { String value(); }
+@Qualifier @Retention(RetentionPolicy.CLASS) @interface CompileOnly {}
+@Qualifier("fixed") @Retention(RetentionPolicy.RUNTIME) @interface Fixed {}
+@Qualifier @Retention(RetentionPolicy.RUNTIME) @interface Opaque { Class<?> value(); }
+interface PrimitiveService {}
+interface FactoryService {}
+@Zone("type") class Impl implements FactoryService {}
+class Config {
+ @Bean @Mode PrimitiveService defaults(){return null;}
+ @Bean @Primary @Mode(enabled=false,limit=3) PrimitiveService other(){return null;}
+ @Bean Impl typeBean(){return null;}
+ @Bean @Zone("method") Impl methodBean(){return null;}
+}
+class Consumer {
+ @Autowired @Mode PrimitiveService defaults;
+ @Autowired @Mode(enabled=false,limit=3) PrimitiveService explicit;
+ @Autowired(required=false) @Mode(limit=9) PrimitiveService absent;
+ @Autowired @Zone("type") FactoryService type;
+ @Autowired @Zone("method") FactoryService method;
+ @Autowired @CompileOnly PrimitiveService compileOnly;
+ @Autowired @Fixed PrimitiveService fixed;
+ @Autowired @Opaque(Impl.class) PrimitiveService unsupported;
+}
+"#,
+        );
+        let file = fx.file_by_path("/p/Fixture.java");
+        let markers = super::bean_markers(&fx.db, file.source);
+        let actual: Vec<_> = markers
+            .iter()
+            .filter(|m| m.direction == super::BeanMarkerDirection::ToBean)
+            .map(|m| {
+                assert_eq!(m.targets.len(), 1, "{m:?}");
+                (
+                    m.name.as_str(),
+                    m.targets[0].label.split(" · ").next().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                ("defaults", "defaults"),
+                ("explicit", "other"),
+                ("type", "typeBean"),
+                ("method", "methodBean"),
+                ("compileOnly", "other")
             ]
         );
     }

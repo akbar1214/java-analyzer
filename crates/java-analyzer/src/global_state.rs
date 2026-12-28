@@ -298,6 +298,9 @@ pub struct Snapshot {
     pub vfs: Arc<RwLock<Vfs>>,
     /// 编辑器里打开着的文件：文本是客户端的，开头的 BOM 占一列（见 [`Doc::on_disk`]）
     pub open_files: Vec<FileId>,
+    /// Only a Move request may opt into deleting its saved, versioned source.
+    /// Never use a document version belonging to another client/window.
+    pub move_delete_source: Option<(FileId, i32)>,
     pub libraries: Arc<LibraryFiles>,
     pub semantic_tokens: Arc<proto::SemanticTokensCache>,
     pub signatures: Arc<RwLock<Signatures>>,
@@ -807,6 +810,7 @@ impl GlobalState {
             lang: base_db::lang(),
             vfs: self.vfs.clone(),
             open_files: self.open_files.keys().copied().collect(),
+            move_delete_source: None,
             libraries: self.libraries.clone(),
             semantic_tokens: self.semantic_tokens.clone(),
             signatures: self.signatures.clone(),
@@ -4107,6 +4111,11 @@ impl Dispatcher<'_> {
                 return self;
             }
         }
+        let delete_path = (R::METHOD == lsp_ext::Move::METHOD
+            && request.params["kind"] == "type"
+            && request.params["destination"]["kind"] == "class")
+            .then(|| self.state.requested_path(&request.params))
+            .flatten();
         let params: R::Params = match serde_json::from_value(request.params) {
             Ok(params) => params,
             Err(err) => {
@@ -4121,6 +4130,28 @@ impl Dispatcher<'_> {
 
         let client = self.state.current_client.unwrap_or(ClientId(0));
         let mut snap = self.state.snapshot_for(client);
+        if snap.config.delete_file_ops {
+            snap.move_delete_source = delete_path.and_then(|path| {
+                let owners = self.state.open_by.get(&path)?;
+                if owners.len() != 1 || !owners.contains(&client) {
+                    return None;
+                }
+                let vfs = self.state.vfs.read().unwrap_or_else(|e| e.into_inner());
+                let file = vfs.file_id(&path)?;
+                // Semantic aliases and multiple opens can share a file id.
+                // A version from such an alias is not safe for deletion.
+                if vfs.file_path(file) != path
+                    || self
+                        .state
+                        .open_by
+                        .keys()
+                        .any(|other| other != &path && vfs.file_id(other) == Some(file))
+                {
+                    return None;
+                }
+                Some((file, *self.state.open_files.get(&file)?))
+            });
+        }
         let tx = self.state.task_tx.clone();
         self.state.pool.spawn(tier, move || {
             base_db::set_lang(snap.lang);

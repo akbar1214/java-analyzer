@@ -117,12 +117,11 @@ the windows have open. A request that lists things by name gets the scope of its
 
 Per window now: `workspace/symbol` (classes, members and `/path` endpoints, sources and
 libraries), completion of types and static members that are not imported yet, the import
-quick fixes, and `workspace/diagnostic` with its 3000-file limit.
+quick fixes, `workspace/diagnostic` with its 3000-file limit, references, find usages,
+implementations, subtypes, incoming calls, code lens counts, and endpoint navigation and hover.
 
-Not per window yet; these still see the projects of every window: references, find usages,
-rename and the other refactorings, implementations, subtypes, incoming calls, code lens
-counts, endpoint navigation and hover, Spring beans, events, AOP and configuration keys, the
-`@NullMarked` defaults behind null diagnostics, the resolution of files outside every
+Not per window yet; these still see the projects of every window: rename and the other
+refactorings, Spring beans, events, AOP and configuration keys, the `@NullMarked` defaults behind null diagnostics, the resolution of files outside every
 module, and the module graph (`module-info.java`).
 `crates/java-analyzer/src/tests/scope_guard.rs` lists every request, and the enumerations of
 the whole database that it recognises, with their state, and fails when a new one is missing.
