@@ -168,6 +168,93 @@ fn decompile(src: &str, class: &str, debug_info: bool) -> Option<String> {
     Some(text)
 }
 
+/// A constructor receiver remains uninitialized-this across a conditional
+/// argument's normal CFG edges. It must not become a temporary local.
+#[test]
+fn decompiles_branching_constructor_arguments() {
+    let src = r#"public class CtorArgs {
+ static String trace = "";
+ final int result;
+ static int mark(int n) { trace += n; return n; }
+ static boolean choose(boolean b) { trace += "C"; return b; }
+ CtorArgs(boolean b) { this(b ? 1 : 2); }
+ CtorArgs(int n, boolean b) { this(mark(n), choose(b) ? mark(3) : mark(4)); }
+ CtorArgs(int n) { result = n; }
+ CtorArgs(int a, int b) { result = a * 10 + b; }
+ static class Base {
+   final int value;
+   Base(int a, int b) { value = a * 10 + b; }
+ }
+ static class Derived extends Base {
+   Derived(boolean b) { super(mark(5), b ? mark(6) : mark(7)); }
+ }
+ static class Control {
+   Object selected;
+   Control(boolean b, Object other) { selected = b ? this : other; }
+ }
+ public static void main(String[] args) {
+   System.out.println(new CtorArgs(true).result + ":" + new CtorArgs(false).result);
+   trace = "";
+   System.out.println(new CtorArgs(8, true).result + ":" + trace);
+   trace = "";
+   System.out.println(new CtorArgs(9, false).result + ":" + trace);
+   trace = "";
+   System.out.println(new Derived(false).value + ":" + trace);
+   Object other = new Object();
+   Control first = new Control(true, other);
+   System.out.println((first.selected == first) + ":" + (new Control(false, other).selected == other));
+ }
+}
+"#;
+    let Some(classes) = compile("CtorArgs.java", src, true) else {
+        return;
+    };
+    let env = MapEnv { classes };
+    let mut stats = DecompileStats::default();
+    let text = decompile_class_text(&env.classes["CtorArgs"], &env, &mut stats).unwrap();
+    assert!(stats.failures.is_empty(), "{:?}:\n{text}", stats.failures);
+    assert_eq!(stats.methods, stats.decompiled, "{text}");
+    check(&text, &["this(", "super(", " ? "]);
+    // Parsing alone cannot catch an explicit constructor invocation moved
+    // after a statement, or a change to argument evaluation order.
+    let regenerated = compile("CtorArgs.java", &text, true).unwrap();
+    let java_name = format!("java{}", std::env::consts::EXE_SUFFIX);
+    let java = javac().unwrap().with_file_name(java_name);
+    if !java.is_file() {
+        return;
+    }
+    let run = |classes: &HashMap<String, Vec<u8>>| {
+        let dir = std::env::temp_dir().join(format!(
+            "ja-decompiler-ctor-run-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        for (name, bytes) in classes {
+            let path = dir.join(format!("{name}.class"));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+        let result = Command::new(&java)
+            .arg("-cp")
+            .arg(&dir)
+            .arg("CtorArgs")
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            result.status.success(),
+            "{:?}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8(result.stdout)
+            .unwrap()
+            .replace("\r\n", "\n")
+    };
+    let expected = "1:2\n83:8C3\n94:9C4\n57:57\ntrue:true\n";
+    assert_eq!(run(&env.classes), expected);
+    assert_eq!(run(&regenerated), expected, "{text}");
+}
+
 fn check(text: &str, needles: &[&str]) {
     for n in needles {
         assert!(text.contains(n), "缺少 `{n}`:\n{text}");
