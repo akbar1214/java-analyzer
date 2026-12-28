@@ -1352,6 +1352,203 @@ class Consumer {
     }
 
     #[test]
+    fn explicit_spring_profiles_filter_in_application_context_and_preserve_unknown_mode() {
+        use base_db::{
+            salsa::Setter, workspace, Dependency, DependencyTarget, FileEntry, ModuleData,
+            ModuleId, ProjectGraph, Scope, SourceRoot, SourceRootKind,
+        };
+        use std::{path::PathBuf, sync::Arc};
+
+        let mut fx = test_fixture::fixture(
+            r#"
+//- /lib/src/org/springframework/context/annotation/Profile.java
+package org.springframework.context.annotation;
+public @interface Profile { String[] value(); }
+//- /lib/src/fake/Profile.java
+package fake;
+public @interface Profile { String value(); }
+//- /lib/src/demo/Beans.java
+package demo;
+import org.springframework.context.annotation.Profile;
+@interface Component {}
+@interface Configuration {}
+@interface Bean {}
+@interface Primary {}
+interface Service {}
+interface Choice {}
+interface Overloaded {}
+@Profile("dev") @interface DevMeta {}
+@Component @Profile("prod") @DevMeta class MetaControl implements Service {}
+@Configuration class OverloadConfig {
+    @Bean @Profile("dev") Overloaded same(int x) { return null; }
+    @Bean @Profile("prod") Overloaded same(String x) { return null; }
+}
+@Component @Profile("dev") class Dev implements Service {}
+@Component @Profile("prod") class Prod implements Service {}
+@Component @Profile("default") class DefaultService implements Service {}
+@Component @Profile({"dev", "metrics"}) class AnyService implements Service {}
+@Component @Profile("dev & !prod") class DevOnly implements Service {}
+@Component @Profile("!(dev | prod)") class Neither implements Service {}
+@Component @fake.Profile("never") class Fake implements Service {}
+@Component @Profile(Unknown.PROFILE) class Unknown implements Service {
+    static final String PROFILE = "never";
+}
+@Component @Profile("dev & prod | metrics") class Unsupported implements Service {}
+@Component @Profile(value = "d" + "ev") class Concatenated implements Service {}
+@Configuration @Profile("dev") class DevConfig {
+    @Bean @Profile("metrics") Service metricBean() { return null; }
+    @Bean Service devBean() { return null; }
+}
+@Component @Profile("prod") @Primary class ProdChoice implements Choice {}
+@Component @Profile("dev") class DevChoice implements Choice {}
+//- /app/src/demo/Consumer.java
+package demo;
+import java.util.List;
+@interface Autowired {}
+class Consumer {
+    @Autowired List<Service> services;
+    @Autowired Choice selected;
+    @Autowired List<Overloaded> overloaded;
+}
+"#,
+        );
+        let ws = workspace(&fx.db);
+        let mut files = (**ws.files(&fx.db)).clone();
+        for file in &fx.files {
+            let module = if file.path.starts_with("/app/") { 1 } else { 0 };
+            files.insert(
+                file.file_id,
+                FileEntry {
+                    source: file.source,
+                    kind: base_db::FileKind::Workspace {
+                        module: Some(ModuleId(module)),
+                        root: SourceRootKind::Main,
+                    },
+                },
+            );
+        }
+        ws.set_files(&mut fx.db).to(Arc::new(files));
+        let module = |name: &str, profiles, dependencies| ModuleData {
+            name: name.to_owned(),
+            root: PathBuf::from(format!("/{name}")),
+            source_roots: vec![SourceRoot {
+                path: PathBuf::from(format!("/{name}/src")),
+                kind: SourceRootKind::Main,
+            }],
+            compilations: Default::default(),
+            language_level: None,
+            test_language_level: None,
+            api_release: None,
+            preview: false,
+            dependencies,
+            output_dirs: vec![],
+            encoding: None,
+            replaced_jars: vec![],
+            repackaged_jars: vec![],
+            spring_active_profiles: profiles,
+            transitive_dependencies: false,
+        };
+        let make_project = |profiles: Option<Vec<String>>| ProjectGraph {
+            modules: vec![
+                module("lib", Some(vec!["prod".into()]), vec![]),
+                module(
+                    "app",
+                    profiles,
+                    vec![Dependency {
+                        target: DependencyTarget::Module(ModuleId(0)),
+                        scope: Scope::Compile,
+                    }],
+                ),
+            ],
+            ..ProjectGraph::default()
+        };
+        let read = |fx: &test_fixture::Fixture, name: &str| {
+            let file = fx.file_by_path("/app/src/demo/Consumer.java");
+            let mut targets: Vec<String> = super::bean_markers(&fx.db, file.source)
+                .iter()
+                .filter(|marker| {
+                    marker.name == name && marker.direction == super::BeanMarkerDirection::ToBean
+                })
+                .flat_map(|marker| marker.targets.iter())
+                .map(|target| {
+                    let text = base_db::source_file(&fx.db, target.file_id)
+                        .unwrap()
+                        .text(&fx.db);
+                    text[usize::from(target.range.start())..usize::from(target.range.end())]
+                        .to_owned()
+                })
+                .collect();
+            targets.sort();
+            targets
+        };
+        ws.set_project(&mut fx.db).to(Arc::new(make_project(None)));
+        let all = read(&fx, "services");
+        assert_eq!(
+            all,
+            [
+                "AnyService",
+                "Concatenated",
+                "DefaultService",
+                "Dev",
+                "DevOnly",
+                "Fake",
+                "MetaControl",
+                "Neither",
+                "Prod",
+                "Unknown",
+                "Unsupported",
+                "devBean",
+                "metricBean",
+            ]
+        );
+        assert_eq!(read(&fx, "selected"), ["ProdChoice"]);
+        ws.set_project(&mut fx.db)
+            .to(Arc::new(make_project(Some(vec!["dev".into()]))));
+        assert_eq!(
+            read(&fx, "services"),
+            [
+                "AnyService",
+                "Concatenated",
+                "Dev",
+                "DevOnly",
+                "Fake",
+                "MetaControl",
+                "Unknown",
+                "Unsupported",
+                "devBean",
+            ]
+        );
+        assert_eq!(read(&fx, "selected"), ["DevChoice"]);
+        assert_eq!(read(&fx, "overloaded"), ["same", "same"]);
+        let mut shared = make_project(Some(vec!["dev".into()]));
+        shared.modules[0].source_roots.push(SourceRoot {
+            path: PathBuf::from("/app/src"),
+            kind: SourceRootKind::Main,
+        });
+        ws.set_project(&mut fx.db).to(Arc::new(shared));
+        assert_eq!(read(&fx, "services"), all, "conflicting shared source root");
+        ws.set_project(&mut fx.db)
+            .to(Arc::new(make_project(Some(vec![
+                "dev".into(),
+                "metrics".into(),
+            ]))));
+        assert!(read(&fx, "services").contains(&"metricBean".to_owned()));
+        ws.set_project(&mut fx.db)
+            .to(Arc::new(make_project(Some(vec![]))));
+        assert_eq!(
+            read(&fx, "services"),
+            [
+                "DefaultService",
+                "Fake",
+                "MetaControl",
+                "Neither",
+                "Unknown",
+                "Unsupported",
+            ]
+        );
+    }
+
+    #[test]
     fn default_bean_names() {
         assert_eq!(decapitalize("OwnerService"), "ownerService");
         assert_eq!(decapitalize("URLParser"), "URLParser");
