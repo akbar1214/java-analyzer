@@ -230,15 +230,18 @@ fn parse_yaml_impl(text: &str, parents: bool, push: &mut impl FnMut(String, Stri
         let line_start = offset;
         offset += raw.len();
         let line = raw.trim_end_matches(['\n', '\r']);
-        let indent = line.len() - line.trim_start().len();
-        let content = line[indent..].trim_end();
+        let untrimmed = line.trim_start();
+        let indent = line.len() - untrimmed.len();
         if let Some(block) = block_indent {
-            if content.is_empty() || indent > block {
+            if untrimmed.is_empty() || indent > block {
                 // In an opaque multi-line collection an anchor may shadow a
                 // previously known scalar. Never carry that stale value on.
                 if opaque_collection {
                     if let Some(anchors) = anchors.as_mut() {
-                        forget_opaque_anchors(content, anchors);
+                        forget_opaque_anchors(untrimmed, anchors);
+                        opaque_collection = !anchors.blocked;
+                    } else {
+                        opaque_collection = false;
                     }
                 }
                 continue;
@@ -246,6 +249,7 @@ fn parse_yaml_impl(text: &str, parents: bool, push: &mut impl FnMut(String, Stri
             block_indent = None;
             opaque_collection = false;
         }
+        let content = untrimmed.trim_end();
         if content.is_empty() || content.starts_with('#') {
             continue;
         }
