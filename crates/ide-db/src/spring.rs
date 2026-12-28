@@ -483,9 +483,7 @@ impl<'a> FlowMapping<'a> {
                 .chars()
                 .next()
                 .is_some_and(|c| c.is_alphabetic() || c == '_')
-                || ["true", "false", "yes", "no", "on", "off", "null"]
-                    .iter()
-                    .any(|word| key.eq_ignore_ascii_case(word))
+                || flow_implicit_scalar(key).is_some()
             {
                 return None;
             }
@@ -540,13 +538,24 @@ impl<'a> FlowMapping<'a> {
             return None;
         }
         self.pos += end;
-        // Spring flattens null mapping values to empty strings.
-        Some(if raw.eq_ignore_ascii_case("null") || raw == "~" {
-            String::new()
-        } else {
-            yaml_scalar(raw)
-        })
+        // The exact YAML 1.1 boolean/null spellings used by SnakeYAML
+        // are flattened by Spring, while arbitrary mixed-case strings remain
+        // literal strings. Other scalar decoding matches block YAML.
+        Some(
+            flow_implicit_scalar(raw)
+                .map(str::to_owned)
+                .unwrap_or_else(|| yaml_scalar(raw)),
+        )
     }
+}
+
+fn flow_implicit_scalar(value: &str) -> Option<&'static str> {
+    Some(match value {
+        "yes" | "Yes" | "YES" | "true" | "True" | "TRUE" | "on" | "On" | "ON" => "true",
+        "no" | "No" | "NO" | "false" | "False" | "FALSE" | "off" | "Off" | "OFF" => "false",
+        "null" | "Null" | "NULL" | "~" | "" => "",
+        _ => return None,
+    })
 }
 
 /// `key: value` 拆成键和值；键可以带引号。不是映射项时返回 `None`。
