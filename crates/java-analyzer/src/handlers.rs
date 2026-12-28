@@ -2863,6 +2863,9 @@ fn empty_move_source(
     let uri = snap.url(file)?;
     let path = proto::url_to_path(&uri).ok()?;
     if !path.extension().is_some_and(|ext| ext == "java")
+        || path
+            .file_name()
+            .is_some_and(|name| name == "package-info.java" || name == "module-info.java")
         || !std::fs::symlink_metadata(&path).ok()?.is_file()
         || path.ancestors().any(|ancestor| {
             !std::fs::symlink_metadata(ancestor)
@@ -2890,7 +2893,21 @@ fn source_is_empty_after_move(text: &str, edits: &[ide::TextEdit]) -> bool {
     let Some(sole) = types.next() else {
         return false;
     };
-    if types.next().is_some() {
+    if types.next().is_some()
+        || original_tree.syntax().children().any(|node| {
+            node != *sole.syntax()
+                && !matches!(
+                    node.kind(),
+                    SyntaxKind::PACKAGE_DECL | SyntaxKind::IMPORT_DECL
+                )
+        })
+        || original_tree
+            .syntax()
+            .children()
+            .filter(|node| node.kind() == SyntaxKind::PACKAGE_DECL)
+            .count()
+            > 1
+    {
         return false;
     }
     // Be conservative with any comment not inside the moved declaration,
