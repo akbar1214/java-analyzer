@@ -460,6 +460,7 @@ fn ctor_instance_test(cond: &Expr) -> Option<(VarId, &JType, bool)> {
 /// - the matching arm binds a fresh local with the exact guarded cast;
 /// - that local's only use is the receiver of a zero-arg virtual/interface
 ///   call on exactly the tested class, before which only stack aliases run.
+///
 /// Keep this restricted to the recovered constructor prefix. It is not a
 /// general pattern-variable or local-substitution pass.
 pub(crate) fn fold_ctor_pattern_receivers(block: &mut [Stmt], vars: &Vars) {
