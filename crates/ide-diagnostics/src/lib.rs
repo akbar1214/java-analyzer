@@ -1993,30 +1993,42 @@ fn static_import_member(
             }
         }
     }
-    // Member types can be inherited along multiple paths. A direct declaration
-    // hides ancestors on that path, but an accessible declaration on another
-    // path can still make the import valid. Do not reject a mixed type/method/
-    // field import when any accessible static declaration exists.
-    let mut pending = vec![class];
-    let mut visited = FxHashSet::default();
-    while let Some(current) = pending.pop() {
-        if !visited.insert(current) {
-            continue;
-        }
-        if let Some(nested) = hir::nested_class(db, current, member) {
-            let Some(data) = hir::class_header(db, nested) else {
+    // Member types can be inherited along multiple paths. Usually the existing
+    // member lookup already finds the accessible declaration; only inspect
+    // alternate paths when the first candidate is inaccessible or non-static.
+    if let Some(nested) = hir::member_type(db, class, member) {
+        let Some(data) = hir::class_header(db, nested) else {
+            return;
+        };
+        if data.flags.is_static() {
+            found_static = true;
+            let declaring = hir::outer_class(db, nested).unwrap_or(class);
+            if accessible(data.flags, declaring) {
                 return;
-            };
-            if data.flags.is_static() {
-                found_static = true;
-                let declaring = hir::outer_class(db, nested).unwrap_or(current);
-                if accessible(data.flags, declaring) {
-                    return;
-                }
             }
-            continue;
         }
-        pending.extend(hir::direct_supers(db, current).iter().copied());
+        let mut pending = vec![class];
+        let mut visited = FxHashSet::default();
+        while let Some(current) = pending.pop() {
+            if !visited.insert(current) {
+                continue;
+            }
+            if let Some(nested) = hir::nested_class(db, current, member) {
+                let Some(data) = hir::class_header(db, nested) else {
+                    return;
+                };
+                if data.flags.is_static() {
+                    let declaring = hir::outer_class(db, nested).unwrap_or(current);
+                    if accessible(data.flags, declaring) {
+                        return;
+                    }
+                }
+                // A declaration hides ancestors on this path, but another path
+                // might still provide an accessible static member type.
+                continue;
+            }
+            pending.extend(hir::direct_supers(db, current).iter().copied());
+        }
     }
     let (message, code) = if found_static {
         (
