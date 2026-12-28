@@ -2076,7 +2076,13 @@ fn expr_for_moved_type(
     direct_import: Option<ClassId>,
     builder: &mut Builder,
 ) -> String {
-    if let Some(imported) = direct_import {
+    // A type in the unnamed package cannot be imported (JLS 7.5). The
+    // checked move may remove an existing direct import instead of rewriting it.
+    let importable_destination = !dest
+        .container
+        .is_some_and(|container| package_of(db, container).is_empty())
+        && (dest.top.is_none() || dest.qualified.contains('.'));
+    if let Some(imported) = direct_import.filter(|_| importable_destination) {
         // An exact ordinary import of the moved type is rewritten in place.
         // Reuse it only if the simple spelling at this occurrence resolves
         // to that very class. A local/nested type with the same name must
