@@ -106,8 +106,13 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   unqualified references without an explicit import fall back only to a unique source declaration.
   Inherited route methods match resolved Java override or hiding signatures, including generic
   substitution and erasure. Unresolved parameter types are not guessed; the incomplete-type
-  fallback only pairs parameterless methods. Framework reflection-specific method discovery
-  (such as all static hidden declarations) and transitive interface contracts remain limited.
+  fallback only pairs parameterless methods. Resolved transitive interface contracts are followed,
+  including generic intermediates and shared diamonds; unresolved intermediate links and conflicting
+  same-signature sibling mappings are not guessed. MVC uses nearer mapped overrides and interface
+  prefixes, while Feign does not inherit a mapping through an unannotated redeclaration. Full Feign
+  contract validation (including type-level annotation rejection outside the transitive case),
+  mixed/conflicting interface prefixes, and reflection-specific discovery of static hidden methods
+  remain limited.
 - **Projects**: Java analysis covers source files, while Gradle scripts are used for project
   import. Eclipse PDE bundle dependencies resolve within a Maven reactor or against the local
   p2 cache. Generated sources are not split into main and test, so main code can see classes

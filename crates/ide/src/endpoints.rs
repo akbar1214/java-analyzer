@@ -464,6 +464,8 @@ fn type_endpoints(decl: &ast::TypeDecl, file_id: FileId, out: &mut Vec<Endpoint>
 enum Role {
     /// 带 Spring MVC / JAX-RS 映射、没有 `@FeignClient` 的接口
     Contract,
+    /// An unannotated interface may bridge a shared contract to a controller/client.
+    ContractBridge,
     /// 实现接口的具体类（控制器、JAX-RS 资源类）
     Implementation,
     /// 抽象基类：具体子类继承它的处理方法（抽象类本身不会被注册成端点）
@@ -605,10 +607,16 @@ fn type_shape(decl: &ast::TypeDecl, explicit_imports: &FxHashSet<SmolStr>) -> Op
         );
         Role::Feign { service, base }
     } else if is_interface {
-        if find("HttpExchange").is_some() || !methods.iter().any(|m| !m.verbs.is_empty()) {
+        if find("HttpExchange").is_some() {
             return None;
         }
-        Role::Contract
+        if methods.iter().any(|m| !m.verbs.is_empty()) {
+            Role::Contract
+        } else if has_supers {
+            Role::ContractBridge
+        } else {
+            return None;
+        }
     } else {
         let is_abstract = decl
             .syntax()
@@ -859,20 +867,41 @@ impl<'a, 's> RouteShapeIndex<'a, 's> {
         self.by_name.get(link.name.as_str())?.first().copied()
     }
 
+    fn direct_contracts(
+        &self,
+        shape: &ResolvedShape<'s>,
+        allow_fallback: bool,
+    ) -> Vec<&'a ResolvedShape<'s>> {
+        let resolved = shape
+            .supers
+            .iter()
+            .filter_map(|(id, _)| self.by_class.get(id).copied());
+        let fallback = shape
+            .shape
+            .contract_links()
+            .filter_map(|link| allow_fallback.then(|| self.fallback(shape, link)).flatten());
+        resolved
+            .chain(fallback)
+            .filter(|candidate| {
+                matches!(candidate.shape.role, Role::Contract | Role::ContractBridge)
+            })
+            .collect()
+    }
+
     fn contracts(&self, shape: &ResolvedShape<'s>) -> Vec<&'a ResolvedShape<'s>> {
         let mut contracts = Vec::new();
         let mut seen = FxHashSet::default();
-        for candidate in shape
-            .supers
-            .iter()
-            .filter_map(|(id, _)| self.by_class.get(id).copied())
-            .chain(
-                shape
-                    .shape
-                    .contract_links()
-                    .filter_map(|link| self.fallback(shape, link)),
-            )
-        {
+        // Traverse the resolved interface graph breadth-first. Keep the old
+        // unique-source incomplete fallback for a direct mapped contract,
+        // but never chase unresolved links through intermediate interfaces.
+        let mut queue: std::collections::VecDeque<_> = self.direct_contracts(shape, false).into();
+        while let Some(candidate) = queue.pop_front() {
+            if seen.insert(candidate.key()) {
+                contracts.push(candidate);
+                queue.extend(self.direct_contracts(candidate, false));
+            }
+        }
+        for candidate in self.direct_contracts(shape, true) {
             if candidate.shape.role == Role::Contract && seen.insert(candidate.key()) {
                 contracts.push(candidate);
             }
@@ -926,12 +955,44 @@ fn contract_endpoints(
         let Role::Feign { service, base } = &shape.role else {
             continue;
         };
-        for contract in index.contracts(record) {
-            let contract_prefixes = contract
-                .shape
-                .prefixes
-                .clone()
-                .unwrap_or_else(|| vec![String::new()]);
+        let contracts = index.contracts(record);
+        let direct: FxHashSet<_> = index
+            .direct_contracts(record, true)
+            .into_iter()
+            .map(ResolvedShape::key)
+            .collect();
+        let method_ids = std::cell::OnceCell::<FxHashMap<_, _>>::new();
+        let id = |owner: &ResolvedShape<'_>, method: &MethodShape| {
+            method_ids
+                .get_or_init(|| {
+                    std::iter::once(record)
+                        .chain(contracts.iter().copied())
+                        .map(|item| (item.key(), route_method_ids(db, item)))
+                        .collect()
+                })
+                .get(&owner.key())?
+                .get(&method.full_range)
+                .copied()
+        };
+        for contract in &contracts {
+            if contract.shape.role != Role::Contract {
+                continue;
+            }
+            let Some(contract_prefixes) = nearest_contract_prefix(db, &contracts, contract) else {
+                continue;
+            };
+            // The Spring Feign contract parser rejects inherited type-level
+            // RequestMapping; do not invent a new transitive endpoint from
+            // such a client. Retain existing direct-contract behavior.
+            if !direct.contains(&contract.key())
+                && contracts.iter().any(|owner| {
+                    owner.shape.prefixes.is_some()
+                        && (owner.key() == contract.key()
+                            || contract_descends_from(db, owner, contract))
+                })
+            {
+                continue;
+            }
             let prefixes: Vec<String> = shape
                 .prefixes
                 .clone()
@@ -946,8 +1007,41 @@ fn contract_endpoints(
                 .shape
                 .methods
                 .iter()
-                .filter(|m| !m.verbs.is_empty())
+                .filter(|m| !m.verbs.is_empty() && !m.private_method && !m.static_method)
             {
+                let shadowed = std::iter::once(record)
+                    .chain(contracts.iter().copied())
+                    .filter(|other| other.key() != contract.key())
+                    .any(|other| {
+                        other
+                            .shape
+                            .methods
+                            .iter()
+                            .filter(|m| {
+                                !m.private_method && !m.static_method && same_arity_method(cm, m)
+                            })
+                            .any(|m| {
+                                if contract_descends_from(db, contract, other) {
+                                    return false;
+                                }
+                                let Some(root) = record.class else {
+                                    return !direct.contains(&contract.key());
+                                };
+                                let Some(own) = id(contract, cm) else {
+                                    return !direct.contains(&contract.key());
+                                };
+                                let Some(competing) = id(other, m) else {
+                                    return !direct.contains(&contract.key());
+                                };
+                                // A closer redeclaration (even without a mapping) or
+                                // unrelated competing signature can hide this Feign
+                                // method. Do not guess reflection enumeration order.
+                                route_overrides(db, root, competing).contains(&own)
+                            })
+                    });
+                if shadowed {
+                    continue;
+                }
                 push_endpoints(
                     out,
                     contract.file_id,
@@ -1111,6 +1205,50 @@ fn route_overrides(
         .collect()
 }
 
+/// Declaration ancestry is checked only when two actual interface shapes
+/// compete for a route or type-level prefix.
+fn contract_descends_from(
+    db: &dyn Db,
+    child: &ResolvedShape<'_>,
+    ancestor: &ResolvedShape<'_>,
+) -> bool {
+    child
+        .class
+        .zip(ancestor.class)
+        .is_some_and(|(child, ancestor)| {
+            child != ancestor && hir::all_supers(db, child).contains(&ancestor)
+        })
+}
+
+/// A nearer interface-level prefix overrides the method owner's prefix.
+/// Incomparable conflicting prefixes have no reliable static winner.
+fn nearest_contract_prefix(
+    db: &dyn Db,
+    contracts: &[&ResolvedShape<'_>],
+    owner: &ResolvedShape<'_>,
+) -> Option<Vec<String>> {
+    let candidates: Vec<_> = contracts
+        .iter()
+        .copied()
+        .filter(|candidate| {
+            candidate.shape.prefixes.is_some()
+                && (candidate.key() == owner.key() || contract_descends_from(db, candidate, owner))
+        })
+        .collect();
+    let mut nearest = candidates.iter().copied().filter(|candidate| {
+        !candidates
+            .iter()
+            .any(|other| contract_descends_from(db, other, candidate))
+    });
+    let Some(first) = nearest.next() else {
+        return Some(vec![String::new()]);
+    };
+    let prefixes = first.shape.prefixes.as_ref()?;
+    nearest
+        .all(|candidate| candidate.shape.prefixes.as_ref() == Some(prefixes))
+        .then(|| prefixes.clone())
+}
+
 fn same_arity_method(a: &MethodShape, b: &MethodShape) -> bool {
     a.name == b.name && a.params == b.params
 }
@@ -1128,11 +1266,17 @@ fn inherited_endpoints<'a, 's>(
     let prefix = chain
         .iter()
         .find_map(|record| record.shape.prefixes.clone());
+    let mut seen_contracts = FxHashSet::default();
     let implemented: Vec<_> = chain
         .iter()
         .flat_map(|record| index.contracts(record))
+        .filter(|record| seen_contracts.insert(record.key()))
         .collect();
-    if chain.len() == 1 && implemented.is_empty() {
+    if chain.len() == 1
+        && !implemented
+            .iter()
+            .any(|contract| contract.shape.role == Role::Contract)
+    {
         return;
     }
     // Ordinary inheritance with no potentially overriding declaration needs
@@ -1168,6 +1312,7 @@ fn inherited_endpoints<'a, 's>(
                     record.shape.methods.iter().any(|candidate| {
                         !candidate.private_method
                             && method.static_method == candidate.static_method
+                            && (record.shape.is_class() || !candidate.verbs.is_empty())
                             && same_arity_method(method, candidate)
                     })
                 });
@@ -1234,32 +1379,61 @@ fn inherited_endpoints<'a, 's>(
                     Vec::new(),
                 );
             } else {
-                for contract in &implemented {
-                    let Some(cm) = contract
-                        .shape
-                        .methods
+                let candidates: Vec<_> = implemented
+                    .iter()
+                    .filter_map(|contract| {
+                        contract
+                            .shape
+                            .methods
+                            .iter()
+                            .find(|m| matches(contract, m) && !m.verbs.is_empty())
+                            .map(|m| (*contract, m))
+                    })
+                    .collect();
+                let mut selected: Option<(&MethodShape, Vec<String>)> = None;
+                let mut conflict = false;
+                for (contract, cm) in &candidates {
+                    // The nearer mapped override wins; an unannotated
+                    // override in an interface still inherits MVC metadata.
+                    if candidates
                         .iter()
-                        .find(|m| matches(contract, m) && !m.verbs.is_empty())
-                    else {
+                        .any(|(other, _)| contract_descends_from(db, other, contract))
+                    {
                         continue;
-                    };
-                    let contract_prefixes = contract
-                        .shape
-                        .prefixes
+                    }
+                    let Some(prefixes) = prefix
                         .clone()
-                        .unwrap_or_else(|| vec![String::new()]);
-                    let prefixes = prefix.clone().unwrap_or(contract_prefixes);
-                    push_endpoints(
-                        out,
-                        current.file_id,
-                        module,
-                        Side::Server,
-                        &shape.shape.name,
-                        method,
-                        cm,
-                        &prefixes,
-                        Vec::new(),
-                    );
+                        .or_else(|| nearest_contract_prefix(db, &implemented, contract))
+                    else {
+                        conflict = true;
+                        break;
+                    };
+                    if let Some((previous, previous_prefixes)) = &selected {
+                        if previous.verbs != cm.verbs
+                            || previous.paths != cm.paths
+                            || previous_prefixes != &prefixes
+                        {
+                            conflict = true;
+                            break;
+                        }
+                    } else {
+                        selected = Some((*cm, prefixes));
+                    }
+                }
+                if !conflict {
+                    if let Some((cm, prefixes)) = selected {
+                        push_endpoints(
+                            out,
+                            current.file_id,
+                            module,
+                            Side::Server,
+                            &shape.shape.name,
+                            method,
+                            cm,
+                            &prefixes,
+                            Vec::new(),
+                        );
+                    }
                 }
             }
         }
