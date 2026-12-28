@@ -780,7 +780,11 @@ struct RouteShapeIndex<'a, 's> {
 }
 
 impl<'a, 's> RouteShapeIndex<'a, 's> {
-    fn new(db: &dyn Db, shapes: &'a [ResolvedShape<'s>]) -> Self {
+    fn new(
+        db: &dyn Db,
+        shapes: &'a [ResolvedShape<'s>],
+        workspace_files: &[(FileId, SourceFile)],
+    ) -> Self {
         let mut by_class = FxHashMap::default();
         let mut by_name: FxHashMap<&'s str, Vec<&'a ResolvedShape<'s>>> = FxHashMap::default();
         for shape in shapes {
@@ -795,7 +799,9 @@ impl<'a, 's> RouteShapeIndex<'a, 's> {
         // Only unresolved, unqualified links with one possible shape need
         // the old incomplete-model heuristic. Also count declarations that
         // were not route shapes, so an unrelated ordinary same-named class
-        // or interface cannot silently turn into a route contract.
+        // or interface cannot silently turn into a route contract. Only use
+        // the already scope-filtered files: a different daemon window must
+        // not affect this window's incomplete-model fallback.
         let mut fallback_counts = FxHashMap::<&'s str, usize>::default();
         for shape in shapes {
             for link in shape.shape.supers() {
@@ -810,7 +816,7 @@ impl<'a, 's> RouteShapeIndex<'a, 's> {
             }
         }
         if !fallback_counts.is_empty() {
-            for (_, file) in workspace(db).files(db).workspace_files() {
+            for &(_, file) in workspace_files {
                 db.unwind_if_revision_cancelled();
                 for class in &hir::item_tree(db, file).classes {
                     if let Some(count) = fallback_counts.get_mut(class.name.as_str()) {
@@ -880,7 +886,12 @@ impl<'a, 's> RouteShapeIndex<'a, 's> {
     }
 }
 
-fn contract_endpoints(db: &dyn Db, shapes: &[FileShapes], out: &mut Vec<Endpoint>) {
+fn contract_endpoints(
+    db: &dyn Db,
+    shapes: &[FileShapes],
+    workspace_files: &[(FileId, SourceFile)],
+    out: &mut Vec<Endpoint>,
+) {
     // Keep normal controllers and unrelated inheritance entirely on the
     // old syntax-only path. Simple names are only a conservative candidate
     // prefilter; every actual link below resolves Java class identity.
@@ -899,7 +910,7 @@ fn contract_endpoints(db: &dyn Db, shapes: &[FileShapes], out: &mut Vec<Endpoint
         return;
     }
     let resolved = resolve_route_shapes(db, shapes, &candidate_names);
-    let index = RouteShapeIndex::new(db, &resolved);
+    let index = RouteShapeIndex::new(db, &resolved, workspace_files);
     // Feign 客户端：契约里的每个映射方法都是一个客户端端点，位置在契约的方法声明上
     for record in &resolved {
         let shape = record.shape;
@@ -1306,7 +1317,7 @@ fn combine_endpoints(db: &dyn Db, scope: WindowScope) -> Vec<Endpoint> {
     let related = related_to_routes(db, workspace(db));
     if !related.is_empty() {
         let mut shapes = Vec::new();
-        for (file_id, file) in workspace_files {
+        for &(file_id, file) in &workspace_files {
             db.unwind_if_revision_cancelled();
             if !related.contains(&file) {
                 continue;
@@ -1316,7 +1327,7 @@ fn combine_endpoints(db: &dyn Db, scope: WindowScope) -> Vec<Endpoint> {
                 shapes.push((file_id, file_module(db, file_id), file_shapes));
             }
         }
-        contract_endpoints(db, &shapes, &mut res);
+        contract_endpoints(db, &shapes, &workspace_files, &mut res);
     }
     res
 }
