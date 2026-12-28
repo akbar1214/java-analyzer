@@ -1767,6 +1767,169 @@ fn assist_add_package_declaration_after_a_byte_order_mark() {
     assert_eq!(text, "\u{feff}package com.example;\n\n\n");
 }
 
+fn add_package_actions(fx: &Fixture, window: crate::WindowScope) -> Vec<crate::assists::Assist> {
+    let (_, file_id, offset) = fx.position();
+    crate::assists::assists(
+        &fx.db,
+        crate::FileRange {
+            file_id,
+            range: TextRange::empty(offset),
+        },
+        window,
+    )
+}
+
+#[test]
+fn assist_add_package_updates_unnamed_package_clients_and_keeps_header() {
+    let mut fx = fixture(
+        r#"
+//- /app/src/main/java/newpkg/Moved.java
+// License header
+$0public class Moved { public static int n() { return 7; } }
+//- /app/src/main/java/Run.java
+class Run { int n() { return Moved.n(); } }
+"#,
+    );
+    assign_source_roots(
+        &mut fx,
+        &[("/app/src/main/java", base_db::SourceRootKind::Main)],
+    );
+    let actions = add_package_actions(&fx, crate::WindowScope::All);
+    let fix = actions.iter().find(|a| a.id == "add_package").unwrap();
+    assert!(fix.change.file_renames.is_empty());
+    assert!(fix.change.file_creates.is_empty());
+    let edited = apply_change(&fx, &fix.change);
+    let get = |name: &str| {
+        edited
+            .iter()
+            .find(|(path, _)| path.ends_with(name))
+            .map(|(_, text)| text.as_str())
+            .unwrap_or_else(|| panic!("{name} missing from edits: {edited:?}"))
+    };
+    assert!(get("Moved.java").starts_with("// License header\npackage newpkg;"));
+    assert!(get("Run.java").contains("import newpkg.Moved;"));
+}
+
+#[test]
+fn assist_add_package_preserves_bom_and_same_file_dependencies() {
+    let mut fx = fixture(
+        "//- /app/src/main/java/newpkg/Moved.java\n\u{feff}// Header\n$0public class Moved { Helper h = new Helper(); }\nclass Helper {}\n",
+    );
+    assign_source_roots(
+        &mut fx,
+        &[("/app/src/main/java", base_db::SourceRootKind::Main)],
+    );
+    let edited = assist(&fx, "add_package").expect("both types move together");
+    assert!(
+        edited.starts_with("\u{feff}// Header\npackage newpkg;"),
+        "{edited:?}"
+    );
+    assert!(edited.contains("class Helper {}"), "{edited}");
+    assert!(!edited.contains("import Helper"), "{edited}");
+}
+
+#[test]
+fn assist_add_package_refuses_public_unnamed_package_dependencies() {
+    for moved in [
+        "public class Moved { Helper h = new Helper(); }",
+        "public class Moved { int n() { return Helper.value(); } }",
+        "public class Moved extends Helper {}",
+        "public class Moved { java.util.function.Supplier<Helper> h = Helper::new; }",
+        "public class Moved { int n() { return Helper.VALUE; } }",
+    ] {
+        let mut fx = fixture(&format!(
+            "//- /app/src/main/java/newpkg/Moved.java\n$0{moved}\n             //- /app/src/main/java/Helper.java\npublic class Helper {{ public static int value() {{ return 7; }} public static final int VALUE = 7; }}\n"
+        ));
+        assign_source_roots(
+            &mut fx,
+            &[("/app/src/main/java", base_db::SourceRootKind::Main)],
+        );
+        let actions = add_package_actions(&fx, crate::WindowScope::All);
+        assert!(
+            !actions.iter().any(|a| a.id == "add_package"),
+            "{moved}: {actions:?}"
+        );
+    }
+}
+
+#[test]
+fn assist_add_package_refuses_package_private_clients_and_destination_collisions() {
+    for (moved, other) in [
+        (
+            "class Moved {}",
+            "//- /app/src/main/java/User.java\nclass User { Moved value; }",
+        ),
+        (
+            "public class Moved {}",
+            "//- /app/src/main/java/newpkg/Other.java\npackage newpkg; class Moved {}",
+        ),
+    ] {
+        let mut fx = fixture(&format!(
+            "//- /app/src/main/java/newpkg/Moved.java\n$0{moved}\n{other}\n"
+        ));
+        assign_source_roots(
+            &mut fx,
+            &[("/app/src/main/java", base_db::SourceRootKind::Main)],
+        );
+        let actions = add_package_actions(&fx, crate::WindowScope::All);
+        assert!(
+            !actions.iter().any(|a| a.id == "add_package"),
+            "{other}: {actions:?}"
+        );
+    }
+}
+
+#[test]
+fn assist_add_package_refuses_compact_source_files() {
+    let mut fx = fixture(
+        r#"
+//- /app/src/main/java/newpkg/Main.java
+$0void main() {}
+"#,
+    );
+    assign_source_roots(
+        &mut fx,
+        &[("/app/src/main/java", base_db::SourceRootKind::Main)],
+    );
+    let actions = add_package_actions(&fx, crate::WindowScope::All);
+    assert!(
+        !actions.iter().any(|a| a.id == "add_package"),
+        "{actions:?}"
+    );
+}
+
+#[test]
+fn assist_add_package_refuses_edits_outside_request_window() {
+    use base_db::{ScopeContents, WindowFiles, WindowProject};
+    use std::sync::Arc;
+    let mut fx = fixture(
+        r#"
+//- /app/src/main/java/newpkg/Moved.java
+$0public class Moved {}
+//- /app/src/main/java/User.java
+class User { Moved value; }
+"#,
+    );
+    assign_source_roots(
+        &mut fx,
+        &[("/app/src/main/java", base_db::SourceRootKind::Main)],
+    );
+    let (_, file_id, _) = fx.position();
+    let scope = ScopeContents::builder(
+        Arc::new(WindowProject::default()),
+        Arc::new(WindowFiles {
+            open: [file_id].into_iter().collect(),
+            ..WindowFiles::default()
+        }),
+    )
+    .new(&fx.db);
+    let actions = add_package_actions(&fx, crate::WindowScope::Window(scope));
+    assert!(
+        !actions.iter().any(|a| a.id == "add_package"),
+        "{actions:?}"
+    );
+}
+
 #[test]
 fn rename_local_variable() {
     let fx = fixture("class Main {\n    int f() {\n        int co$0unt = 1;\n        count++;\n        return count;\n    }\n}\n");
