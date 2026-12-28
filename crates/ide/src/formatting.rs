@@ -2,7 +2,7 @@
 //! 设置了花括号风格时，把 `{` 挪到上一行末尾或单独放一行。
 //!
 //! 超过右边界（[`FormatOptions::max_line_length`]）的代码行会被断开，见 [`wrap`]；写在同一行上的
-//! 声明和语句按 IDEA 的默认风格拆开，见 [`split`]。已有的换行不会被合并。空格的规则见
+//! 声明和语句按 IDEA 的默认风格拆开，见 [`split`]。默认已有的换行不会被合并（显式设置 keep_line_breaks 为 false 时见 join）。空格的规则见
 //! [`spacing`]；缩进的规则：
 //! - `{` 里的内容比它所属的声明 / 语句的起始行多缩进一级，`}` 与起始行对齐
 //!   （形参表或条件折了行，`{` 落在续行上也一样）；
@@ -14,6 +14,7 @@
 //!
 //! 可调的部分见 [`FormatOptions`]，可以由 `.editorconfig` 设置（[`FormatOptions::with_editorconfig`]）。
 
+mod join;
 mod split;
 mod wrap;
 
@@ -191,6 +192,11 @@ pub struct FormatOptions {
     pub insert_final_newline: bool,
     /// 右边界（列数）：更长的代码行会被断开；`None`（默认，`.editorconfig` 没设置 `max_line_length` 时）不折行
     pub max_line_length: Option<usize>,
+    /// Preserve existing breaks unless explicitly disabled.
+    pub keep_line_breaks: bool,
+    /// Conservative gates for explicit list wrapping/newline preferences.
+    pub join_call_parameters: bool,
+    pub join_method_parameters: bool,
     /// 二元运算符处断行时，运算符放在下一行的开头（否则留在上一行末尾）
     pub binary_operation_sign_on_next_line: bool,
 }
@@ -213,6 +219,9 @@ impl Default for FormatOptions {
             trim_trailing_whitespace: true,
             insert_final_newline: false,
             max_line_length: None,
+            keep_line_breaks: true,
+            join_call_parameters: true,
+            join_method_parameters: true,
             binary_operation_sign_on_next_line: false,
         }
     }
@@ -302,6 +311,28 @@ impl FormatOptions {
             }
             None => {}
         }
+        if let Some(value) = config.parse::<bool>("ij_java_keep_line_breaks") {
+            options.keep_line_breaks = value;
+        }
+        // We do not implement IDEA's complete list-wrap settings. In
+        // particular, an explicit forced-wrap or paren-newline setting
+        // must take precedence over the opt-in joining pass.
+        let allows_join = |prefix: &str| {
+            config
+                .get(&format!("ij_java_{prefix}_wrap"))
+                .is_none_or(|value| {
+                    matches!(
+                        value.to_ascii_lowercase().as_str(),
+                        "off" | "normal" | "unset"
+                    )
+                })
+                && config.parse::<bool>(&format!("ij_java_{prefix}_new_line_after_left_paren"))
+                    != Some(true)
+                && config.parse::<bool>(&format!("ij_java_{prefix}_right_paren_on_new_line"))
+                    != Some(true)
+        };
+        options.join_call_parameters &= allows_join("call_parameters");
+        options.join_method_parameters &= allows_join("method_parameters");
         if let Some(value) = config.parse::<bool>("ij_java_binary_operation_sign_on_next_line") {
             options.binary_operation_sign_on_next_line = value;
         }
@@ -507,6 +538,51 @@ fn flush_blank_run(run: &mut Vec<BlankLine>, target: usize, edits: &mut Vec<Text
 }
 
 pub(crate) fn format(
+    parse: &Parse<ast::CompilationUnit>,
+    text: &str,
+    range: Option<TextRange>,
+    options: &FormatOptions,
+) -> Vec<TextEdit> {
+    let edits = format_preserving_breaks(parse, text, range, options);
+    let Some(max) = options.max_line_length else {
+        return edits;
+    };
+    if options.keep_line_breaks || range.is_some() || !parse.errors().is_empty() {
+        return edits;
+    }
+    let mut current = wrap::apply(text, edits.clone());
+    for _ in 0..wrap::MAX_ROUNDS {
+        let parsed = ast::CompilationUnit::parse(&current);
+        if !parsed.errors().is_empty() {
+            return edits;
+        }
+        let root = parsed.syntax_node();
+        let joins = join::list_joins(&current, &root, options, max);
+        if joins.is_empty() {
+            return wrap::whitespace_diff(text, &current).unwrap_or(edits);
+        }
+        let joined = wrap::apply(&current, joins);
+        let parsed_joined = ast::CompilationUnit::parse(&joined);
+        let next = wrap::apply(
+            &joined,
+            format_preserving_breaks(&parsed_joined, &joined, None, options),
+        );
+        let parsed_next = ast::CompilationUnit::parse(&next);
+        if !parsed_next.errors().is_empty() || !join::same_tokens(&root, &parsed_next.syntax_node())
+        {
+            return edits;
+        }
+        if next == current {
+            return wrap::whitespace_diff(text, &current).unwrap_or(edits);
+        }
+        current = next;
+    }
+    // Existing wrapping and brace styles take precedence if the combined
+    // passes cannot reach a fixed point.
+    edits
+}
+
+fn format_preserving_breaks(
     parse: &Parse<ast::CompilationUnit>,
     text: &str,
     range: Option<TextRange>,
