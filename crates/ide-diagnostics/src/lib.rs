@@ -14564,6 +14564,67 @@ class Main extends Base {
     }
 
     #[test]
+    fn constructor_arguments_inherited_and_anonymous_inner_classes() {
+        let source = r#"
+class Parent {
+    Parent(Object x) {}
+    class Inherited {}
+    static class Nested {}
+}
+
+class Child extends Parent {
+    class Own {}
+    Child() { super(new Inherited()); }
+    Child(int x) { super(new Parent.Inherited()); }
+    Child(long x) { super(new Inherited() {}); }
+    Child(double x) { super(new Own() {}); }
+    Child(Child other) { super(other.new Own() {}); }
+    Child(Parent other) { super(other.new Inherited() {}); }
+    Child(boolean x) { super(new Nested()); }
+}
+
+class Outer extends Parent {
+    Outer() { super(null); }
+    class Current extends Parent {
+        Current() { super(new Inherited()); }
+        Current(int x) { super(Outer.this.new Inherited()); }
+    }
+    class Different {
+        Different() { this(new Inherited()); }
+        Different(Object o) {}
+    }
+    class DifferentAnonymous extends Parent {
+        DifferentAnonymous() { super(Outer.this.new Inherited() {}); }
+    }
+}
+
+class SeparateOuter {
+    class Other {}
+    class Current extends Parent {
+        Current() { super(new Other() {}); }
+    }
+}
+"#;
+        let diags = check_fixture(test_fixture::fixture_with_level(source, 21));
+        let found: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::ConstructorPrologue)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            found,
+            [
+                "Inherited",
+                "Parent.Inherited",
+                "Inherited",
+                "Own",
+                "Inherited"
+            ],
+            "{diags:?}"
+        );
+    }
+
+    #[test]
     fn constructor_prologue_incomplete_inner_creation() {
         let diags = check(
             r#"
