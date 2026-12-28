@@ -2449,6 +2449,129 @@ interface Unique { String value(); }
         assert!(super::endpoints(&host.db, base_db::WindowScope::All).is_empty());
     }
 
+    #[test]
+    fn inherited_routes_match_same_arity_overloads_by_java_signature() {
+        let fx = test_fixture::fixture(
+            r#"
+//- /p/Api.java
+package p;
+interface Api<T> {
+    @GetMapping("/sig/int") String find(int n);
+    @GetMapping("/sig/ref") String find(Arg a);
+    @GetMapping("/sig/generic") String generic(T t);
+    @GetMapping("/sig/fixed") String generic(int n);
+    @GetMapping("/sig/varargs") String many(Arg... values);
+    @GetMapping("/sig/array-int") String many(int[] values);
+}
+class Arg {}
+//- /p/Controller.java
+package p;
+@RestController class Controller implements Api<Arg> {
+    public String find(int n) { return ""; }
+    public String find(Arg a) { return ""; }
+    public String find(long n) { return ""; }
+    public String generic(Arg t) { return ""; }
+    public String generic(int n) { return ""; }
+    public String many(Arg[] values) { return ""; }
+    public String many(int[] values) { return ""; }
+}
+//- /p/Base.java
+package p;
+abstract class Base<T> {
+    @GetMapping("/base-int") public String get(int n) { return ""; }
+    @GetMapping("/base-ref") public String get(Arg a) { return ""; }
+    @GetMapping("/base-generic") public String generic(T t) { return ""; }
+    @GetMapping("/base-fixed") public String generic(int n) { return ""; }
+}
+//- /p/Child.java
+package p;
+@RestController @RequestMapping("/sig/child") class Child extends Base<Arg> {
+    @Override @PostMapping("/own-int") public String get(int n) { return ""; }
+    @Override public String generic(Arg t) { return ""; }
+    public String get(long n) { return ""; }
+}
+//- /p/InheritedApi.java
+package p;
+interface InheritedApi<T> { @GetMapping("/sig/add-interface") String inherited(T value); }
+//- /p/OtherBase.java
+package p;
+abstract class OtherBase<T> { public String inherited(T value) { return ""; } }
+//- /p/OtherChild.java
+package p;
+@RestController class OtherChild extends OtherBase<Arg> implements InheritedApi<Arg> {}
+"#,
+        );
+        let all = super::workspace_endpoints(&fx.db);
+        let actual: Vec<_> = all
+            .iter()
+            .filter(|e| !e.is_client() && e.path.starts_with("/sig/"))
+            .collect();
+        let expected = [
+            ("GET /sig/int", "/p/Controller.java", "find(int"),
+            ("GET /sig/ref", "/p/Controller.java", "find(Arg"),
+            ("GET /sig/generic", "/p/Controller.java", "generic(Arg"),
+            ("GET /sig/fixed", "/p/Controller.java", "generic(int"),
+            ("GET /sig/varargs", "/p/Controller.java", "many(Arg"),
+            ("GET /sig/array-int", "/p/Controller.java", "many(int"),
+            ("POST /sig/child/own-int", "/p/Child.java", "get(int"),
+            ("GET /sig/child/base-ref", "/p/Base.java", "get(Arg"),
+            (
+                "GET /sig/child/base-generic",
+                "/p/Child.java",
+                "generic(Arg",
+            ),
+            ("GET /sig/child/base-fixed", "/p/Base.java", "generic(int"),
+            ("GET /sig/add-interface", "/p/OtherBase.java", "inherited(T"),
+        ];
+        for (route, file, marker) in expected {
+            let at = at(&fx, file, marker);
+            assert!(
+                actual.iter().any(|e| e.route() == route
+                    && e.file_id == at.file_id
+                    && e.focus_range.start() == at.offset),
+                "missing {route} {file} {marker}: {actual:?}"
+            );
+        }
+        assert_eq!(actual.len(), expected.len(), "{actual:?}");
+    }
+
+    #[test]
+    fn unresolved_and_unrelated_same_arity_methods_do_not_inherit_routes() {
+        let fx = test_fixture::fixture(
+            r#"
+//- /a/Arg.java
+package a; public class Arg {}
+//- /b/Arg.java
+package b; public class Arg {}
+//- /p/Api.java
+package p;
+interface Api {
+    @GetMapping("/sig/correct") String find(a.Arg a);
+    @GetMapping("/sig/unknown-a") String find(Missing a);
+}
+//- /p/Controller.java
+package p;
+@RestController abstract class Controller implements Api {
+    public String find(b.Arg a) { return ""; }
+    public String find(Unknown a) { return ""; }
+}
+//- /p/Child.java
+package p;
+@RestController class Child extends Controller {
+    public String find(a.Arg a) { return ""; }
+}
+"#,
+        );
+        let all = super::workspace_endpoints(&fx.db);
+        let actual: Vec<_> = all
+            .iter()
+            .filter(|e| !e.is_client() && e.path.starts_with("/sig/"))
+            .collect();
+        assert_eq!(actual.len(), 1, "{actual:?}");
+        assert_eq!(actual[0].route(), "GET /sig/correct");
+        assert_eq!(actual[0].file_id, fx.file_by_path("/p/Child.java").file_id);
+    }
+
     /// #182：抽象基类上的处理方法，用具体子类的类级前缀，端点在基类的方法声明上。
     /// 基类自己的那条仍然保留。
     #[test]
