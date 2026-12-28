@@ -1048,6 +1048,63 @@ impl Analysis<'_> {
         self.set(var, nullness);
     }
 
+    /// Resolved field write targets only; a local with the same spelling and an
+    /// array element are not writes to the field's declared reference itself.
+    fn field_write_target(&self, expr: &SyntaxNode) -> Option<FieldId> {
+        let expr = strip_parens(expr.clone());
+        if !matches!(
+            expr.kind(),
+            SyntaxKind::NAME_EXPR | SyntaxKind::FIELD_ACCESS
+        ) {
+            return None;
+        }
+        let name = expr
+            .children()
+            .filter(|c| c.kind() == SyntaxKind::NAME_REF)
+            .last()?;
+        match self.result.resolution(name.text_range())? {
+            Resolution::Field(field) => Some(*field),
+            _ => None,
+        }
+    }
+
+    /// An explicit non-null field declaration constrains its initializer and
+    /// later simple assignments. This is a write check, not a new receiver
+    /// alias/field flow fact. Keep array declarations out for now: annotations
+    /// on mixed declarator dimensions are not modeled precisely enough.
+    fn check_field_write(&mut self, field: FieldId, value: &SyntaxNode) {
+        if self.state.is_none()
+            || !self
+                .ctx
+                .field_flags(field)
+                .is_some_and(|flags| flags.null_annotation() == NullAnnotation::NotNull)
+            || !matches!(
+                hir::field_ty(self.ctx.db, field),
+                Ty::Class(..) | Ty::TypeParam(_)
+            )
+            || !matches!(
+                self.nullness_of(value),
+                Some(Nullness::Null | Nullness::MaybeNull)
+            )
+        {
+            return;
+        }
+        let name = self.var_name(Var::Field(field));
+        self.check_not_null(
+            value,
+            base_db::tr!(
+                "字段 `{name}` 标注了 @NotNull，却被赋予 null",
+                "Assigning `null` to field `{name}` annotated @NotNull"
+            ),
+            |value| {
+                base_db::tr!(
+                    "`{value}` 可能是 null，但字段 `{name}` 标注了 @NotNull",
+                    "`{value}` may be null but field `{name}` is annotated @NotNull"
+                )
+            },
+        );
+    }
+
     /// 目标标了 `@NotNull` 的方法调用（包括继承来的和 `@NullMarked` 一类默认的）或字段引用。
     fn annotated_not_null(&self, expr: &SyntaxNode) -> bool {
         let expr = strip_parens(expr.clone());
@@ -1680,6 +1737,11 @@ impl Analysis<'_> {
                     None => {
                         self.node(lhs);
                         self.node(rhs);
+                        if operator(node) == Some(SyntaxKind::EQ) {
+                            if let Some(field) = self.field_write_target(lhs) {
+                                self.check_field_write(field, rhs);
+                            }
+                        }
                     }
                 }
             }
@@ -2025,6 +2087,13 @@ fn analyze(
         }
     }
     analysis.children(node);
+    if let BodyId::Field(field) = body {
+        if let Some(initializer) =
+            ast::VariableDeclarator::cast(node.clone()).and_then(|decl| decl.initializer())
+        {
+            analysis.check_field_write(field, initializer.syntax());
+        }
+    }
     analysis.out
 }
 

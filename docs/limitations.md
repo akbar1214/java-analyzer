@@ -37,9 +37,11 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   bodies are skipped, an inner-class instantiation that implicitly captures `this` is not
   reported, and `Outer.this` is accepted as an already constructed enclosing instance.
 - **Nullness** tracks locals, parameters and `@Nullable` fields of `this` within a method; other
-  fields and `@Nullable` calls use a heuristic. Scope defaults are not inherited by overrides,
-  cover only parameters and return values. For library classes, the checker reads defaults from
-  the class and its enclosing classes, plus `package-info.class` and `module-info.class` in the
+  fields and `@Nullable` calls use a heuristic. Explicitly non-null non-array reference fields
+  are checked on initialization and resolved simple assignment; array field/element write contracts,
+  receiver aliasing and scope-default field writes are not modeled. Scope defaults are not inherited
+  by overrides and cover only parameters and return values. For library classes, the checker reads
+  defaults from the class and its enclosing classes, plus `package-info.class` and `module-info.class` in the
   same container. A try-with-resources resource is checked against `AutoCloseable` only when its
   type is a fully resolved class; primitives, arrays, type variables and unresolved hierarchies
   are not reported.
