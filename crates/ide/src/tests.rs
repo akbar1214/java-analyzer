@@ -1829,6 +1829,34 @@ fn assist_add_package_preserves_bom_and_same_file_dependencies() {
 }
 
 #[test]
+fn assist_add_package_keeps_declaration_documentation_attached() {
+    for docs in ["/** Class documentation. */", "/// Class documentation."] {
+        let mut fx = fixture(&format!(
+            "//- /app/src/main/java/newpkg/Moved.java
+// License header
+$0{docs}
+public class Moved {{}}
+"
+        ));
+        assign_source_roots(
+            &mut fx,
+            &[("/app/src/main/java", base_db::SourceRootKind::Main)],
+        );
+        let edited = assist(&fx, "add_package").unwrap();
+        assert!(
+            edited.contains(&format!(
+                "// License header
+package newpkg;
+
+{docs}
+public class"
+            )),
+            "{edited:?}"
+        );
+    }
+}
+
+#[test]
 fn assist_add_package_refuses_public_unnamed_package_dependencies() {
     for moved in [
         "public class Moved { Helper h = new Helper(); }",
@@ -1838,7 +1866,7 @@ fn assist_add_package_refuses_public_unnamed_package_dependencies() {
         "public class Moved { int n() { return Helper.VALUE; } }",
     ] {
         let mut fx = fixture(&format!(
-            "//- /app/src/main/java/newpkg/Moved.java\n$0{moved}\n             //- /app/src/main/java/Helper.java\npublic class Helper {{ public static int value() {{ return 7; }} public static final int VALUE = 7; }}\n"
+            "//- /app/src/main/java/newpkg/Moved.java\n$0{moved}\n//- /app/src/main/java/Helper.java\npublic class Helper {{ public static int value() {{ return 7; }} public static final int VALUE = 7; }}\n"
         ));
         assign_source_roots(
             &mut fx,
