@@ -11297,7 +11297,11 @@ struct RecordComponent {
 }
 
 /// 形参的完整类型：写明的类型加上 `[]` 和 `...` 的维度。
-fn resolved_param_ty(sema: &Semantics<'_>, file: SourceFile, param: &ast::Param) -> Option<Ty> {
+pub(crate) fn resolved_param_ty(
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    param: &ast::Param,
+) -> Option<Ty> {
     let mut ty = sema.resolve_type(file, &param.ty()?);
     let dims = param.extra_dims() + usize::from(param.is_varargs());
     for _ in 0..dims {

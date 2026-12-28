@@ -251,9 +251,9 @@ fn varargs_declaration_suppressed(view: &View<'_>, owner: &SyntaxNode) -> bool {
     unchecked_context_suppressed(view.db, &view.sema, view.file, owner, true)
 }
 
-/// Explicit method and constructor parameter lists, including abstract methods
-/// and explicit canonical record constructors. Record headers / implicit or
-/// compact constructors and lambda parameters are not handled here.
+/// Explicit method and constructor parameter lists, including abstract methods,
+/// and record components for implicit or compact canonical constructors.
+/// Lambda parameters are not handled here.
 pub(crate) fn varargs_declaration_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     // An ellipsis may also be written using Java Unicode escapes.
     if !view.text().contains("...") && !view.text().contains("\\u") {
@@ -261,6 +261,10 @@ pub(crate) fn varargs_declaration_diagnostics(view: &View<'_>, out: &mut Vec<Dia
     }
     for node in view.nodes() {
         let params = match node.kind() {
+            SyntaxKind::RECORD_DECL => {
+                record_varargs_declaration_diagnostic(view, &node, out);
+                continue;
+            }
             SyntaxKind::METHOD_DECL => {
                 ast::MethodDecl::cast(node.clone()).and_then(|method| method.param_list())
             }
@@ -284,14 +288,119 @@ pub(crate) fn varargs_declaration_diagnostics(view: &View<'_>, out: &mut Vec<Dia
         {
             continue;
         }
-        let display = resolved.display(view.db);
-        out.push(warning(
-            name.syntax().text_range(),
-            base_db::tr!(
-                "不可具体化的变长参数类型 `{display}` 可能导致堆污染",
-                "Possible heap pollution from non-reifiable varargs type `{display}`"
-            ),
-        ));
+        report_varargs_declaration(view.db, &resolved, name.syntax().text_range(), out);
+    }
+}
+
+fn report_varargs_declaration(db: &dyn Db, ty: &Ty, range: TextRange, out: &mut Vec<Diagnostic>) {
+    let display = ty.display(db);
+    out.push(warning(
+        range,
+        base_db::tr!(
+            "不可具体化的变长参数类型 `{display}` 可能导致堆污染",
+            "Possible heap pollution from non-reifiable varargs type `{display}`"
+        ),
+    ));
+}
+
+/// A record whose last component is variable-arity has a corresponding
+/// canonical constructor. An explicit canonical declaration already receives
+/// the normal parameter warning; the implicit and compact forms use javac's
+/// record-keyword and constructor-name anchors instead.
+fn record_varargs_declaration_diagnostic(
+    view: &View<'_>,
+    node: &SyntaxNode,
+    out: &mut Vec<Diagnostic>,
+) {
+    if crate::language_level::language_level(view.db, view.file).is_some_and(|level| level < 16) {
+        return;
+    }
+    let Some(record) = ast::TypeDecl::cast(node.clone()) else {
+        return;
+    };
+    let (Some(name), Some(components)) = (record.name(), record.record_components()) else {
+        return;
+    };
+    let components: Vec<_> = components.params().collect();
+    let Some(last) = components.last().filter(|last| last.is_varargs()) else {
+        return;
+    };
+    let Some(ty) = last.ty() else {
+        return;
+    };
+    let resolved = view.sema.resolve_type(view.file, &ty);
+    if !non_reifiable_varargs_element(view.db, &resolved)
+        || components
+            .iter()
+            .any(|p| p.name().is_none() || p.extra_dims() != 0)
+    {
+        return;
+    }
+    let Some(body) = node.children().find(|n| n.kind() == SyntaxKind::CLASS_BODY) else {
+        return;
+    };
+
+    let mut compact = None;
+    for ctor in body.children().filter_map(ast::ConstructorDecl::cast) {
+        let Some(ctor_name) = ctor.name() else {
+            return;
+        };
+        if ctor_name.text() != name.text() {
+            return;
+        }
+        if let Some(params) = ctor.param_list() {
+            let params: Vec<_> = params.params().collect();
+            if params.len() == components.len() {
+                // A matching or uncertain signature may be an explicit
+                // canonical constructor (including a malformed declaration).
+                // Distinct, resolved erasures prove an ordinary overload.
+                let mut distinct = false;
+                for (param, component) in params.iter().zip(&components) {
+                    let Some(a) = crate::typeck::resolved_param_ty(&view.sema, view.file, param)
+                    else {
+                        return;
+                    };
+                    let Some(b) =
+                        crate::typeck::resolved_param_ty(&view.sema, view.file, component)
+                    else {
+                        return;
+                    };
+                    if a.contains_unknown() || b.contains_unknown() {
+                        return;
+                    }
+                    let a = a.erasure(view.db, view.platform);
+                    let b = b.erasure(view.db, view.platform);
+                    if a.contains_unknown() || b.contains_unknown() {
+                        return;
+                    }
+                    distinct |= !ide_db::overrides::same_ty(view.db, view.platform, &a, &b);
+                }
+                if !distinct {
+                    return;
+                }
+            }
+        } else {
+            if compact.is_some() {
+                return;
+            }
+            compact = Some((ctor.syntax().clone(), ctor_name.syntax().text_range()));
+        }
+    }
+
+    let (owner, range, allow_safe_varargs) = if let Some((ctor, range)) = compact {
+        (ctor, range, true)
+    } else {
+        let Some(keyword) = node
+            .children_with_tokens()
+            .filter_map(|element| element.into_token())
+            .find(|token| token.text() == "record")
+        else {
+            return;
+        };
+        (node.clone(), keyword.text_range(), false)
+    };
+    if !unchecked_context_suppressed(view.db, &view.sema, view.file, &owner, allow_safe_varargs) {
+        report_varargs_declaration(view.db, &resolved, range, out);
     }
 }
 

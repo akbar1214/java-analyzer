@@ -7,8 +7,10 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   every type involved is known, never through raw types, `var`, implicitly typed lambda parameters
   without a target, members inherited through a raw supertype or unsolved inference variables.
   `unchecked` warnings skip `var`, diamonds, inferred generic calls and lambda parameters.
-  Non-reifiable varargs are checked in explicit method and constructor parameter lists when the
-  element type is resolved; implicit and compact record constructors are not checked.
+  Non-reifiable varargs are checked in explicit method and constructor parameter lists and in
+  implicit or compact canonical record constructors when the element type is resolved and an
+  explicit canonical declaration can be ruled out. Ambiguous or unresolved constructor signatures
+  remain conservative.
   Generic array creation during definite expanded calls to source methods and constructors is
   warned about when the element type follows from the declared receiver and written method type
   arguments; binary callees, inferred-only element types and uncertain invocation phases remain
