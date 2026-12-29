@@ -47,7 +47,8 @@ class Main {
 "#,
     );
     let at = position_with(&fx, "Dog");
-    let info = crate::hierarchy_refactor::pull_up_info(&fx.db, at).unwrap();
+    let info =
+        crate::hierarchy_refactor::pull_up_info(&fx.db, crate::WindowScope::All, at).unwrap();
     assert_eq!(info.class_name, "Dog");
     assert_eq!(info.targets[0].id, "Animal");
     assert!(info.members.iter().any(|m| m.id == "field:tail"));
@@ -98,7 +99,8 @@ class Cat extends Animal {}
 "#,
     );
     let at = position_with(&fx, "Animal");
-    let info = crate::hierarchy_refactor::push_down_info(&fx.db, at).unwrap();
+    let info =
+        crate::hierarchy_refactor::push_down_info(&fx.db, crate::WindowScope::All, at).unwrap();
     assert_eq!(info.class_name, "Animal");
     assert_eq!(info.targets.len(), 2);
     let choice = crate::HierarchyChoice {
@@ -106,7 +108,8 @@ class Cat extends Animal {}
         make_abstract: false,
     };
     let (change, warnings) =
-        crate::hierarchy_refactor::push_down_edit(&fx.db, at, &[choice]).unwrap();
+        crate::hierarchy_refactor::push_down_edit(&fx.db, crate::WindowScope::All, at, &[choice])
+            .unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
     let files = apply(&fx, &change);
     let all = text(&files, "/Main.java");
@@ -151,7 +154,9 @@ class Zoo {
             make_abstract: false,
         },
     ];
-    let (_, warnings) = crate::hierarchy_refactor::push_down_edit(&fx.db, at, &choices).unwrap();
+    let (_, warnings) =
+        crate::hierarchy_refactor::push_down_edit(&fx.db, crate::WindowScope::All, at, &choices)
+            .unwrap();
     let text = fx.files[0].source.text(&fx.db).to_string();
     let line_of = |w: &crate::HierarchyWarning| {
         let start = usize::from(w.location.range.start());
@@ -189,7 +194,8 @@ class Cat extends Animal {}
         make_abstract: true,
     };
     let (change, warnings) =
-        crate::hierarchy_refactor::push_down_edit(&fx.db, at, &[choice]).unwrap();
+        crate::hierarchy_refactor::push_down_edit(&fx.db, crate::WindowScope::All, at, &[choice])
+            .unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
     let files = apply(&fx, &change);
     let all = text(&files, "/Main.java");
