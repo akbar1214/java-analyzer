@@ -1069,6 +1069,11 @@ fn jspecify_scope_marks(db: &dyn Db) -> Arc<JspecifyScopes> {
                 scopes.malformed_packages.insert(context);
                 continue;
             };
+            let segments = name.segments();
+            if segments.is_empty() || segments.iter().any(|segment| segment.is_empty()) {
+                scopes.malformed_packages.insert(context);
+                continue;
+            }
             let mark = if malformed {
                 JspecifyMark::Ambiguous
             } else {
@@ -1076,7 +1081,7 @@ fn jspecify_scope_marks(db: &dyn Db) -> Arc<JspecifyScopes> {
             };
             scopes
                 .packages
-                .entry((context, name.segments().join("/")))
+                .entry((context, segments.join("/")))
                 .and_modify(|old| *old = JspecifyMark::Ambiguous)
                 .or_insert(mark);
         } else if let Some(module_id) = context.module.filter(|_| !root.is_test()) {
