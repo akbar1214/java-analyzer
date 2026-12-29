@@ -483,6 +483,8 @@ pub struct LombokConfig {
     pub default_final: bool,
     /// `lombok.fieldDefaults.defaultPrivate`：没写 `@FieldDefaults(level = ...)` 时包级访问的实例字段是私有的
     pub default_private: bool,
+    /// `lombok.noArgsConstructor.extraPrivate`: add an extra private no-args constructor.
+    pub extra_private_no_args: bool,
     /// 工作区里（或源码根往上的目录里）某个 `lombok.config` 可能改变生成的构造器
     pub unknown_constructors: bool,
     /// 同上，可能改变生成的其他成员
@@ -510,12 +512,14 @@ impl LombokConfig {
                 continue;
             }
             // Imported config files may override inherited values. Until imports
-            // are resolved, do not infer an instance logger from an older file.
+            // are resolved, do not infer an instance logger or an extra
+            // private constructor from an older file.
             if line
                 .strip_prefix("import")
                 .is_some_and(|rest| rest.starts_with(char::is_whitespace))
             {
                 self.log_field_is_instance = false;
+                self.extra_private_no_args = false;
                 continue;
             }
             let cleared = line.strip_prefix("clear");
@@ -533,6 +537,7 @@ impl LombokConfig {
                     "lombok.fieldnameconstants.uppercase" => self.uppercase_constants = false,
                     "lombok.fielddefaults.defaultfinal" => self.default_final = false,
                     "lombok.fielddefaults.defaultprivate" => self.default_private = false,
+                    "lombok.noargsconstructor.extraprivate" => self.extra_private_no_args = false,
                     _ => {}
                 }
                 continue;
@@ -586,6 +591,9 @@ impl LombokConfig {
                 ("lombok.fielddefaults.defaultprivate", '=') => {
                     self.default_private = raw.eq_ignore_ascii_case("true")
                 }
+                ("lombok.noargsconstructor.extraprivate", '=') => {
+                    self.extra_private_no_args = raw.eq_ignore_ascii_case("true")
+                }
                 _ => {}
             }
         }
@@ -626,6 +634,8 @@ pub(crate) fn config_key(key: &str) -> String {
 /// 降级时收集的、`ClassData` 里没有而 Lombok 需要的信息。
 #[derive(Default)]
 pub(crate) struct LombokInput {
+    /// Config enabled and superclass spelled as Object, java.lang.Object, or omitted.
+    pub(crate) extra_private_no_args: bool,
     pub(crate) class: Vec<SmolStr>,
     pub(crate) fields: Vec<FieldExtra>,
     pub(crate) builder_methods: Vec<BuilderMethod>,
@@ -1983,6 +1993,18 @@ pub(crate) fn apply(
         // `@SuperBuilder` 的构造器（接收构建器）和构建器一起生成
         if class_builder && implied {
             add_constructor(data, to_params(&builder_args), Level::Package, None);
+        }
+        // Lombok can add a private zero-argument constructor even if another
+        // constructor is handwritten or synthesized. An already present
+        // zero-argument constructor keeps its own visibility. Explicit
+        // constructor annotations can make the result depend on handler order;
+        // do not guess those cases.
+        if data.kind == ClassKind::Class
+            && input.extra_private_no_args
+            && (is_data ^ is_value)
+            && !ctor_annotation
+        {
+            add_constructor(data, Vec::new(), Level::Private, None);
         }
 
         // `@StandardException`：异常的四个标准构造器
