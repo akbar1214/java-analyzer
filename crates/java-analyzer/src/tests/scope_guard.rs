@@ -93,6 +93,10 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "ide/assists/package_mismatch.rs::move_file_to_package",
             "ide/assists/package_mismatch.rs::preserves_module_packages",
             "ide/beans.rs::module_visibility",
+            // Only descriptors in the file's own module, or on its ancestor
+            // path when ownership is unknown. Other windows' loose files
+            // cannot hide otherwise valid wildcard qualifier markers.
+            "ide/beans.rs::qualifier_wildcard_needs_module_visibility",
             // Only checks alternative source roots that contain the injection file.
             "ide/beans/profiles.rs::application_profiles",
             "ide/extract_superclass.rs::destination_exists",

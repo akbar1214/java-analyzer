@@ -157,7 +157,7 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   accessible declaration through complete, supported hierarchies. Defaults, factory methods and
   declared source return types are supported; multiple custom qualifiers are intersected before
   candidate/primary selection. Unknown values, ambiguous/incomplete wildcard imports, wildcard
-  imports in named modules or with unknown descriptor ownership, inherited custom qualifiers,
+  imports in named modules or under unowned module descriptors, inherited custom qualifiers,
   fixed or indirect meta-qualifiers, `@AliasFor`, and non-source qualifier metadata are not guessed;
   broader Spring qualifier semantics remain incomplete.
   YAML supports block syntax and single-line flow mappings with scalar values and nested

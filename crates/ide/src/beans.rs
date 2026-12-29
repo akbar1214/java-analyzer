@@ -403,24 +403,31 @@ fn qualifier_import_type_accessible(db: &dyn Db, mut owner: ClassId, from: Class
 
 /// Spring marker inference does not establish the complete JPMS export/read
 /// graph. Keep wildcard qualifiers conservative in modules with a descriptor,
-/// even while it is being edited. A descriptor in a different, known module
-/// does not suppress an ordinary classpath consumer.
+/// even while it is being edited. Match known module ownership, or (when
+/// either file is unowned) a descriptor on the file's ancestor source path.
+/// Neither an unrelated module nor another window's loose descriptor counts.
 fn qualifier_wildcard_needs_module_visibility(db: &dyn Db, file: SourceFile) -> bool {
     if !hir::has_module_info_file(db) {
         return false;
     }
     let module = location(db, file.file_id(db)).0;
-    workspace(db)
-        .files(db)
-        .workspace_files()
-        .into_iter()
-        .any(|(id, source)| {
-            if source.name(db) != "module-info" {
-                return false;
-            }
-            let descriptor_module = location(db, id).0;
-            module.is_none() || descriptor_module.is_none() || module == descriptor_module
-        })
+    let dir = file.dir(db);
+    workspace(db).files(db).iter().any(|(_, entry)| {
+        let FileKind::Workspace {
+            module: descriptor_module,
+            ..
+        } = entry.kind
+        else {
+            return false;
+        };
+        if entry.source.name(db) != "module-info" {
+            return false;
+        }
+        match (module, descriptor_module) {
+            (Some(module), Some(descriptor_module)) => module == descriptor_module,
+            _ => base_db::dir_is_within(dir, entry.source.dir(db)),
+        }
+    })
 }
 
 /// Resolve a simple-name wildcard reference only from proved declarations.
@@ -2729,7 +2736,9 @@ class OtherModule { @Autowired @q.Mode(region=EAST) Service target; }
         let other = fx.file_by_path("/ordinary/demo/OtherModule.java").source;
         // An unrelated named or incomplete descriptor in another directory
         // must not affect a loose file's qualifier markers.
-        assert!(!super::qualifier_wildcard_needs_module_visibility(&fx.db, other));
+        assert!(!super::qualifier_wildcard_needs_module_visibility(
+            &fx.db, other
+        ));
         assert!(super::bean_markers(&fx.db, other).iter().any(|marker| {
             marker.direction == super::BeanMarkerDirection::ToBean
                 && marker.targets.len() == 1
