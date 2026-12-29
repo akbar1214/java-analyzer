@@ -315,6 +315,188 @@ fn qualifier_syntax_value(expr: &ast::Expr) -> Option<QualifierSyntaxValue> {
         .then(|| QualifierSyntaxValue::EnumReference(expr.syntax().text_range()))
 }
 
+/// A wildcard import's missing field is meaningful only with complete member
+/// metadata. Keep this proof local to the new Spring path: uncertain source
+/// Lombok members, unresolved supertypes, cycles, duplicate declarations and
+/// excessive hierarchies are not reasons to narrow a bean candidate.
+fn known_qualifier_field_hierarchy(
+    db: &dyn Db,
+    class: ClassId,
+    name: &str,
+    visiting: &mut Vec<ClassId>,
+    known: &mut Vec<ClassId>,
+) -> Option<()> {
+    if known.contains(&class) {
+        return Some(());
+    }
+    if visiting.len() >= 64 || known.len() >= 256 || visiting.contains(&class) {
+        return None;
+    }
+    let data = hir::class_header(db, class)?;
+    if data.is_source && hir::class_decl_file(db, class)?.text(db).contains("lombok") {
+        return None;
+    }
+    if data
+        .fields
+        .iter()
+        .filter(|field| field.name == name)
+        .count()
+        > 1
+    {
+        return None;
+    }
+    let supers = hir::class_supertypes(db, class);
+    if supers.len() != data.superclass.iter().count() + data.interfaces.len() {
+        return None;
+    }
+    visiting.push(class);
+    for ty in supers.iter() {
+        let Ty::Class(parent, _) = ty else {
+            return None;
+        };
+        known_qualifier_field_hierarchy(db, *parent, name, visiting, known)?;
+    }
+    visiting.pop();
+    known.push(class);
+    Some(())
+}
+
+/// Import declarations are outside any class body: protected members only
+/// participate within their package, and private members are not imported.
+fn qualifier_import_accessible(
+    db: &dyn Db,
+    flags: hir::Modifiers,
+    declaring: ClassId,
+    from: ClassId,
+) -> Option<bool> {
+    let declaring = declaring.binary_name(db);
+    let from = from.binary_name(db);
+    if declaring.contains('\\') || from.contains('\\') {
+        return None;
+    }
+    let same_package =
+        declaring.rsplit_once('/').map(|(pkg, _)| pkg) == from.rsplit_once('/').map(|(pkg, _)| pkg);
+    Some(match flags.visibility() {
+        hir::Visibility::Public => true,
+        hir::Visibility::Private => false,
+        hir::Visibility::Protected | hir::Visibility::Package => same_package,
+    })
+}
+
+fn qualifier_import_type_accessible(db: &dyn Db, mut owner: ClassId, from: ClassId) -> Option<()> {
+    let mut seen = Vec::new();
+    loop {
+        if seen.len() >= 64 || seen.contains(&owner) {
+            return None;
+        }
+        seen.push(owner);
+        let data = hir::class_header(db, owner)?;
+        if !qualifier_import_accessible(db, data.flags, owner, from)? {
+            return None;
+        }
+        if data.outer.is_none() {
+            return Some(());
+        }
+        owner = hir::outer_class(db, owner)?;
+    }
+}
+
+/// Spring marker inference does not establish the complete JPMS export/read
+/// graph. Keep wildcard qualifiers conservative in modules with a descriptor,
+/// even while it is being edited. A descriptor in a different, known module
+/// does not suppress an ordinary classpath consumer.
+fn qualifier_wildcard_needs_module_visibility(db: &dyn Db, file: SourceFile) -> bool {
+    if !hir::has_module_info_file(db) {
+        return false;
+    }
+    let module = location(db, file.file_id(db)).0;
+    workspace(db)
+        .files(db)
+        .workspace_files()
+        .into_iter()
+        .any(|(id, source)| {
+            if source.name(db) != "module-info" {
+                return false;
+            }
+            let descriptor_module = location(db, id).0;
+            module.is_none() || descriptor_module.is_none() || module == descriptor_module
+        })
+}
+
+/// Resolve a simple-name wildcard reference only from proved declarations.
+/// The ordinary expression resolver may choose a tentative first match or
+/// include a package/protected field inaccessible to an import declaration.
+fn unique_qualifier_wildcard_import(
+    db: &dyn Db,
+    file: SourceFile,
+    class: ClassId,
+    name: &str,
+) -> Option<hir::FieldId> {
+    if qualifier_wildcard_needs_module_visibility(db, file) {
+        return None;
+    }
+    let platform = hir::Platform::of_file(db, file);
+    let mut visiting = Vec::new();
+    let mut known = Vec::new();
+    let mut lexical = Some(class);
+    let mut owners = Vec::new();
+    while let Some(owner) = lexical {
+        if owners.len() >= 64 || owners.contains(&owner) {
+            return None;
+        }
+        owners.push(owner);
+        known_qualifier_field_hierarchy(db, owner, name, &mut visiting, &mut known)?;
+        // A lexical declaration (including an inherited field) shadows
+        // wildcard imports. Never assume an absent or different field is a
+        // valid qualifier when the resolver could have seen a partial graph.
+        match hir::inherited_field(db, platform, &Ty::class(owner), name) {
+            hir::InheritedField::None => {}
+            _ => return None,
+        }
+        lexical = if hir::class_header(db, owner)?.outer.is_some() {
+            Some(hir::outer_class(db, owner)?)
+        } else {
+            None
+        };
+    }
+    let imports = hir::file_scope(db, file);
+    let mut matched = None;
+    for import in imports
+        .static_imports()
+        .filter(|import| import.is_on_demand)
+    {
+        let owner = hir::resolve_import_class_visible(db, file, &import.segments)?;
+        qualifier_import_type_accessible(db, owner, class)?;
+        known_qualifier_field_hierarchy(db, owner, name, &mut visiting, &mut known)?;
+        match hir::inherited_field(db, platform, &Ty::class(owner), name) {
+            hir::InheritedField::None => {}
+            hir::InheritedField::Ambiguous => return None,
+            hir::InheritedField::One(candidate) => {
+                let flags = hir::field_flags(db, candidate.id)?;
+                if flags.is_static()
+                    && qualifier_import_accessible(db, flags, candidate.id.class, class)?
+                {
+                    if matched.is_some_and(|field| field != candidate.id) {
+                        return None;
+                    }
+                    // Another import of the same declaration is harmless.
+                    matched = Some(candidate.id);
+                }
+            }
+        }
+    }
+    matched
+}
+
+fn qualifier_enum_field(db: &dyn Db, field: hir::FieldId) -> Option<QualifierValue> {
+    if !hir::field_data(db, field)?.is_enum_constant()
+        || class_data(db, field.class)?.kind != hir::ClassKind::Enum
+    {
+        return None;
+    }
+    Some(QualifierValue::Enum(field))
+}
+
 /// A direct enum constant reference must resolve to the actual enum field.
 /// A static final field of enum type (an alias), an unresolved or ambiguous
 /// name, and an enum constant from the wrong enum never prove a match.
@@ -329,6 +511,21 @@ fn qualifier_enum_value(
         ast::Expr::FieldAccess(access) => access.name_ref()?,
         _ => return None,
     };
+    // An explicit single static import shadows on-demand imports. In
+    // its absence, use our bounded proof instead of the general resolver,
+    // which also considers inaccessible package/protected static fields.
+    if matches!(expr, ast::Expr::NameExpr(_))
+        && !hir::file_scope(db, file).static_imports().any(|import| {
+            !import.is_on_demand
+                && import
+                    .segments
+                    .last()
+                    .is_some_and(|last| *last == name.text())
+        })
+    {
+        let field = unique_qualifier_wildcard_import(db, file, class, name.text().as_str())?;
+        return qualifier_enum_field(db, field);
+    }
     let inference = hir::infer_annotation_value(db, file, class, expr);
     if !inference.diagnostics().is_empty() {
         return None;
@@ -357,9 +554,9 @@ fn qualifier_enum_value(
             }
         }
         ast::Expr::NameExpr(_) => {
-            // Require an explicit, unambiguous static import for an
-            // unqualified reference. Incomplete on-demand imports may make
-            // the general expression resolver choose a tentative candidate.
+            // Explicit single imports shadow on-demand imports. For an
+            // on-demand reference, separately prove unique, accessible field
+            // identity through complete lexical and imported hierarchies.
             let imports = hir::file_scope(db, file);
             let mut matched = false;
             for import in imports
@@ -2467,7 +2664,10 @@ class SamePackageProtected { @Autowired @wild.Mode(region=NORTH) wild.Service ta
 
     #[test]
     fn spring_enum_wildcards_remain_conservative_in_named_modules() {
-        let fx = test_fixture::fixture(
+        use base_db::{salsa::Setter, workspace, FileEntry, FileKind, ModuleId, SourceRootKind};
+        use std::sync::Arc;
+
+        let mut fx = test_fixture::fixture(
             r#"
 //- /module-info.java
 module sample {}
@@ -2520,6 +2720,8 @@ package demo; class OtherModule {}
         );
         let consumer = fx.file_by_path("/demo/Consumer.java").source;
         let explicit = fx.file_by_path("/demo/ExplicitConsumer.java").source;
+        let descriptor = fx.file_by_path("/module-info.java").source;
+        let other = fx.file_by_path("/demo/OtherModule.java").source;
         assert!(!super::bean_markers(&fx.db, consumer)
             .iter()
             .any(|marker| marker.direction == super::BeanMarkerDirection::ToBean));
@@ -2529,6 +2731,29 @@ package demo; class OtherModule {}
                 && marker.targets.len() == 1
                 && marker.targets[0].resolved
         }));
+        let ws = workspace(&fx.db);
+        let mut files = (**ws.files(&fx.db)).clone();
+        for (source, module) in [(descriptor, 0), (consumer, 0), (other, 1)] {
+            files.insert(
+                source.file_id(&fx.db),
+                FileEntry {
+                    source,
+                    kind: FileKind::Workspace {
+                        module: Some(ModuleId(module)),
+                        root: SourceRootKind::Main,
+                    },
+                },
+            );
+        }
+        ws.set_files(&mut fx.db).to(Arc::new(files));
+        // The descriptor ownership check is file-based: an unrelated
+        // ordinary classpath module is unaffected.
+        assert!(super::qualifier_wildcard_needs_module_visibility(
+            &fx.db, consumer
+        ));
+        assert!(!super::qualifier_wildcard_needs_module_visibility(
+            &fx.db, other
+        ));
     }
 
     #[test]
