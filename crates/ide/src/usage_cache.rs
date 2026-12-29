@@ -11,7 +11,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
-use base_db::{Db, SourceFile};
+use base_db::{Db, SourceFile, WindowScope};
 use hir::{Definition, ItemTree};
 use ide_db::search::{self, Reference};
 use rustc_hash::{FxHashMap, FxHasher};
@@ -89,7 +89,7 @@ impl UsageCache {
     /// 同 [`search::find_references_with_docs`]。
     pub(crate) fn references_with_docs(&self, db: &dyn Db, def: &Definition) -> Vec<Reference> {
         if !search::searches_workspace(db, def) {
-            return search::find_references_with_docs(db, def);
+            return search::find_references_with_docs(db, WindowScope::All, def);
         }
         let (cached, edits, now) = {
             let state = self.0.lock().unwrap();
@@ -114,7 +114,7 @@ impl UsageCache {
                 references.extend(search::find_references_with_docs_in(db, def, &files));
                 references
             }
-            None => search::find_references_with_docs(db, def),
+            None => search::find_references_with_docs(db, WindowScope::All, def),
         };
         self.store(def, &references, now);
         references
@@ -344,7 +344,9 @@ class Far {
                     };
                     let cached = analysis.find_all_refs(position, true).unwrap();
                     let fresh = analysis
-                        .with_db(|db| references::find_all_refs(db, position, true))
+                        .with_db(|db| {
+                            references::find_all_refs(db, crate::WindowScope::All, position, true)
+                        })
                         .unwrap();
                     assert_eq!(
                         format!("{cached:?}"),

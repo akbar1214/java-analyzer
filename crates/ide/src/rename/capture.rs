@@ -6,7 +6,7 @@
 //!
 //! 选择器类型未知的 `case` 标签分不清是常量变量还是枚举常量时也拒绝，见 [`check_label`]。
 
-use base_db::Db;
+use base_db::{Db, WindowScope};
 use hir::{
     class_data, field_flags, inherited_field, is_subclass_of, is_subtype, resolve_simple_type,
     ClassId, ClassKind, Definition, FieldId, InheritedField, LocalDef, Modifiers, Name, Platform,
@@ -96,13 +96,14 @@ struct FieldUse<'a, 'db> {
 /// 字段的。有引用写不出限定时返回错误信息。
 pub(super) fn field_rename(
     db: &dyn Db,
+    window: WindowScope,
     field: FieldId,
     old_name: &str,
     new_name: &str,
 ) -> Result<Qualified, String> {
     let sema = Semantics::new(db);
-    let mut res = own_references(&sema, field, old_name, new_name)?;
-    for (file, body) in bodies_seeing(&sema, field, new_name) {
+    let mut res = own_references(&sema, window, field, old_name, new_name)?;
+    for (file, body) in bodies_seeing(&sema, window, field, new_name) {
         // 看不到 `field` 的子类里，它只会挡住更上层的同名字段
         let inherits = is_inherited_by(db, field, file, &body)
             && body
@@ -153,6 +154,7 @@ pub(super) fn field_rename(
 /// 对 `field` 自己的简单名引用里，改名后会指向别的声明的那些。
 fn own_references(
     sema: &Semantics<'_>,
+    window: WindowScope,
     field: FieldId,
     old_name: &str,
     new_name: &str,
@@ -161,7 +163,7 @@ fn own_references(
     let mut res = Vec::new();
     // 每个文件里叫 `new_name` 的局部变量和形参：`(声明的范围, 作用域)`
     let mut locals: FxHashMap<FileId, Vec<(TextRange, TextRange)>> = FxHashMap::default();
-    for reference in find_references(db, &Definition::Field(field)) {
+    for reference in find_references(db, window, &Definition::Field(field)) {
         let Some(file) = base_db::source_file(db, reference.file_id) else {
             continue;
         };
@@ -415,13 +417,20 @@ fn is_inherited_by(db: &dyn Db, field: FieldId, file: SourceFile, body: &Body) -
 }
 
 /// 声明 `field` 的类和它的子类（含菱形匿名类）的类体。菱形匿名类只列出现了 `name` 的文件里的。
-fn bodies_seeing(sema: &Semantics<'_>, field: FieldId, name: &str) -> Vec<(SourceFile, Body)> {
+fn bodies_seeing(
+    sema: &Semantics<'_>,
+    window: WindowScope,
+    field: FieldId,
+    name: &str,
+) -> Vec<(SourceFile, Body)> {
     let db = sema.db;
     let mut res: Vec<(SourceFile, Body)> = std::iter::once(field.class)
-        .chain(all_subclasses(db, field.class))
+        .chain(all_subclasses(db, window, field.class))
         .filter_map(|class| class_body(sema, class))
         .collect();
-    let diamonds = find_diamond_anonymous(db, &[name], |sup| is_subclass_of(db, sup, field.class));
+    let diamonds = find_diamond_anonymous(db, window, &[name], |sup| {
+        is_subclass_of(db, sup, field.class)
+    });
     res.extend(diamonds.into_iter().filter_map(|(file, anon)| {
         let node = base_db::parse(db, file)
             .syntax_node()
@@ -507,10 +516,19 @@ type EnumConstants = (ClassId, FxHashSet<Name>);
 
 /// 一次改名里，按（平台，旧名字，新名字）记住同时有这两个常量的枚举。没有新名字的枚举不用管：标签
 /// 真是它的常量时，改完编译不过，不会不声不响。
-#[derive(Default)]
-pub(super) struct LabelEnums(FxHashMap<(Platform, Name, String), Vec<EnumConstants>>);
+pub(super) struct LabelEnums {
+    window: WindowScope,
+    found: FxHashMap<(Platform, Name, String), Vec<EnumConstants>>,
+}
 
 impl LabelEnums {
+    pub(super) fn new(window: WindowScope) -> Self {
+        Self {
+            window,
+            found: FxHashMap::default(),
+        }
+    }
+
     fn get(
         &mut self,
         db: &dyn Db,
@@ -518,12 +536,13 @@ impl LabelEnums {
         name: &Name,
         new_text: &str,
     ) -> &[EnumConstants] {
-        self.0
+        let window = self.window;
+        self.found
             .entry((platform, name.clone(), new_text.to_string()))
             .or_insert_with(|| {
-                source_enums_with_constant(db, name)
+                source_enums_with_constant(db, window, name)
                     .into_iter()
-                    .chain(library_enums(db, platform))
+                    .chain(library_enums(db, window, platform))
                     .filter_map(|class| {
                         let constants: FxHashSet<Name> = class_data(db, class)?
                             .fields

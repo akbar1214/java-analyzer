@@ -36,8 +36,8 @@ use syntax::{
 };
 
 use crate::{
-    blank_final::MaybeAssigned, flow::DefiniteAssignment, hierarchy_is_resolved, view::View,
-    Diagnostic, DiagnosticCode, Severity,
+    blank_final::MaybeAssigned, hierarchy_is_resolved, view::View, Diagnostic, DiagnosticCode,
+    Severity,
 };
 use ide_db::overrides::{
     erase_if, is_raw, overridden_methods, overridden_methods_of, raw_inherited_from_ty, same_ty,
@@ -525,7 +525,7 @@ fn in_type_position(name: &SyntaxNode) -> bool {
 
 /// 字段带 Lombok 的 `@Getter(lazy = true)`：初值被挪进 getter，不再是字段初始化。拿不准就算：字段上
 /// 任何注解的文本里有 `lazy` 或 Unicode 转义。
-fn lazy_getter(declarator: &SyntaxNode) -> bool {
+pub(crate) fn lazy_getter(declarator: &SyntaxNode) -> bool {
     declarator.kind() == SyntaxKind::VARIABLE_DECLARATOR
         && declarator.parent().is_some_and(|field_decl| {
             field_decl
@@ -8278,15 +8278,46 @@ fn constructor_prologue(
     node: &SyntaxNode,
     result: &InferenceResult,
     out: &mut Vec<Diagnostic>,
+    has_new_expr: bool,
 ) {
     let platform = hir::Platform::of_file(db, file);
-    // 序言本身是 JDK 25 的语法；更低的语言级别由 language_level 报
-    if crate::language_level::language_level(db, file).is_some_and(|level| level < 25) {
+    // Flexible constructor bodies require Java 25, but a direct constructor
+    // invocation has always forbidden capturing the instance under construction.
+    let flexible = crate::language_level::language_level(db, file).is_none_or(|level| level >= 25);
+    if !flexible && !has_new_expr {
         return;
     }
     let Some(block) = ast::ConstructorDecl::cast(node.clone()).and_then(|ctor| ctor.body()) else {
         return;
     };
+    let mut statements = block.statements();
+    let mut prologue = Vec::new();
+    let call = loop {
+        let Some(stmt) = statements.next() else {
+            return;
+        };
+        if let ast::Stmt::ExprStmt(expr) = &stmt {
+            if let Some(ast::Expr::ExplicitConstructorCall(call)) = expr.expr() {
+                break call;
+            }
+        }
+        // On older language levels, only a first-statement explicit
+        // invocation is legal; other placements belong to the feature check.
+        if !flexible {
+            return;
+        }
+        prologue.push(stmt);
+    };
+    let args = call.arg_list();
+    if !flexible
+        && !args.as_ref().is_some_and(|args| {
+            args.syntax()
+                .descendants()
+                .any(|n| n.kind() == SyntaxKind::NEW_EXPR)
+        })
+    {
+        return;
+    }
     let Some(method) = member_method_id(sema, file, node) else {
         return;
     };
@@ -8295,14 +8326,7 @@ fn constructor_prologue(
     if lombok_involved(db, class) || !hierarchy_is_resolved(db, class) {
         return;
     }
-    let statements: Vec<ast::Stmt> = block.statements().collect();
-    let Some(idx) = statements.iter().position(|stmt| {
-        matches!(stmt, ast::Stmt::ExprStmt(it)
-            if matches!(it.expr(), Some(ast::Expr::ExplicitConstructorCall(_))))
-    }) else {
-        return;
-    };
-    for stmt in &statements[..idx] {
+    for stmt in &prologue {
         walk_prologue(
             db,
             platform,
@@ -8315,23 +8339,82 @@ fn constructor_prologue(
         );
     }
     // 显式调用的实参也在序言里：`super(f)` 读字段同样非法，`super((f = 1))` 可以赋值
-    let Some(ast::Stmt::ExprStmt(call_stmt)) = statements.get(idx) else {
+    if let Some(args) = args {
+        if flexible {
+            walk_prologue(
+                db,
+                platform,
+                class,
+                result,
+                out,
+                args.syntax(),
+                false,
+                false,
+            );
+        } else {
+            // The rest of the flexible-body rules are language-level specific.
+            for node in args.syntax().descendants() {
+                if node.kind() == SyntaxKind::NEW_EXPR
+                    && !node
+                        .ancestors()
+                        .skip(1)
+                        .take_while(|n| n != args.syntax())
+                        .any(|n| n.kind() == SyntaxKind::CLASS_BODY)
+                {
+                    check_prologue_inner_creation(db, class, result, out, &node);
+                }
+            }
+        }
+    }
+}
+
+/// Unqualified creation of a known non-static member class needs an
+/// enclosing instance. Outside nested class bodies, the nearest candidate
+/// is the class being constructed when it is the member's declaring class
+/// or a subtype of that class. Anonymous creations whose inferred type is
+/// still the known base class use the same enclosing instance.
+fn check_prologue_inner_creation(
+    db: &dyn Db,
+    class: ClassId,
+    result: &InferenceResult,
+    out: &mut Vec<Diagnostic>,
+    node: &SyntaxNode,
+) {
+    let Some(new) = ast::NewExpr::cast(node.clone()) else {
         return;
     };
-    let Some(ast::Expr::ExplicitConstructorCall(call)) = call_stmt.expr() else {
+    if new.qualifier().is_some() {
+        return;
+    }
+    let Some(args) = new.arg_list() else {
         return;
     };
-    if let Some(args) = call.arg_list() {
-        walk_prologue(
-            db,
-            platform,
-            class,
-            result,
-            out,
-            args.syntax(),
-            false,
-            false,
-        );
+    if !args
+        .syntax()
+        .children_with_tokens()
+        .any(|n| n.kind() == SyntaxKind::R_PAREN)
+    {
+        return;
+    }
+    let Some(Ty::Class(inner, _)) = result.type_of(node.text_range()) else {
+        return;
+    };
+    let Some(data) = class_header(db, *inner) else {
+        return;
+    };
+    if data.flags.is_static() || data.flags.contains(Modifiers::LOCAL_CLASS) {
+        return;
+    }
+    let Some(outer) = hir::outer_class(db, *inner) else {
+        return;
+    };
+    // Use class identity, independent of inferred type arguments or same-named
+    // class-file copies. The enclosing-instance rule is about the class itself.
+    if !is_subclass_of(db, class, outer) {
+        return;
+    }
+    if let Some(ty) = new.ty() {
+        report_prologue_reference(ty.syntax().text_range(), "this", out);
     }
 }
 
@@ -8501,6 +8584,16 @@ fn walk_prologue(
                     args.syntax(),
                     in_lambda,
                     in_class,
+                );
+            }
+        }
+        SyntaxKind::NEW_EXPR => {
+            if !in_class {
+                check_prologue_inner_creation(db, class, result, out, node);
+            }
+            for child in node.children() {
+                walk_prologue(
+                    db, platform, class, result, out, &child, in_lambda, in_class,
                 );
             }
         }
@@ -11816,104 +11909,6 @@ fn record_declaration_checks(
     }
 }
 
-/// 显式规范构造器必须在每条正常结束的路径上都给每个组件赋值（JLS 8.10.4.1、§16.9）。
-///
-/// 只看形参和组件完全对上的显式构造器；紧凑构造器、非规范构造器由别的检查负责。
-/// 构造器体不能正常结束（只有 `throw`）时不需要赋值，javac 也接受。
-pub(crate) fn record_constructor_initialization(view: &View<'_>, out: &mut Vec<Diagnostic>) {
-    let (db, sema, file) = (view.db, &view.sema, view.file);
-    for record in view.root.descendants().filter_map(ast::RecordDecl::cast) {
-        // 局部记录由 [`crate::assignment`] 随所在的体一起检查
-        let decl = ast::TypeDecl::RecordDecl(record.clone());
-        if sema.class_of_decl(file, &decl).is_none() {
-            continue;
-        }
-        let components = record_components(sema, file, &record);
-        let Some(body) = decl.body() else {
-            continue;
-        };
-        for ctor in body.members().filter_map(|member| match member {
-            ast::Member::ConstructorDecl(ctor) => Some(ctor),
-            _ => None,
-        }) {
-            // 紧凑构造器自己隐式给组件赋值
-            if ctor.param_list().is_none() {
-                continue;
-            }
-            if canonical_constructor_shape(db, sema, file, &components, &ctor)
-                != CanonicalShape::Canonical
-                || canonical_declaration_problem(db, sema, file, &record, &components, &ctor)
-                    .is_some()
-            {
-                continue;
-            }
-            let Some(block) = ctor.body() else {
-                continue;
-            };
-            let end = block
-                .r_curly_token()
-                .map(|token| token.text_range())
-                .unwrap_or_else(|| block.syntax().text_range());
-            for component in &components {
-                let refs = component_assignment_refs(block.syntax(), &component.name);
-                let mut analysis = DefiniteAssignment {
-                    refs: &refs,
-                    view,
-                    assigned: false,
-                    reportable: None,
-                    bad_reads: Vec::new(),
-                    returns: Vec::new(),
-                    labeled_breaks: Vec::new(),
-                    jumps: Vec::new(),
-                };
-                analysis.expr(block.syntax());
-                let unassigned_return = analysis
-                    .returns
-                    .iter()
-                    .find(|(_, assigned)| !assigned)
-                    .map(|(range, _)| *range);
-                if unassigned_return.is_none() && analysis.assigned {
-                    continue;
-                }
-                out.push(error(
-                    unassigned_return.unwrap_or(end),
-                    DiagnosticCode::UninitializedFinalField,
-                    base_db::tr!(
-                        "变量 `{}` 可能尚未初始化",
-                        "Variable `{}` might not have been initialized",
-                        component.name
-                    ),
-                ));
-                // javac 只报第一个没有一定赋值的组件
-                break;
-            }
-        }
-    }
-}
-
-/// 构造器体里给 `this.<name>` 做普通赋值的名字引用范围。
-fn component_assignment_refs(body: &SyntaxNode, name: &str) -> FxHashSet<TextRange> {
-    body.descendants()
-        .filter_map(ast::AssignExpr::cast)
-        .filter(|assign| {
-            assign
-                .op_token()
-                .is_some_and(|token| token.kind() == SyntaxKind::EQ)
-        })
-        .filter_map(|assign| assign.lhs())
-        .filter_map(|lhs| match lhs {
-            ast::Expr::FieldAccess(access)
-                if matches!(access.receiver(), Some(ast::Expr::ThisExpr(_))) =>
-            {
-                access.name_ref()
-            }
-            _ => None,
-        })
-        .filter(|name_ref| name_ref.text() == name)
-        .map(|name_ref| name_ref.syntax().text_range())
-        .collect()
-}
-
 /// 逐个体的检查。
 // The body checks below often walk every descendant looking for just one
 // construct. A single inexpensive feature scan lets us skip the empty walks
@@ -12046,7 +12041,9 @@ fn body_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         }
         if ast::ConstructorDecl::can_cast(node.kind()) {
             constructor_invocations(db, body, &node, &result, out);
-            constructor_prologue(db, sema, file, &node, &result, out);
+            if features.explicit_ctor {
+                constructor_prologue(db, sema, file, &node, &result, out, features.new_expr);
+            }
         }
         if features.constructor || features.this_expr {
             crate::constructor_rules::constructor_rules(db, file, &node, out);

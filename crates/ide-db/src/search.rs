@@ -3,7 +3,7 @@
 //! 先按名字做纯文本筛选（绝大多数文件根本不含这个标识符），
 //! 只对命中的位置做语义确认，避免对整个工作区做类型推断。
 
-use base_db::{workspace, Db, FileId, FileKind, SourceFile};
+use base_db::{workspace, Db, FileId, FileKind, SourceFile, WindowScope};
 use hir::{
     class_data, class_decl_file, is_subclass_of, method_sig, ClassKind, Definition, MethodId,
     Modifiers, Semantics, Visibility,
@@ -837,29 +837,34 @@ fn search_file(
     res
 }
 
-/// 在整个搜索范围里找代码里对 `def` 的引用（不含声明本身，不含文档注释里的提及）。
+/// 在窗口的范围 `scope` 里找代码里对 `def` 的引用（不含声明本身，不含文档注释里的提及）。
 /// 要按引用改写代码的重构用它。
-pub fn find_references(db: &dyn Db, def: &Definition) -> Vec<Reference> {
-    search(db, def, false, None)
+pub fn find_references(db: &dyn Db, scope: WindowScope, def: &Definition) -> Vec<Reference> {
+    search(db, scope, def, false, None)
 }
 
 /// 同 [`find_references`]，另外加上文档注释里的 `{@link}`、`@see`、`@param` 等。
 /// 查找引用、重命名用它。
-pub fn find_references_with_docs(db: &dyn Db, def: &Definition) -> Vec<Reference> {
-    search(db, def, true, None)
+pub fn find_references_with_docs(
+    db: &dyn Db,
+    scope: WindowScope,
+    def: &Definition,
+) -> Vec<Reference> {
+    search(db, scope, def, true, None)
 }
 
-/// 同 [`find_references_with_docs`]，只看搜索范围里的 `files`。
+/// 同 [`find_references_with_docs`]，不分窗口，只看搜索范围里的 `files`。
 pub fn find_references_with_docs_in(
     db: &dyn Db,
     def: &Definition,
     files: &[SourceFile],
 ) -> Vec<Reference> {
-    search(db, def, true, Some(files))
+    search(db, WindowScope::All, def, true, Some(files))
 }
 
 fn search(
     db: &dyn Db,
+    window: WindowScope,
     def: &Definition,
     docs: bool,
     only: Option<&[SourceFile]>,
@@ -875,6 +880,9 @@ fn search(
     };
     let targets = targets(db, def);
     let mut scope = targeted_files(db, &targets);
+    if window != WindowScope::All {
+        scope.retain(|(file, _)| window.has_usages_in(db, file.file_id(db)));
+    }
     if let Some(files) = only {
         scope.retain(|(file, _)| files.contains(file));
     }

@@ -11,7 +11,7 @@
 //! 拒绝这类引用、跨文件的包私有类型使用和移到默认包的外部使用；编辑器的
 //! `workspace/willRenameFiles` 用不检查的 `move_files`，因为客户端无论如何都会移动文件。
 
-use base_db::{Db, SourceFile};
+use base_db::{Db, SourceFile, WindowScope};
 use hir::{Definition, Semantics, Visibility};
 use ide_db::{
     definition_flags,
@@ -176,6 +176,162 @@ fn package_dependent(db: &dyn Db, definition: &Definition, owner: hir::ClassId) 
         && hir::class_data(db, owner).is_some_and(|data| !data.is_interface())
 }
 
+/// A protected declaration may depend on the original package, even though
+/// an ordinary subclass can still use it after the move. Check the lexical
+/// subclass and (for instance fields/methods) the actual receiver type, rather
+/// than treating every protected name as package-private.
+fn protected_access_lost(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    node: &syntax::SyntaxNode,
+    definition: &Definition,
+    owner: hir::ClassId,
+) -> bool {
+    let flags = definition_flags(db, definition);
+    let constructor = matches!(definition, Definition::Method(method)
+        if hir::method_data(db, *method).is_some_and(|data| data.is_constructor));
+    let lexical_subclasses = |declaring| {
+        sema.local_classes_at(file, node)
+            .into_iter()
+            .chain(
+                node.ancestors()
+                    .filter_map(ast::TypeDecl::cast)
+                    .filter_map(|decl| sema.class_of_decl(file, &decl)),
+            )
+            .chain(sema.enclosing_class(file, node))
+            .filter(|class| hir::is_subclass_of(db, *class, declaring))
+            .collect::<Vec<_>>()
+    };
+
+    // A nested-type creation may resolve the class name directly to its
+    // constructor. Check protected nested type visibility independently;
+    // the declaring class of a nested type is its outer class.
+    if (matches!(definition, Definition::Class(_)) || constructor)
+        && hir::class_data(db, owner)
+            .is_some_and(|data| data.flags.visibility() == Visibility::Protected)
+        && hir::outer_class(db, owner).is_some_and(|outer| lexical_subclasses(outer).is_empty())
+    {
+        return true;
+    }
+    if flags.visibility() != Visibility::Protected || matches!(definition, Definition::Class(_)) {
+        return false;
+    }
+    if constructor {
+        // JLS 6.6.2.2 permits explicit/implicit super and anonymous class
+        // creations, but not a normal new-expression or constructor ref.
+        if matches!(node.kind(), SyntaxKind::THIS_EXPR | SyntaxKind::SUPER_EXPR)
+            || ast::TypeDecl::can_cast(node.kind())
+        {
+            return false;
+        }
+        return node
+            .ancestors()
+            .find_map(ast::NewExpr::cast)
+            .is_none_or(|new| {
+                new.ty()
+                    .is_none_or(|ty| !ty.syntax().text_range().contains_range(node.text_range()))
+                    || new.body().is_none()
+            });
+    }
+
+    let subclasses = lexical_subclasses(owner);
+    if subclasses.is_empty() {
+        // Import declarations are not inside a subclass. A single static
+        // import of an overload set remains valid if another public static
+        // overload is importable; normal calls are checked independently.
+        if let Definition::Method(method) = definition {
+            if let Some(import) = node.ancestors().find_map(ast::ImportDecl::cast) {
+                let qualifier = import
+                    .name()
+                    .and_then(|name| name.qualifier())
+                    .and_then(|prefix| prefix.name_ref())
+                    .and_then(|name| sema.classify_name_ref(file, &name));
+                if let (Some(Definition::Class(class)), Some(data)) =
+                    (qualifier, hir::method_data(db, *method))
+                {
+                    let platform = hir::Platform::of_file(db, file);
+                    if hir::lookup_methods(db, platform, &hir::Ty::class(class), &data.name)
+                        .iter()
+                        .any(|view| {
+                            hir::method_data(db, view.id).is_some_and(|method| {
+                                method.flags.is_static()
+                                    && method.flags.visibility() == Visibility::Public
+                            })
+                        })
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+    if flags.is_static() {
+        return false;
+    }
+
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    let receiver = if let Some(reference) = ast::MethodRef::cast(parent.clone()) {
+        if let Some(ty) = reference.receiver_type() {
+            Some(sema.resolve_type(file, &ty))
+        } else {
+            reference.receiver_expr().and_then(|expr| {
+                // A super receiver has the superclass type but is explicitly
+                // permitted by the protected access rule.
+                if matches!(expr, ast::Expr::SuperExpr(_)) {
+                    None
+                } else {
+                    sema.type_of_expr(file, &expr).or_else(|| {
+                        // In Type::instanceMethod, the qualifier is usually
+                        // represented as a name/field expression, but HIR
+                        // records a type resolution rather than an expression
+                        // type. Use that exact resolved class identity.
+                        let name = match &expr {
+                            ast::Expr::NameExpr(name) => name.name_ref(),
+                            ast::Expr::FieldAccess(access) => access.name_ref(),
+                            _ => None,
+                        }?;
+                        match sema.classify_name_ref(file, &name)? {
+                            Definition::Class(class) => Some(hir::Ty::class(class)),
+                            Definition::TypeParam(param) => Some(hir::Ty::TypeParam(param)),
+                            _ => None,
+                        }
+                    })
+                }
+            })
+        }
+    } else {
+        let receiver = ast::MethodCall::cast(parent.clone())
+            .and_then(|call| call.receiver())
+            .or_else(|| ast::FieldAccess::cast(parent).and_then(|access| access.receiver()));
+        receiver.and_then(|expr| {
+            if matches!(expr, ast::Expr::SuperExpr(_)) {
+                None
+            } else {
+                sema.type_of_expr(file, &expr)
+            }
+        })
+    };
+    // Implicit this/super is valid in the lexical subclass. Unknown
+    // receiver types stay conservative; do not invent an access failure.
+    let Some(receiver) = receiver else {
+        return false;
+    };
+    if receiver.contains_unknown() {
+        return false;
+    }
+    let platform = hir::Platform::of_file(db, file);
+    let hir::Ty::Class(receiver, _) = receiver.erasure(db, platform) else {
+        return false;
+    };
+    !subclasses
+        .into_iter()
+        .any(|class| hir::is_subclass_of(db, receiver, class))
+}
+
 /// An ordinary class's implicit `super()` has no name reference to visit.
 /// Only use a known zero-parameter constructor; do not guess varargs or
 /// incomplete superclass signatures.
@@ -230,6 +386,7 @@ fn implicit_super_constructor(
 /// overloads and classes). A simultaneous move of both sides is still valid.
 fn check_package_access(
     db: &dyn Db,
+    window: WindowScope,
     sema: &Semantics<'_>,
     moves: &[(FileId, String)],
     push: &mut impl FnMut(String),
@@ -268,6 +425,9 @@ fn check_package_access(
         }
     }
     for (id, file) in base_db::workspace(db).files(db).workspace_files() {
+        if !window.has_file(db, id) {
+            continue;
+        }
         let package = hir::item_tree(db, file).package.clone();
         if !split_packages.contains(&package) {
             continue;
@@ -278,7 +438,7 @@ fn check_package_access(
             .map(String::as_str)
             .unwrap_or(package.as_str());
         let cu = sema.parse(file);
-        let mut check = |definition: Definition| {
+        let mut check = |definition: Definition, node: Option<&syntax::SyntaxNode>| {
             let owner = match &definition {
                 Definition::Class(class) => *class,
                 Definition::Field(field) => field.class,
@@ -295,15 +455,25 @@ fn check_package_access(
                 .and_then(|file| destinations.get(&file.file_id(db)))
                 .map(String::as_str)
                 .unwrap_or(data.package());
-            if owner_after == after || !package_dependent(db, &definition, owner) {
+            if owner_after == after {
                 return;
             }
             let name = definition.name(db).unwrap_or_else(|| data.name.clone());
-            push(base_db::tr!(
-                "移动会使包私有成员或类型 `{}` 不可访问",
-                "Moving would make package-private access to `{}` invalid",
-                name.to_string()
-            ));
+            if package_dependent(db, &definition, owner) {
+                push(base_db::tr!(
+                    "移动会使包私有成员或类型 `{}` 不可访问",
+                    "Moving would make package-private access to `{}` invalid",
+                    name.to_string()
+                ));
+            } else if node
+                .is_some_and(|node| protected_access_lost(db, sema, file, node, &definition, owner))
+            {
+                push(base_db::tr!(
+                    "移动会使 protected 成员或类型 `{}` 不可访问",
+                    "Moving would make protected access to `{}` invalid",
+                    name.to_string()
+                ));
+            }
         };
         // A package-private override can disappear after a move even without
         // an explicit reference to the overridden method in the body. Check
@@ -332,7 +502,7 @@ fn check_package_access(
                     idx: idx as u32,
                 };
                 for overridden in ide_db::overrides::overridden_methods(db, method).methods {
-                    check(Definition::Method(overridden.method));
+                    check(Definition::Method(overridden.method), None);
                 }
             }
         }
@@ -346,13 +516,13 @@ fn check_package_access(
                 sema.explicit_constructor_target(file, &node)
             } else if node.kind() == SyntaxKind::METHOD_REF {
                 sema.constructor_ref_target(file, &node)
-            } else if let Some(decl) = ast::TypeDecl::cast(node) {
+            } else if let Some(decl) = ast::TypeDecl::cast(node.clone()) {
                 implicit_super_constructor(db, sema, file, &decl)
             } else {
                 None
             };
             if let Some(definition) = resolved {
-                check(definition);
+                check(definition, Some(&node));
             }
         }
     }
@@ -360,6 +530,7 @@ fn check_package_access(
 
 fn check_moves(
     db: &dyn Db,
+    window: WindowScope,
     sema: &Semantics<'_>,
     moves: &[(FileId, String)],
 ) -> Result<(), Vec<String>> {
@@ -402,7 +573,7 @@ fn check_moves(
                 .unwrap_or_default();
             let package_private =
                 definition_flags(db, &definition).visibility() == Visibility::Package;
-            for reference in find_references_with_docs(db, &definition) {
+            for reference in find_references_with_docs(db, window, &definition) {
                 let Some(user) = base_db::source_file(db, reference.file_id) else {
                     continue;
                 };
@@ -434,7 +605,7 @@ fn check_moves(
             }
         }
     }
-    check_package_access(db, sema, moves, &mut push);
+    check_package_access(db, window, sema, moves, &mut push);
     if errors.is_empty() {
         Ok(())
     } else {
@@ -443,24 +614,34 @@ fn check_moves(
 }
 
 /// 把 `file_id` 移到包 `new_package`（点分形式，空串表示默认包）需要的修改。
-pub(crate) fn move_to_package(db: &dyn Db, file_id: FileId, new_package: &str) -> SourceChange {
-    move_files(db, &[(file_id, new_package.to_owned())])
+pub(crate) fn move_to_package(
+    db: &dyn Db,
+    window: WindowScope,
+    file_id: FileId,
+    new_package: &str,
+) -> SourceChange {
+    move_files(db, window, &[(file_id, new_package.to_owned())])
 }
 
 /// 同 `move_to_package`，但先检查无法安全改写的用法。
 pub(crate) fn move_to_package_checked(
     db: &dyn Db,
+    window: WindowScope,
     file_id: FileId,
     new_package: &str,
 ) -> Result<SourceChange, Vec<String>> {
     let moves = [(file_id, new_package.to_owned())];
-    check_moves(db, &Semantics::new(db), &moves)?;
-    Ok(move_files(db, &moves))
+    check_moves(db, window, &Semantics::new(db), &moves)?;
+    Ok(move_files(db, window, &moves))
 }
 
 /// 一起移动一批文件（移动 / 重命名整个目录时）：互相引用的文件按移动后的包处理，
 /// 不会给已经在同一个新包里的类补 import。
-pub(crate) fn move_files(db: &dyn Db, moves: &[(FileId, String)]) -> SourceChange {
+pub(crate) fn move_files(
+    db: &dyn Db,
+    window: WindowScope,
+    moves: &[(FileId, String)],
+) -> SourceChange {
     let sema = Semantics::new(db);
     // 被移动的文件 → 新包；被移动的类 → 新包
     let new_package_of_file: FxHashMap<FileId, &str> =
@@ -487,6 +668,7 @@ pub(crate) fn move_files(db: &dyn Db, moves: &[(FileId, String)]) -> SourceChang
     for (file_id, new_package) in moves {
         move_one(
             db,
+            window,
             &sema,
             *file_id,
             new_package,
@@ -584,15 +766,17 @@ fn replace_package_with_imports(text: &str, decl: TextRange, edits: &mut Vec<Tex
 /// 同 `move_files`，但先检查全限定引用、包私有类型和默认包的使用。
 pub(crate) fn move_files_checked(
     db: &dyn Db,
+    window: WindowScope,
     moves: &[(FileId, String)],
 ) -> Result<SourceChange, Vec<String>> {
-    check_moves(db, &Semantics::new(db), moves)?;
-    Ok(move_files(db, moves))
+    check_moves(db, window, &Semantics::new(db), moves)?;
+    Ok(move_files(db, window, moves))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn move_one(
     db: &dyn Db,
+    window: WindowScope,
     sema: &Semantics<'_>,
     file_id: FileId,
     new_package: &str,
@@ -644,7 +828,7 @@ fn move_one(
         let old_fqn = qualify(&old_package, &name);
         let new_fqn = qualify(new_package, &name);
 
-        let refs = find_references_with_docs(db, &Definition::Class(class));
+        let refs = find_references_with_docs(db, window, &Definition::Class(class));
         let mut user_files: FxHashSet<FileId> = FxHashSet::default();
         for reference in &refs {
             if reference.file_id != file_id {
