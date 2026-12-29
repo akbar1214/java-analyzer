@@ -284,6 +284,8 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   an exception event queued while a `continue` cancels its suspension is attributed by comparing
   the thread's top frame with the event location; when that location cannot be compared (native
   method, redefined class) the adapter may still stop at a later exception's location.
+  LocalDate, LocalTime and LocalDateTime summaries use only recognized bootstrap JDK
+  field layouts; unreadable or malformed values retain ordinary expandable object labels.
 
 ### Catch/finally code actions (OpenIDEA #682)
 
