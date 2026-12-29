@@ -291,6 +291,20 @@ impl Session {
                 lazy,
             });
         }
+        if crate::text_builder_summary::supported(&signature) {
+            let mut display = format!("{}@{id}", simple_name(&type_name));
+            if let Some(summary) = crate::text_builder_summary::summary(vm, id, class) {
+                display.push(' ');
+                display.push_str(&summary);
+            }
+            return Ok(Described {
+                value: display,
+                type_name,
+                reference: Some(VarRef::Object(id)),
+                indexed: None,
+                lazy: false,
+            });
+        }
         if signature == crate::optional_summary::SIGNATURE {
             let mut display = format!("{}@{id}", simple_name(&type_name));
             if let Some(summary) = crate::optional_summary::summary(vm, id, class) {

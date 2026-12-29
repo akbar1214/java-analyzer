@@ -289,6 +289,9 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   show empty/present and bounded boxed primitive or String values (up to 256 UTF-16
   code units). Other contents, unrecognized string layouts and larger strings show
   presence only; raw fields remain expandable.
+  Exact bootstrap StringBuilder/StringBuffer summaries read only their live
+  content, bounded to 256 UTF-16 code units; oversized or malformed contents
+  and unsupported layouts retain their ordinary expandable labels.
 
 ### Catch/finally code actions (OpenIDEA #682)
 
