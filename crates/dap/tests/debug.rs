@@ -707,6 +707,132 @@ fn collections_expand_to_their_elements() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Passive numeric summaries must retain object identity, precise decimal formatting
+/// and raw-field expansion in variables, watches and hover without running target code.
+#[test]
+fn big_numbers_have_passive_expandable_summaries() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("big-numbers");
+    let source = dir.join("src/demo/Numbers.java");
+    let fixture = r#"package demo;
+import java.math.*;
+public class Numbers {
+    static int calls;
+    static class Custom extends BigDecimal {
+        Custom() { super("123.4500"); }
+        @Override public String toString() { calls++; return "unexpected"; }
+    }
+    BigDecimal compact = new BigDecimal("123.4500");
+    BigDecimal negative = new BigDecimal("-123456789012345678901234567890.01230");
+    BigDecimal sentinel = new BigDecimal("-9223372036854775808");
+    BigDecimal exponent = new BigDecimal("1E+10");
+    BigDecimal tiny = new BigDecimal("0.00000012300");
+    BigDecimal zero = new BigDecimal("0.000000");
+    BigDecimal zeroExp = new BigDecimal("0E-7");
+    BigDecimal scaleMin = new BigDecimal(BigInteger.ONE, Integer.MIN_VALUE);
+    BigDecimal scaleMax = new BigDecimal(BigInteger.ZERO, Integer.MAX_VALUE);
+    BigInteger large = new BigInteger("18446744073709551616123456789");
+    BigInteger minus = large.negate();
+    BigInteger intZero = BigInteger.ZERO;
+    BigInteger huge = BigInteger.ONE.shiftLeft(4096);
+    BigDecimal hugeDecimal = new BigDecimal(huge, 3);
+    BigDecimal custom = new Custom();
+    BigDecimal absent = null;
+    Integer boxed = 42;
+    String text = "abc";
+    public static void main(String[] args) {
+        Numbers row = new Numbers();
+        System.out.println("calls=" + calls); // BREAK
+    }
+}
+"#;
+    write(&source, fixture);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let line = fixture
+        .lines()
+        .position(|s| s.contains("// BREAK"))
+        .unwrap()
+        + 1;
+
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Numbers", "projectRoot":dir, "classPaths":[out], "javaExec": java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source}, "breakpoints":[{"line":line}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    let locals = client.locals(frame);
+    let fields = client.variables(value_of(&locals, "row").2);
+    for (field, class, expected, raw_field) in [
+        ("compact", "BigDecimal", "123.4500", "scale"),
+        (
+            "negative",
+            "BigDecimal",
+            "-123456789012345678901234567890.01230",
+            "scale",
+        ),
+        ("sentinel", "BigDecimal", "-9223372036854775808", "scale"),
+        ("exponent", "BigDecimal", "1E+10", "scale"),
+        ("tiny", "BigDecimal", "1.2300E-7", "scale"),
+        ("zero", "BigDecimal", "0.000000", "scale"),
+        ("zeroExp", "BigDecimal", "0E-7", "scale"),
+        ("scaleMin", "BigDecimal", "1E+2147483648", "scale"),
+        ("scaleMax", "BigDecimal", "0E-2147483647", "scale"),
+        (
+            "large",
+            "BigInteger",
+            "18446744073709551616123456789",
+            "mag",
+        ),
+        (
+            "minus",
+            "BigInteger",
+            "-18446744073709551616123456789",
+            "mag",
+        ),
+        ("intZero", "BigInteger", "0", "mag"),
+        ("huge", "BigInteger", "", "mag"),
+        ("hugeDecimal", "BigDecimal", "", "scale"),
+        ("custom", "Numbers$Custom", "", "scale"),
+    ] {
+        let (_, label, reference) = value_of(&fields, field);
+        assert_eq!(after_id(label, class), expected, "{field}");
+        assert!(*reference > 0, "{field}");
+        value_of(&client.variables(*reference), raw_field);
+        for context in ["watch", "hover"] {
+            let evaluated = client.request(
+                "evaluate",
+                json!({
+                    "expression":format!("row.{field}"), "frameId":frame, "context":context
+                }),
+            );
+            assert_eq!(
+                after_id(evaluated["result"].as_str().unwrap(), class),
+                expected,
+                "{field} {context}"
+            );
+            let reference = evaluated["variablesReference"].as_i64().unwrap();
+            assert!(reference > 0, "{field} {context}");
+            value_of(&client.variables(reference), raw_field);
+        }
+    }
+    assert_eq!(value_of(&fields, "absent").1, "null");
+    assert_eq!(value_of(&fields, "boxed").1, "42");
+    assert_eq!(value_of(&fields, "text").1, "\"abc\"");
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_event("terminated");
+    assert!(client.output.contains("calls=0"), "{}", client.output);
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// Logical collection summaries must not confuse application backing
 /// fields with the virtual Map.Entry/Collection contract.
 #[test]
