@@ -284,8 +284,10 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   an exception event queued while a `continue` cancels its suspension is attributed by comparing
   the thread's top frame with the event location; when that location cannot be compared (native
   method, redefined class) the adapter may still stop at a later exception's location.
-  LocalDate, LocalTime and LocalDateTime summaries use only recognized bootstrap JDK
-  field layouts; unreadable or malformed values retain ordinary expandable object labels.
+  LocalDate, LocalTime, LocalDateTime, OffsetDateTime and ZonedDateTime summaries use
+  only recognized bootstrap JDK field layouts. Zone-region IDs are limited to 512
+  characters; unreadable, oversized or malformed values retain ordinary expandable
+  object labels. The held zone and offset are displayed without querying zone rules.
 
 ### Catch/finally code actions (OpenIDEA #682)
 
