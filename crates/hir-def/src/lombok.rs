@@ -2997,6 +2997,241 @@ mod tests {
     }
 
     #[test]
+    fn accessor_capitalization_matches_lombok() {
+        // These actual method names were obtained from Lombok 1.18.48 + javap.
+        let parse = |config: &super::LombokConfig| {
+            let root = CompilationUnit::parse(
+                r#"@lombok.Getter @lombok.Setter @lombok.With @lombok.AllArgsConstructor class A {
+                    String uShaped;
+                    String nA;
+                    String URL;
+                    String éXample;
+                    String xÉclair;
+                    String ǳValue;
+                    String ǳname;
+                    String qǅName;
+                    String ßharp;
+                    String აname;
+                    String აValue;
+                    String ᾀname;
+                    String 𐐨Value;
+                    boolean iReady;
+                    boolean isReady;
+                    Boolean iBoxed;
+                    @lombok.experimental.Accessors(prefix = "m") String mTShaped;
+                    @lombok.experimental.Accessors(fluent = true) String qName;
+                }"#,
+            )
+            .tree();
+            let (tree, _) = crate::lower::lower_file_with(&root, || "A.java".into(), config);
+            ClassData::clone(&tree.classes[0])
+        };
+        let check = |config: &super::LombokConfig, beanspec: bool| {
+            let data = parse(config);
+            let has_method = |name: &str, arity| {
+                assert!(
+                    data.methods
+                        .iter()
+                        .any(|m| m.name == name && m.params.len() == arity),
+                    "{name}/{arity} missing"
+                );
+            };
+            let fields = [
+                ("UShaped", "uShaped"),
+                ("NA", "nA"),
+                ("URL", "URL"),
+                ("ÉXample", "éXample"),
+                ("XÉclair", "xÉclair"),
+                ("ǱValue", "ǳValue"),
+                ("ǲname", "ǲname"),
+                ("QǅName", "QǅName"),
+                ("ßharp", "ßharp"),
+                ("აname", "აname"),
+                ("ᲐValue", "აValue"),
+                ("ᾈname", "ᾈname"),
+                ("𐐨Value", "𐐨Value"),
+                ("IBoxed", "iBoxed"),
+                ("TShaped", "tShaped"),
+            ];
+            for (basic, bean) in fields {
+                let suffix = if beanspec { bean } else { basic };
+                has_method(&format!("get{suffix}"), 0);
+                has_method(&format!("set{suffix}"), 1);
+                has_method(&format!("with{suffix}"), 1);
+            }
+            let suffix = if beanspec { "iReady" } else { "IReady" };
+            has_method(&format!("is{suffix}"), 0);
+            has_method(&format!("set{suffix}"), 1);
+            has_method(&format!("with{suffix}"), 1);
+            has_method("isReady", 0);
+            has_method("setReady", 1);
+            has_method("withReady", 1);
+            has_method("qName", 0);
+            has_method("qName", 1);
+            has_method(if beanspec { "withqName" } else { "withQName" }, 1);
+            assert_eq!(
+                data.methods.iter().filter(|m| !m.is_constructor).count(),
+                54
+            );
+        };
+        let mut config = super::LombokConfig::default();
+        check(&config, false);
+        config.apply_file("lombok.accessors.capitalization = beanspec");
+        check(&config, true);
+        config.apply_file("LOMBOK.ACCESSORS.CAPITALIZATION = BASIC");
+        check(&config, false);
+        config.apply_file("lombok.accessors.capitalization = Beanspec");
+        check(&config, true);
+        // Invalid enum values do not override the inherited setting.
+        config.apply_file(r#"lombok.accessors.capitalization = "basic""#);
+        check(&config, true);
+        config.apply_file("lombok.accessors.capitalization = bAsIc");
+        check(&config, true);
+        config.apply_file("clear lombok.accessors.capitalization");
+        check(&config, false);
+        config.apply_file(
+            "lombok.accessors.capitalization = beanspec
+lombok.getter.noIsPrefix = true",
+        );
+        let configured = parse(&config);
+        for name in [
+            "getiReady",
+            "setiReady",
+            "withiReady",
+            "getIsReady",
+            "setIsReady",
+            "withIsReady",
+        ] {
+            assert!(
+                configured.methods.iter().any(|m| m.name == name),
+                "{name} missing"
+            );
+        }
+    }
+
+    #[test]
+    fn beanspec_preserves_manual_accessor_collisions() {
+        let root = CompilationUnit::parse(
+            r#"@lombok.Getter @lombok.Setter @lombok.With @lombok.AllArgsConstructor class A {
+                String uShaped;
+                String éXample;
+                public String getUShaped() { return uShaped; }
+                public void setUShaped(String x) {}
+                public A withUShaped(String x) { return this; }
+                public String getÉXample() { return éXample; }
+                public void setÉXample(String x) {}
+                public A withÉXample(String x) { return this; }
+            }
+            @lombok.Builder(setterPrefix = "set") class B {
+                String uShaped;
+                public static class BBuilder {
+                    public BBuilder setUShaped(String x) { return this; }
+                }
+            }"#,
+        )
+        .tree();
+        let mut config = super::LombokConfig::default();
+        config.apply_file("lombok.accessors.capitalization = beanspec");
+        let (tree, _) = crate::lower::lower_file_with(&root, || "A.java".into(), &config);
+        let a = tree.classes.iter().find(|c| c.name == "A").unwrap();
+        assert_eq!(a.methods.iter().filter(|m| !m.is_constructor).count(), 6);
+        for name in [
+            "getUShaped",
+            "setUShaped",
+            "withUShaped",
+            "getÉXample",
+            "setÉXample",
+            "withÉXample",
+        ] {
+            assert!(a.methods.iter().any(|m| m.name == name), "{name} missing");
+        }
+        let b = tree.classes.iter().find(|c| c.name == "BBuilder").unwrap();
+        // Unlike ordinary accessors, the builder compares user methods by
+        // exact name and still generates setuShaped.
+        for name in ["setUShaped", "setuShaped"] {
+            assert!(b.methods.iter().any(|m| m.name == name), "{name} missing");
+        }
+    }
+
+    #[test]
+    fn builder_capitalization_matches_lombok() {
+        let source = r#"
+            @lombok.Builder(setterPrefix = "set") class A {
+                String uShaped;
+                @lombok.Singular("xItem") java.util.List<String> xItems;
+            }
+            @lombok.experimental.SuperBuilder(setterPrefix = "add") class B {
+                String uShaped;
+                @lombok.Singular("xItem") java.util.List<String> xItems;
+            }
+            class C {
+                @lombok.Builder(setterPrefix = "assign") static String make(String uShaped) { return uShaped; }
+            }
+            @lombok.Builder class D { String uShaped; @lombok.Singular("xItem") java.util.List<String> xItems; }
+        "#;
+        let parse = |config: &super::LombokConfig| {
+            let root = CompilationUnit::parse(source).tree();
+            let (tree, _) = crate::lower::lower_file_with(&root, || "A.java".into(), config);
+            tree
+        };
+        let check = |config: &super::LombokConfig, beanspec: bool| {
+            let tree = parse(config);
+            let (u, x, xs) = if beanspec {
+                ("uShaped", "xItem", "xItems")
+            } else {
+                ("UShaped", "XItem", "XItems")
+            };
+            for (class, prefix) in [
+                ("ABuilder", "set"),
+                ("BBuilder", "add"),
+                ("StringBuilder", "assign"),
+                ("DBuilder", ""),
+            ] {
+                let data = tree.classes.iter().find(|c| c.name == class).unwrap();
+                let expect = |name: String, arity| {
+                    assert!(
+                        data.methods
+                            .iter()
+                            .any(|m| m.name == name && m.params.len() == arity),
+                        "{class}.{name} missing"
+                    );
+                };
+                expect(
+                    if prefix.is_empty() {
+                        "uShaped".into()
+                    } else {
+                        format!("{prefix}{u}")
+                    },
+                    1,
+                );
+                if class != "StringBuilder" {
+                    expect(
+                        if prefix.is_empty() {
+                            "xItem".into()
+                        } else {
+                            format!("{prefix}{x}")
+                        },
+                        1,
+                    );
+                    expect(
+                        if prefix.is_empty() {
+                            "xItems".into()
+                        } else {
+                            format!("{prefix}{xs}")
+                        },
+                        1,
+                    );
+                    expect(format!("clear{xs}"), 0);
+                }
+            }
+        };
+        let mut config = super::LombokConfig::default();
+        check(&config, false);
+        config.apply_file("lombok.accessors.capitalization = BEANSPEC");
+        check(&config, true);
+    }
+
+    #[test]
     fn accessor_prefixes() {
         let text = "@lombok.Getter @lombok.Setter @lombok.experimental.Accessors(prefix = {\"m\", \"_\"}, chain = true) class F { String mName; boolean mActive; String _id; String other; String mixed; }";
         let data = class_of(text, "F");
