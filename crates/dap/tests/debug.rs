@@ -2181,6 +2181,159 @@ fn evaluate_conditional_uses_known_primitive_types_without_evaluating_other_bran
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// UTC instants, durations and periods retain their exact canonical text
+/// and remain expandable without executing any debuggee code.
+#[test]
+fn instant_duration_period_have_passive_summaries() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("temporal-values");
+    let source = dir.join("src/demo/TemporalValues.java");
+    let fixture = r#"package demo;
+import java.time.*;
+public class TemporalValues {
+    static int calls;
+    static class Imposter {
+        long seconds = 0;
+        int nanos = 1;
+        @Override public String toString() { calls++; return "fake"; }
+    }
+    Instant epoch = Instant.EPOCH;
+    Instant beforeEpoch = Instant.ofEpochSecond(-1, 1);
+    Instant milli = Instant.ofEpochSecond(0,123000000);
+    Instant micro = Instant.ofEpochSecond(0,123400000);
+    Instant leap = Instant.ofEpochSecond(951782400,123456700);
+    Instant minInstant = Instant.MIN;
+    Instant maxInstant = Instant.MAX;
+    Duration zero = Duration.ZERO;
+    Duration hour = Duration.ofHours(1);
+    Duration positive = Duration.ofSeconds(3661, 100);
+    Duration negative = Duration.ofSeconds(-3601, 500000000);
+    Duration minuteCarry = Duration.ofSeconds(-3600, 500000000);
+    Duration negativeFraction = Duration.ofSeconds(-1, 500000000);
+    Duration minDuration = Duration.ofSeconds(Long.MIN_VALUE, 1);
+    Duration maxDuration = Duration.ofSeconds(Long.MAX_VALUE, 999999999);
+    Period zeroPeriod = Period.ZERO;
+    Period mixed = Period.of(-1, 12, -3);
+    Period extreme = Period.of(Integer.MIN_VALUE, Integer.MAX_VALUE, -1);
+    java.util.Date date = new java.util.Date(1000);
+    Imposter fake = new Imposter();
+    Instant missing = null;
+    Integer boxed = 42;
+    String text = "abc";
+    public static void main(String[] args) {
+        TemporalValues row = new TemporalValues();
+        System.out.println("calls=" + calls); // BREAK
+    }
+}
+"#;
+    write(&source, fixture);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let line = fixture
+        .lines()
+        .position(|s| s.contains("// BREAK"))
+        .unwrap()
+        + 1;
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.TemporalValues", "projectRoot":dir, "classPaths":[out], "javaExec":java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source}, "breakpoints":[{"line":line}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    let locals = client.locals(frame);
+    let fields = client.variables(value_of(&locals, "row").2);
+    for (field, class, expected, raw_field) in [
+        ("epoch", "Instant", "1970-01-01T00:00:00Z", "seconds"),
+        (
+            "beforeEpoch",
+            "Instant",
+            "1969-12-31T23:59:59.000000001Z",
+            "seconds",
+        ),
+        ("milli", "Instant", "1970-01-01T00:00:00.123Z", "nanos"),
+        ("micro", "Instant", "1970-01-01T00:00:00.123400Z", "nanos"),
+        (
+            "leap",
+            "Instant",
+            "2000-02-29T00:00:00.123456700Z",
+            "seconds",
+        ),
+        (
+            "minInstant",
+            "Instant",
+            "-1000000000-01-01T00:00:00Z",
+            "seconds",
+        ),
+        (
+            "maxInstant",
+            "Instant",
+            "+1000000000-12-31T23:59:59.999999999Z",
+            "seconds",
+        ),
+        ("zero", "Duration", "PT0S", "seconds"),
+        ("hour", "Duration", "PT1H", "seconds"),
+        ("positive", "Duration", "PT1H1M1.0000001S", "nanos"),
+        ("negative", "Duration", "PT-1H-0.5S", "seconds"),
+        ("minuteCarry", "Duration", "PT-59M-59.5S", "seconds"),
+        ("negativeFraction", "Duration", "PT-0.5S", "seconds"),
+        (
+            "minDuration",
+            "Duration",
+            "PT-2562047788015215H-30M-7.999999999S",
+            "seconds",
+        ),
+        (
+            "maxDuration",
+            "Duration",
+            "PT2562047788015215H30M7.999999999S",
+            "seconds",
+        ),
+        ("zeroPeriod", "Period", "P0D", "years"),
+        ("mixed", "Period", "P-1Y12M-3D", "months"),
+        ("extreme", "Period", "P-2147483648Y2147483647M-1D", "days"),
+        ("fake", "TemporalValues$Imposter", "", "seconds"),
+    ] {
+        let (_, label, reference) = value_of(&fields, field);
+        assert_eq!(after_id(label, class), expected, "{field}");
+        assert!(*reference > 0, "{field}");
+        value_of(&client.variables(*reference), raw_field);
+        for context in ["watch", "hover"] {
+            let evaluated = client.request(
+                "evaluate",
+                json!({"expression":format!("row.{field}"), "frameId":frame, "context":context}),
+            );
+            assert_eq!(
+                after_id(evaluated["result"].as_str().unwrap(), class),
+                expected,
+                "{field} {context}"
+            );
+            let reference = evaluated["variablesReference"].as_i64().unwrap();
+            assert!(reference > 0, "{field} {context}");
+            value_of(&client.variables(reference), raw_field);
+        }
+    }
+    // java.util.Date is a separate mutable legacy layout; its raw fields
+    // must remain available, independently of any future summary.
+    let date = value_of(&fields, "date");
+    assert!(date.2 > 0);
+    value_of(&client.variables(date.2), "fastTime");
+    assert_eq!(value_of(&fields, "missing").1, "null");
+    assert_eq!(value_of(&fields, "boxed").1, "42");
+    assert_eq!(value_of(&fields, "text").1, "\"abc\"");
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_event("terminated");
+    assert!(client.output.contains("calls=0"), "{}", client.output);
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// 同名的类由两个 ClassLoader 各载入一份：静态字段要读当前对象自己那份，不是 JVM 里同名的第一个。
 #[test]
 fn evaluate_static_fields_with_the_same_class_in_two_class_loaders() {
