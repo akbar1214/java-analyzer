@@ -61,7 +61,7 @@ use std::{
 
 use base_db::{
     salsa::{self, Setter},
-    workspace, FileEntry, ProjectGraph, ScopeContents, SourceFile, WindowFiles, WindowProject,
+    workspace, Db, FileEntry, ProjectGraph, ScopeContents, SourceFile, WindowFiles, WindowProject,
 };
 use ide_db::RootDatabase;
 use rayon::prelude::*;
@@ -610,6 +610,13 @@ impl AnalysisHost {
 /// 多出约 10 ms，五千个文件时约 3 ms。
 const MEDIUM_DURABILITY_FILES: usize = 5000;
 
+fn refactor_error(message: String) -> Vec<RefactorProblem> {
+    vec![RefactorProblem {
+        severity: RefactorSeverity::Error,
+        message,
+    }]
+}
+
 /// 数据库的只读快照。所有方法都可能因为宿主写入而被取消。
 #[derive(Debug, Clone)]
 pub struct Analysis {
@@ -887,7 +894,7 @@ impl Analysis {
     pub fn hover(&self, position: FilePosition) -> Cancellable<Option<RangeInfo<HoverResult>>> {
         self.with_db(|db| match Self::config_file(db, position.file_id) {
             Some(r) => config_file::hover(db, &r, position.offset),
-            None => hover::hover(db, position),
+            None => hover::hover(db, self.scope, position),
         })
     }
 
@@ -902,7 +909,7 @@ impl Analysis {
     ) -> Cancellable<Option<RangeInfo<Vec<NavigationTarget>>>> {
         self.with_db(|db| match Self::config_file(db, position.file_id) {
             Some(r) => config_file::goto_definition(db, &r, position.offset),
-            None => navigation::goto_definition(db, position),
+            None => navigation::goto_definition(db, self.scope, position),
         })
     }
 
@@ -924,7 +931,7 @@ impl Analysis {
         &self,
         position: FilePosition,
     ) -> Cancellable<Option<RangeInfo<Vec<NavigationTarget>>>> {
-        self.with_db(|db| navigation::goto_implementation(db, position))
+        self.with_db(|db| navigation::goto_implementation(db, self.scope, position))
     }
 
     pub fn find_all_refs(
@@ -934,24 +941,33 @@ impl Analysis {
     ) -> Cancellable<Option<Vec<ReferenceItem>>> {
         self.with_db(|db| match Self::config_file(db, position.file_id) {
             Some(r) => config_file::find_all_refs(db, &r, position.offset, include_declaration),
-            None => {
-                references::find_all_refs_cached(db, &self.usages, position, include_declaration)
-                    .map(|mut refs| {
-                        refs.extend(references::config_keys_of(db, position));
-                        refs
-                    })
-            }
+            None => references::find_all_refs_cached(
+                db,
+                self.scope,
+                &self.usages,
+                position,
+                include_declaration,
+            )
+            .map(|mut refs| {
+                refs.extend(references::config_keys_of(db, self.scope, position));
+                refs
+            }),
         })
     }
 
     /// 光标下的符号是依赖库里的符号时，它的类和成员名（见 [`LibraryTarget`]）。
     pub fn library_target(&self, position: FilePosition) -> Cancellable<Option<LibraryTarget>> {
-        self.with_db(|db| references::library_target(db, position))
+        self.with_db(|db| references::library_target(db, self.scope, position))
     }
 
     /// 当前各平台的类路径。
     pub fn class_paths(&self) -> Cancellable<Arc<base_db::ClassPaths>> {
         self.with_db(|db| workspace(db).class_paths(db).clone())
+    }
+
+    /// 类路径容器 `container`（全局编号）是否在发起请求的窗口的类路径上。
+    pub fn has_container(&self, container: u32) -> Cancellable<bool> {
+        self.with_db(|db| self.scope.has_container(db, container))
     }
 
     /// 语义查找用法（#181）：访问方式和用法种类，`scope` 可以排除打开的库源码。
@@ -967,13 +983,20 @@ impl Analysis {
                     usages,
                     complete: true,
                 }),
-            None => references::find_usages(db, &self.usages, position, scope, include_declaration)
-                .map(|mut found| {
-                    found
-                        .usages
-                        .extend(references::config_keys_of(db, position));
-                    found
-                }),
+            None => references::find_usages(
+                db,
+                self.scope,
+                &self.usages,
+                position,
+                scope,
+                include_declaration,
+            )
+            .map(|mut found| {
+                found
+                    .usages
+                    .extend(references::config_keys_of(db, self.scope, position));
+                found
+            }),
         })
     }
 
@@ -1075,7 +1098,7 @@ impl Analysis {
     }
 
     pub fn incoming_calls(&self, key: &DefKey, from: Option<FileId>) -> Cancellable<Vec<CallItem>> {
-        self.with_db(|db| hierarchy::incoming_calls(db, key_platform(db, from), key))
+        self.with_db(|db| hierarchy::incoming_calls(db, self.scope, key_platform(db, from), key))
     }
 
     pub fn outgoing_calls(&self, key: &DefKey, from: Option<FileId>) -> Cancellable<Vec<CallItem>> {
@@ -1102,17 +1125,17 @@ impl Analysis {
         key: &DefKey,
         from: Option<FileId>,
     ) -> Cancellable<Vec<NavigationTarget>> {
-        self.with_db(|db| hierarchy::subtypes(db, key_platform(db, from), key))
+        self.with_db(|db| hierarchy::subtypes(db, self.scope, key_platform(db, from), key))
     }
 
     /// Pull Members Up 对话框：类、可以上移的成员和父类型。
     pub fn pull_up_info(&self, position: FilePosition) -> Cancellable<Option<HierarchyInfo>> {
-        self.with_db(|db| hierarchy_refactor::pull_up_info(db, position))
+        self.with_db(|db| hierarchy_refactor::pull_up_info(db, self.scope, position))
     }
 
     /// Push Members Down 对话框：类、可以下移的成员和直接子类。
     pub fn push_down_info(&self, position: FilePosition) -> Cancellable<Option<HierarchyInfo>> {
-        self.with_db(|db| hierarchy_refactor::push_down_info(db, position))
+        self.with_db(|db| hierarchy_refactor::push_down_info(db, self.scope, position))
     }
 
     /// 把选中的成员上移到 `target`；服务器按当前文本重新计算。
@@ -1122,7 +1145,10 @@ impl Analysis {
         target: &str,
         members: &[HierarchyChoice],
     ) -> Cancellable<Result<SourceChange, Vec<String>>> {
-        self.with_db(|db| hierarchy_refactor::pull_up_edit(db, position, target, members))
+        self.with_db(|db| {
+            let change = hierarchy_refactor::pull_up_edit(db, position, target, members)?;
+            self.own_change(db, change).map_err(|m| vec![m])
+        })
     }
 
     /// 把选中的成员下移到直接子类。
@@ -1131,7 +1157,41 @@ impl Analysis {
         position: FilePosition,
         members: &[HierarchyChoice],
     ) -> Cancellable<Result<HierarchyEdit, Vec<String>>> {
-        self.with_db(|db| hierarchy_refactor::push_down_edit(db, position, members))
+        self.with_db(|db| {
+            let (change, warnings) =
+                hierarchy_refactor::push_down_edit(db, self.scope, position, members)?;
+            Ok((self.own_change(db, change).map_err(|m| vec![m])?, warnings))
+        })
+    }
+
+    /// `change` 要改的文件里，只属于别的窗口的第一个：单独打开这个窗口的工程时，那里是依赖库，
+    /// 或者根本没有。
+    fn foreign_file(&self, db: &dyn Db, change: &SourceChange) -> Option<SourceFile> {
+        if self.scope == WindowScope::All {
+            return None;
+        }
+        let edits = change.edits.iter().map(|(file, _)| *file);
+        let renames = change.file_renames.iter().map(|(file, _)| *file);
+        let creates = change.file_creates.iter().map(|(file, ..)| *file);
+        edits
+            .chain(renames)
+            .chain(creates)
+            .filter(|file| !self.scope.has_file(db, *file))
+            .filter_map(|file| base_db::file_entry(db, file))
+            .find(|entry| matches!(entry.kind, FileKind::Workspace { .. }))
+            .map(|entry| entry.source)
+    }
+
+    /// `change`，或者它要改别的窗口的文件时的错误信息。
+    fn own_change(&self, db: &dyn Db, change: SourceChange) -> Result<SourceChange, String> {
+        match self.foreign_file(db, &change) {
+            Some(file) => Err(base_db::tr!(
+                "`{}.java` 属于在另一个窗口打开的工程，不能在这个窗口里修改",
+                "`{}.java` belongs to a project open in another window and cannot be changed from this one",
+                file.name(db)
+            )),
+            None => Ok(change),
+        }
     }
 
     /// Move 对话框：可以移动的元素和它的目标。
@@ -1146,7 +1206,11 @@ impl Analysis {
         choice: &MoveChoice,
         expected_kind: MoveKind,
     ) -> Cancellable<move_refactoring::MoveEditResult> {
-        self.with_db(|db| move_refactoring::move_edit(db, position, choice, expected_kind))
+        self.with_db(|db| {
+            let (change, warnings) =
+                move_refactoring::move_edit(db, self.scope, position, choice, expected_kind)?;
+            Ok((self.own_change(db, change).map_err(|m| vec![m])?, warnings))
+        })
     }
 
     /// 重命名前的检查：返回可以重命名的范围和当前名字，或者不能重命名的原因。
@@ -1162,12 +1226,19 @@ impl Analysis {
         position: FilePosition,
         new_name: &str,
     ) -> Cancellable<Result<SourceChange, String>> {
-        self.with_db(|db| rename::rename(db, position, new_name))
+        self.with_db(|db| {
+            let change = rename::rename(db, self.scope, position, new_name)?;
+            self.own_change(db, change)
+        })
     }
 
     /// 光标 / 选区处可用的代码操作。
     pub fn assists(&self, range: FileRange) -> Cancellable<Vec<Assist>> {
-        self.with_db(|db| assists::assists(db, range, self.scope))
+        self.with_db(|db| {
+            let mut assists = assists::assists(db, range, self.scope);
+            assists.retain(|assist| self.foreign_file(db, &assist.change).is_none());
+            assists
+        })
     }
 
     /// 提取接口对话框的数据：候选接口名、包和可以提取的方法。
@@ -1207,14 +1278,15 @@ impl Analysis {
         abstract_members: &[String],
     ) -> Cancellable<Result<SourceChange, Vec<RefactorProblem>>> {
         self.with_db(|db| {
-            hierarchy_refactor::extract_superclass::edit(
+            let change = hierarchy_refactor::extract_superclass::edit(
                 db,
                 position,
                 name,
                 package,
                 members,
                 abstract_members,
-            )
+            )?;
+            self.own_change(db, change).map_err(refactor_error)
         })
     }
 
@@ -1223,7 +1295,7 @@ impl Analysis {
         &self,
         position: FilePosition,
     ) -> Cancellable<Option<InvertBooleanInfo>> {
-        self.with_db(|db| assists::invert_boolean_info(db, position))
+        self.with_db(|db| assists::invert_boolean_info(db, self.scope, position))
     }
 
     /// 按对话框里的新名字计算 Invert Boolean 的编辑；服务器不保存 Info 的状态。
@@ -1232,7 +1304,10 @@ impl Analysis {
         position: FilePosition,
         new_name: &str,
     ) -> Cancellable<Result<SourceChange, Vec<RefactorProblem>>> {
-        self.with_db(|db| assists::invert_boolean_edit(db, position, new_name))
+        self.with_db(|db| {
+            let change = assists::invert_boolean_edit(db, self.scope, position, new_name)?;
+            self.own_change(db, change).map_err(refactor_error)
+        })
     }
 
     /// Introduce Parameter Object 对话框的数据：光标处方法的形参、建议的类名和不能改写的地方。
@@ -1240,7 +1315,9 @@ impl Analysis {
         &self,
         position: FilePosition,
     ) -> Cancellable<Option<ParameterObjectInfo>> {
-        self.with_db(|db| change_signature::introduce_parameter_object_info(db, position))
+        self.with_db(|db| {
+            change_signature::introduce_parameter_object_info(db, self.scope, position)
+        })
     }
 
     /// 按对话框的选择计算 Introduce Parameter Object 的编辑；服务器不保存 Info 的状态。
@@ -1249,7 +1326,12 @@ impl Analysis {
         position: FilePosition,
         request: &IntroduceParameterObjectRequest,
     ) -> Cancellable<Result<SourceChange, Vec<RefactorProblem>>> {
-        self.with_db(|db| change_signature::introduce_parameter_object_edit(db, position, request))
+        self.with_db(|db| {
+            let change = change_signature::introduce_parameter_object_edit(
+                db, self.scope, position, request,
+            )?;
+            self.own_change(db, change).map_err(refactor_error)
+        })
     }
 
     /// 光标处的声明的签名被改过（`tracker` 是这个文件的签名记录）：按新签名更新用法的操作。
@@ -1258,7 +1340,11 @@ impl Analysis {
         range: FileRange,
         tracker: &SignatureTracker,
     ) -> Cancellable<Option<SignatureUpdate>> {
-        self.with_db(|db| change_signature::change_signature(db, range, tracker))
+        self.with_db(|db| {
+            let mut update = change_signature::change_signature(db, self.scope, range, tracker)?;
+            update.change = update.change.and_then(|change| self.own_change(db, change));
+            Some(update)
+        })
     }
 
     /// 修改签名对话框要显示的当前签名。
@@ -1275,7 +1361,11 @@ impl Analysis {
         position: FilePosition,
         request: &ChangeSignatureRequest,
     ) -> Cancellable<Result<SourceChange, String>> {
-        self.with_db(|db| change_signature::change_signature_edit(db, position, request))
+        self.with_db(|db| {
+            let change =
+                change_signature::change_signature_edit(db, self.scope, position, request)?;
+            self.own_change(db, change)
+        })
     }
 
     /// 文件 `file_id` 的 `range` 即将被替换成长度为 `insert_len` 的文本：先让签名记录看一眼
@@ -1373,12 +1463,12 @@ impl Analysis {
 
     /// 把一个源文件移到另一个包（点分形式）时需要同步的修改：package 声明和各处的 import。
     pub fn move_to_package(&self, file_id: FileId, new_package: &str) -> Cancellable<SourceChange> {
-        self.with_db(|db| move_class::move_to_package(db, file_id, new_package))
+        self.with_db(|db| move_class::move_to_package(db, self.scope, file_id, new_package))
     }
 
     /// 一起移动一批文件：`(文件, 新包)`。
     pub fn move_files(&self, moves: &[(FileId, String)]) -> Cancellable<SourceChange> {
-        self.with_db(|db| move_class::move_files(db, moves))
+        self.with_db(|db| move_class::move_files(db, self.scope, moves))
     }
 
     /// 和 `move_files` 相同，但先检查全限定引用、包私有类型和默认包等无法安全改写的用法。
@@ -1386,7 +1476,10 @@ impl Analysis {
         &self,
         moves: &[(FileId, String)],
     ) -> Cancellable<Result<SourceChange, Vec<String>>> {
-        self.with_db(|db| move_class::move_files_checked(db, moves))
+        self.with_db(|db| {
+            let change = move_class::move_files_checked(db, self.scope, moves)?;
+            self.own_change(db, change).map_err(|m| vec![m])
+        })
     }
 
     /// 文件的包名（点分形式）；默认包为空串。
@@ -1496,7 +1589,7 @@ impl Analysis {
         position: FilePosition,
         kind: CodeLensKind,
     ) -> Cancellable<usize> {
-        self.with_db(|db| code_lens::code_lens_count(db, &self.usages, position, kind))
+        self.with_db(|db| code_lens::code_lens_count(db, self.scope, &self.usages, position, kind))
     }
 
     /// 依赖库里的类在哪里能找到源码。

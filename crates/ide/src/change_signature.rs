@@ -23,7 +23,7 @@
 //!
 //! 方法引用只在形参列表没变（只改了名字、返回类型或形参名）时改名；否则拒绝并说明位置。
 
-use base_db::{Db, SourceFile};
+use base_db::{Db, SourceFile, WindowScope};
 use hir::{
     class_data, infer, is_assignable, method_sig, ClassId, ClassKind, Definition, LocalData,
     LocalKind, MethodId, Resolution, Semantics, Ty, Visibility,
@@ -773,6 +773,7 @@ fn local_in_scope(root: &SyntaxNode, local: &LocalData, offset: TextSize) -> boo
 
 pub(crate) fn change_signature(
     db: &dyn Db,
+    window: WindowScope,
     range: FileRange,
     tracker: &SignatureTracker,
 ) -> Option<SignatureUpdate> {
@@ -812,7 +813,7 @@ pub(crate) fn change_signature(
     if old.is_ctor != new.is_ctor || old.same_as(&new) {
         return None;
     }
-    let change = Refactoring::new(db, file, &decl, &old, &new).and_then(|r| r.run());
+    let change = Refactoring::new(db, window, file, &decl, &old, &new).and_then(|r| r.run());
     if change.as_ref().is_ok_and(|c| c.is_empty()) {
         return None;
     }
@@ -1028,15 +1029,17 @@ fn body_local_conflict(
 /// `java-analyzer/changeSignature` 的底层查询：用当前文本和对话框的签名重新计算。
 pub(crate) fn change_signature_edit(
     db: &dyn Db,
+    window: WindowScope,
     position: crate::FilePosition,
     request: &ChangeSignatureRequest,
 ) -> Result<SourceChange, String> {
-    change_signature_edit_with(db, position, request, None)
+    change_signature_edit_with(db, window, position, request, None)
 }
 
 /// `pack` 不为空时是 Introduce Parameter Object：请求里新增的那个形参由 `pack` 里的实参打包而成。
 fn change_signature_edit_with(
     db: &dyn Db,
+    window: WindowScope,
     position: crate::FilePosition,
     request: &ChangeSignatureRequest,
     pack: Option<&Pack>,
@@ -1209,7 +1212,7 @@ fn change_signature_edit_with(
         .unwrap_or_else(|| header.end());
     let range = TextRange::new(header.start(), end);
     let current = &file.text(db)[usize::from(range.start())..usize::from(range.end())];
-    let mut refactoring = Refactoring::new(db, file, &decl, &old, &new)?;
+    let mut refactoring = Refactoring::new(db, window, file, &decl, &old, &new)?;
     if let Some(pack) = pack {
         refactoring.mapping = mapping;
         refactoring.pack = Some(pack.clone());
@@ -1220,8 +1223,86 @@ fn change_signature_edit_with(
     refactoring.run()
 }
 
+/// Resolve a dialog-supplied throws list in the original declaration's
+/// actual lexical scope, not the synthetic tree used to parse the text.
+fn resolve_exceptions(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    decl: &SyntaxNode,
+    exceptions: &[String],
+) -> Option<Vec<Ty>> {
+    if exceptions.is_empty() {
+        return Some(Vec::new());
+    }
+    let text = format!(
+        "class __Throws {{ void f() throws {} {{}} }}",
+        exceptions.join(", ")
+    );
+    let parse = ast::CompilationUnit::parse(&text);
+    if !parse.errors().is_empty() {
+        return None;
+    }
+    let clause = parse
+        .syntax_node()
+        .descendants()
+        .find_map(ast::ThrowsClause::cast)?;
+    let scope = sema.type_scope(file, decl);
+    let types: Vec<Ty> = clause
+        .types()
+        .map(|ty| hir::lower_type_ref(db, &scope, &hir::lower_type(&ty)))
+        .collect();
+    (types.len() == exceptions.len()).then_some(types)
+}
+
+fn checked_throws_additions(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    decl: &SyntaxNode,
+    old: &Sig,
+    new: &Sig,
+) -> Result<Vec<Ty>, String> {
+    // The edit-tracker intentionally does not record the old throws clause
+    // unless it has that text. Do not manufacture a previous declaration.
+    let (Some(old), Some(new)) = (&old.throws, &new.throws) else {
+        return Ok(Vec::new());
+    };
+    if old == new || new.iter().all(|ty| old.contains(ty)) {
+        return Ok(Vec::new());
+    }
+    let unresolved = || {
+        base_db::tr!(
+        "无法确定新增异常的类型，请先解析异常类型",
+        "Cannot establish the type of an added exception; resolve its type before changing the signature"
+    )
+    };
+    let old_types = resolve_exceptions(db, sema, file, decl, old).ok_or_else(unresolved)?;
+    let new_types = resolve_exceptions(db, sema, file, decl, new).ok_or_else(unresolved)?;
+    let platform = hir::Platform::of_file(db, file);
+    let mut additions = Vec::new();
+    for (written, ty) in new.iter().zip(new_types) {
+        if old.contains(written) {
+            continue;
+        }
+        let checked =
+            ide_diagnostics::checked_exception_type(db, file, &ty).ok_or_else(unresolved)?;
+        if checked
+            && !old_types.iter().any(|old| {
+                !old.contains_unknown()
+                    && matches!(old, Ty::Class(..))
+                    && hir::is_subtype(db, platform, &ty, old)
+            })
+        {
+            additions.push(ty);
+        }
+    }
+    Ok(additions)
+}
+
 struct Refactoring<'a> {
     db: &'a dyn Db,
+    window: WindowScope,
     sema: Semantics<'a>,
     file: SourceFile,
     decl: SyntaxNode,
@@ -1231,6 +1312,7 @@ struct Refactoring<'a> {
     mapping: Vec<Option<usize>>,
     old_tys: Vec<Ty>,
     new_tys: Vec<Ty>,
+    added_checked_exceptions: Vec<Ty>,
     /// 覆写链上（按旧签名）的方法，第一个是被修改的方法本身
     family: Vec<MethodId>,
     family_classes: Vec<ClassId>,
@@ -1252,6 +1334,7 @@ struct Refactoring<'a> {
 impl<'a> Refactoring<'a> {
     fn new(
         db: &'a dyn Db,
+        window: WindowScope,
         file: SourceFile,
         decl: &SyntaxNode,
         old: &'a Sig,
@@ -1284,11 +1367,13 @@ impl<'a> Refactoring<'a> {
         let old_tys: Vec<Ty> = old.params.iter().map(lower).collect();
         let new_tys: Vec<Ty> = new.params.iter().map(lower).collect();
 
+        let mut added_checked_exceptions =
+            checked_throws_additions(db, &sema, file, decl, old, new)?;
         let private = method_data.flags.visibility() == Visibility::Private;
         let overridable = !method_data.is_constructor && !method_data.flags.is_static() && !private;
         let mut family = vec![method];
         if overridable {
-            family.extend(old_family(db, method, &old.name, &old_tys));
+            family.extend(old_family(db, window, method, &old.name, &old_tys));
         }
         for member in &family[1..] {
             let is_source = class_data(db, member.class).is_some_and(|d| d.is_source);
@@ -1302,10 +1387,45 @@ impl<'a> Refactoring<'a> {
                 ));
             }
         }
+        if old
+            .throws
+            .as_ref()
+            .zip(new.throws.as_ref())
+            .is_some_and(|(old, new)| old != new)
+        {
+            // Replacing the family's throws lists can widen an override even
+            // when the newly added exception is narrower than an exception
+            // already declared on the edited base method.
+            for member in &family[1..] {
+                let Some(source) = Definition::Method(*member).source(db) else {
+                    continue;
+                };
+                let root = base_db::parse(db, source.file).syntax_node();
+                let Some(member_decl) = covering_decl(&root, source.full_range) else {
+                    continue;
+                };
+                let Some(member_sig) = sig_of(&member_decl) else {
+                    continue;
+                };
+                for ty in checked_throws_additions(
+                    db,
+                    &sema,
+                    source.file,
+                    &member_decl,
+                    &member_sig,
+                    new,
+                )? {
+                    if !added_checked_exceptions.contains(&ty) {
+                        added_checked_exceptions.push(ty);
+                    }
+                }
+            }
+        }
         let mut family_classes: Vec<ClassId> = family.iter().map(|m| m.class).collect();
         family_classes.dedup();
         Ok(Refactoring {
             db,
+            window,
             sema,
             file,
             decl: decl.clone(),
@@ -1315,6 +1435,7 @@ impl<'a> Refactoring<'a> {
             mapping,
             old_tys,
             new_tys,
+            added_checked_exceptions,
             family,
             family_classes,
             in_enum: data.kind == ClassKind::Enum,
@@ -1378,7 +1499,7 @@ impl<'a> Refactoring<'a> {
                 .iter()
                 .map(|class| (*class, SmolStr::new(&self.old.name), self.old.params.len()))
                 .collect();
-            for (file, method) in diamond_anonymous_overrides_by_key(db, &keys) {
+            for (file, method) in diamond_anonymous_overrides_by_key(db, self.window, &keys) {
                 let root = base_db::parse(db, file).syntax_node();
                 if let Some(member_decl) = covering_decl(&root, method.full_range) {
                     self.rewrite_override(file, &member_decl)?;
@@ -1398,11 +1519,73 @@ impl<'a> Refactoring<'a> {
         self.edits.finish(db)
     }
 
+    fn unhandled_exception_error(&self, file: SourceFile, at: TextSize) -> String {
+        base_db::tr!(
+            "{} 处的用法不能确认处理新增受检异常；请先调整调用者的 catch 或 throws",
+            "The usage at {} cannot be verified to handle the added checked exception; adjust its catch or throws first",
+            location(self.db, file, at)
+        )
+    }
+
+    fn ensure_exception_coverage(
+        &self,
+        file: SourceFile,
+        site: &SyntaxNode,
+        implicit_super: bool,
+    ) -> Result<(), String> {
+        if self.added_checked_exceptions.is_empty() {
+            return Ok(());
+        }
+        // A recursive call in a declaration rewritten by this refactoring
+        // gets the new throws clause itself. Lambda/reference contracts and
+        // nested-class members do not inherit that protection.
+        if !implicit_super && site.kind() != SyntaxKind::METHOD_REF {
+            let caller = site
+                .ancestors()
+                .skip(1)
+                .take_while(|node| {
+                    !matches!(
+                        node.kind(),
+                        SyntaxKind::CLASS_BODY | SyntaxKind::LAMBDA_EXPR
+                    )
+                })
+                .find(|node| {
+                    matches!(
+                        node.kind(),
+                        SyntaxKind::METHOD_DECL | SyntaxKind::CONSTRUCTOR_DECL
+                    )
+                });
+            if caller
+                .and_then(|decl| {
+                    self.sema
+                        .method_of_decl(file, &decl)
+                        .or_else(|| self.sema.local_class_method(file, &decl))
+                })
+                .is_some_and(|method| self.family.contains(&method))
+            {
+                return Ok(());
+            }
+        }
+        if self.added_checked_exceptions.iter().all(|ty| {
+            ide_diagnostics::hypothetical_exception_is_handled(
+                self.db,
+                file,
+                site,
+                ty,
+                implicit_super,
+            ) == Some(true)
+        }) {
+            Ok(())
+        } else {
+            Err(self.unhandled_exception_error(file, site.text_range().start()))
+        }
+    }
+
     /// 子类构造器里没有写 `super(...)` / `this(...)` 时，编译器会补一个无参的 `super()`。
     /// 构造器新增了必填形参时，把实参补进这些隐式调用。
     fn rewrite_implicit_super_calls(&mut self) -> Result<(), String> {
         let db = self.db;
-        for class in all_subclasses(db, self.method.class) {
+        for class in all_subclasses(db, self.window, self.method.class) {
             if class == self.method.class
                 || !hir::direct_supers(db, class).contains(&self.method.class)
             {
@@ -1434,6 +1617,14 @@ impl<'a> Refactoring<'a> {
                 .filter_map(ast::ConstructorDecl::cast)
                 .collect();
             if ctors.is_empty() {
+                if !self.added_checked_exceptions.is_empty()
+                    && self.constructor_wins(source.file, &[])
+                {
+                    return Err(self.unhandled_exception_error(
+                        source.file,
+                        type_decl.syntax().text_range().start(),
+                    ));
+                }
                 if !self.new.fits(0) && self.constructor_wins(source.file, &[]) {
                     return Err(base_db::tr!(
                         "{} 没有声明构造器，无法把新的实参传给父类；请先添加一个调用 super(...) 的构造器",
@@ -1451,7 +1642,13 @@ impl<'a> Refactoring<'a> {
                 {
                     continue;
                 }
-                if self.new.fits(0) || !self.constructor_wins(source.file, &[]) {
+                if (self.added_checked_exceptions.is_empty() && self.new.fits(0))
+                    || !self.constructor_wins(source.file, &[])
+                {
+                    continue;
+                }
+                self.ensure_exception_coverage(source.file, ctor.syntax(), true)?;
+                if self.new.fits(0) {
                     continue;
                 }
                 let Some(ctor_body) = ctor.body() else {
@@ -1647,6 +1844,21 @@ impl<'a> Refactoring<'a> {
         };
         if sig.params.len() != self.old.params.len() {
             return Ok(());
+        }
+        if !self.added_checked_exceptions.is_empty() {
+            // The same spelling is not necessarily the same exception in
+            // another package/import scope. Refuse rather than generate an
+            // unresolved or differently bound throws clause.
+            let exceptions = self.new.throws.as_deref().unwrap_or_default();
+            let here = resolve_exceptions(db, &self.sema, file, decl, exceptions);
+            let original = resolve_exceptions(db, &self.sema, self.file, &self.decl, exceptions);
+            if here.is_none() || here != original {
+                return Err(base_db::tr!(
+                    "{} 处的覆写声明不能解析相同的异常类型；请使用完全限定的类型名",
+                    "The overriding declaration at {} cannot resolve the same exception types; use fully qualified type names",
+                    location(db, file, decl.text_range().start())
+                ));
+            }
         }
         self.rewrite_override_visibility(file, decl);
         self.rewrite_override_throws(file, decl);
@@ -1953,6 +2165,7 @@ impl<'a> Refactoring<'a> {
             .files(db)
             .workspace_files()
             .into_iter()
+            .filter(|(id, _)| self.window.has_file(db, *id))
             .map(|(_, file)| file)
             .collect()
     }
@@ -2000,34 +2213,63 @@ impl<'a> Refactoring<'a> {
         for file in self.search_files() {
             db.unwind_if_revision_cancelled();
             let text: &str = file.text(db);
-            if !text.contains(name.as_str()) {
+            let escaped_names = !self.added_checked_exceptions.is_empty() && text.contains("\\u");
+            if !escaped_names && !text.contains(name.as_str()) {
                 continue;
             }
             let root = base_db::parse(db, file).syntax_node();
             self.rewrite_doc_references(file, &root);
-            for (offset, _) in text.match_indices(name.as_str()) {
-                let Some(token) = root
-                    .token_at_offset(TextSize::from(offset as u32))
-                    .right_biased()
-                else {
-                    continue;
-                };
-                if token.kind() != SyntaxKind::IDENT || token.text() != name {
-                    continue;
+            if escaped_names {
+                // Java translates Unicode escapes before lexing. The raw
+                // name prefilter would otherwise miss a semantic invocation.
+                for name_ref in root.descendants().filter_map(ast::NameRef::cast) {
+                    if name_ref.text() != name {
+                        continue;
+                    }
+                    let Some(parent) = name_ref.syntax().parent() else {
+                        continue;
+                    };
+                    if self.new.is_ctor {
+                        self.constructor_usage(file, &name_ref, &parent)?;
+                    } else {
+                        self.method_usage(file, &name_ref, &parent)?;
+                    }
                 }
-                let Some(name_ref) = token.parent().and_then(ast::NameRef::cast) else {
-                    continue;
-                };
-                let Some(parent) = name_ref.syntax().parent() else {
-                    continue;
-                };
-                if self.new.is_ctor {
-                    self.constructor_usage(file, &name_ref, &parent)?;
-                } else {
-                    self.method_usage(file, &name_ref, &parent)?;
+            } else {
+                for (offset, _) in text.match_indices(name.as_str()) {
+                    let Some(token) = root
+                        .token_at_offset(TextSize::from(offset as u32))
+                        .right_biased()
+                    else {
+                        continue;
+                    };
+                    if token.kind() != SyntaxKind::IDENT || token.text() != name {
+                        continue;
+                    }
+                    let Some(name_ref) = token.parent().and_then(ast::NameRef::cast) else {
+                        continue;
+                    };
+                    let Some(parent) = name_ref.syntax().parent() else {
+                        continue;
+                    };
+                    if self.new.is_ctor {
+                        self.constructor_usage(file, &name_ref, &parent)?;
+                    } else {
+                        self.method_usage(file, &name_ref, &parent)?;
+                    }
                 }
             }
             if self.new.is_ctor {
+                if !self.added_checked_exceptions.is_empty() {
+                    // Unparameterized constructor references are parsed as
+                    // expressions (Foo::new, pkg.Foo::new), not CLASS_TYPE.
+                    // Inspect the complete reference, not just its name token.
+                    for reference in root.descendants().filter_map(ast::MethodRef::cast) {
+                        if reference.is_constructor() {
+                            self.check_constructor_reference(file, &reference)?;
+                        }
+                    }
+                }
                 for call in root
                     .descendants()
                     .filter_map(ast::ExplicitConstructorCall::cast)
@@ -2076,6 +2318,7 @@ impl<'a> Refactoring<'a> {
                 if !ours {
                     return Ok(());
                 }
+                self.ensure_exception_coverage(file, call.syntax(), false)?;
                 if self.renamed() {
                     self.edits.replace(
                         db,
@@ -2110,6 +2353,7 @@ impl<'a> Refactoring<'a> {
                 if !self.params_unchanged() {
                     return Err(method_ref_error(db, file, parent.text_range().start()));
                 }
+                self.ensure_exception_coverage(file, parent, false)?;
                 if self.renamed() {
                     self.edits.replace(
                         db,
@@ -2193,6 +2437,7 @@ impl<'a> Refactoring<'a> {
                     _ => false,
                 };
                 if ours {
+                    self.ensure_exception_coverage(file, new.syntax(), false)?;
                     self.rewrite_args(file, new.syntax(), new.arg_list(), &args, None)?;
                 }
                 Ok(())
@@ -2211,6 +2456,38 @@ impl<'a> Refactoring<'a> {
                 Ok(())
             }
             _ => Ok(()),
+        }
+    }
+
+    fn check_constructor_reference(
+        &self,
+        file: SourceFile,
+        reference: &ast::MethodRef,
+    ) -> Result<(), String> {
+        match self.sema.constructor_ref_target(file, reference.syntax()) {
+            Some(Definition::Method(target)) if target == self.method => {
+                self.ensure_exception_coverage(file, reference.syntax(), false)
+            }
+            Some(Definition::Method(_)) => Ok(()),
+            _ => {
+                // If the receiver is this class but overload resolution is
+                // inconclusive, don't silently assume a different constructor.
+                // Array constructor references are not class constructors.
+                let ty = reference
+                    .receiver_type()
+                    .map(|ty| self.sema.resolve_type(file, &ty))
+                    .or_else(|| {
+                        reference
+                            .receiver_expr()
+                            .and_then(|expr| self.expr_receiver_ty(file, &expr))
+                    });
+                if matches!(ty, Some(Ty::Class(class, _)) if class == self.method.class) {
+                    Err(self
+                        .unhandled_exception_error(file, reference.syntax().text_range().start()))
+                } else {
+                    Ok(())
+                }
+            }
         }
     }
 
@@ -2253,6 +2530,7 @@ impl<'a> Refactoring<'a> {
             }
         };
         if ours {
+            self.ensure_exception_coverage(file, call.syntax(), false)?;
             self.rewrite_args(file, call.syntax(), call.arg_list(), &args, None)?;
         }
         Ok(())
@@ -2290,6 +2568,12 @@ impl<'a> Refactoring<'a> {
                 .unwrap_or_default();
             if !self.constructor_wins(source.file, &args) {
                 continue;
+            }
+            if !self.added_checked_exceptions.is_empty() {
+                return Err(self.unhandled_exception_error(
+                    source.file,
+                    constant.syntax().text_range().start(),
+                ));
             }
             let insert_at = constant.name().map(|n| n.syntax().text_range().end());
             self.rewrite_args(
@@ -2687,7 +2971,13 @@ fn in_local_class(db: &dyn Db, class: ClassId) -> bool {
 }
 
 /// 按旧签名（名字、参数个数和类型）和 `method` 处在同一条覆写链上的其它方法。
-fn old_family(db: &dyn Db, method: MethodId, name: &str, old_tys: &[Ty]) -> Vec<MethodId> {
+fn old_family(
+    db: &dyn Db,
+    window: WindowScope,
+    method: MethodId,
+    name: &str,
+    old_tys: &[Ty],
+) -> Vec<MethodId> {
     let matches = |candidate: MethodId| -> bool {
         let Some(data) = class_data(db, candidate.class) else {
             return false;
@@ -2725,7 +3015,7 @@ fn old_family(db: &dyn Db, method: MethodId, name: &str, old_tys: &[Ty]) -> Vec<
     let mut roots: Vec<ClassId> = vec![method.class];
     roots.extend(res.iter().map(|m| m.class));
     for root in roots {
-        for sub in all_subclasses(db, root) {
+        for sub in all_subclasses(db, window, root) {
             let Some(data) = class_data(db, sub) else {
                 continue;
             };
