@@ -7168,3 +7168,132 @@ interface Outside { private int secret() { QualifiedSuper.calls++; return 94; } 
     std::fs::remove_dir_all(&dir).ok();
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
+
+/// ISO date/time values share passive, expandable summaries across all DAP views.
+#[test]
+fn local_date_time_values_have_passive_summaries() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("local-date-time");
+    let source = dir.join("src/demo/Times.java");
+    let fixture = r#"package demo;
+import java.time.*;
+public class Times {
+    static int calls;
+    static class Imposter {
+        int year = 2024;
+        short month = 2, day = 29;
+        @Override public String toString() { calls++; return "2024-02-29"; }
+    }
+    LocalDate leap = LocalDate.of(2024, 2, 29);
+    LocalDate ancient = LocalDate.of(-1, 12, 31);
+    LocalDate zero = LocalDate.of(0, 2, 29);
+    LocalDate future = LocalDate.of(10000, 1, 1);
+    LocalDate low = LocalDate.MIN;
+    LocalDate high = LocalDate.MAX;
+    LocalTime midnight = LocalTime.MIDNIGHT;
+    LocalTime minute = LocalTime.of(3, 7);
+    LocalTime second = LocalTime.of(3, 7, 8);
+    LocalTime millis = LocalTime.of(3, 7, 0, 123000000);
+    LocalTime micros = LocalTime.of(3, 7, 8, 123400000);
+    LocalTime nanos = LocalTime.of(3, 7, 8, 123456700);
+    LocalTime latest = LocalTime.MAX;
+    LocalDateTime combined = LocalDateTime.of(ancient, nanos);
+    LocalDateTime boundary = LocalDateTime.MAX;
+    Imposter fake = new Imposter();
+    LocalDate missing = null;
+    Integer boxed = 42;
+    String text = "abc";
+    public static void main(String[] args) {
+        Times row = new Times();
+        System.out.println("calls=" + calls); // BREAK
+    }
+}
+"#;
+    write(&source, fixture);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let line = fixture
+        .lines()
+        .position(|s| s.contains("// BREAK"))
+        .unwrap()
+        + 1;
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Times", "projectRoot":dir, "classPaths":[out], "javaExec":java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source}, "breakpoints":[{"line":line}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    let locals = client.locals(frame);
+    let fields = client.variables(value_of(&locals, "row").2);
+    for (field, class, expected, raw_field) in [
+        ("leap", "LocalDate", "2024-02-29", "year"),
+        ("ancient", "LocalDate", "-0001-12-31", "year"),
+        ("zero", "LocalDate", "0000-02-29", "year"),
+        ("future", "LocalDate", "+10000-01-01", "year"),
+        ("low", "LocalDate", "-999999999-01-01", "year"),
+        ("high", "LocalDate", "+999999999-12-31", "year"),
+        ("midnight", "LocalTime", "00:00", "hour"),
+        ("minute", "LocalTime", "03:07", "hour"),
+        ("second", "LocalTime", "03:07:08", "hour"),
+        ("millis", "LocalTime", "03:07:00.123", "hour"),
+        ("micros", "LocalTime", "03:07:08.123400", "hour"),
+        ("nanos", "LocalTime", "03:07:08.123456700", "hour"),
+        ("latest", "LocalTime", "23:59:59.999999999", "hour"),
+        (
+            "combined",
+            "LocalDateTime",
+            "-0001-12-31T03:07:08.123456700",
+            "date",
+        ),
+        (
+            "boundary",
+            "LocalDateTime",
+            "+999999999-12-31T23:59:59.999999999",
+            "date",
+        ),
+        ("fake", "Times$Imposter", "", "year"),
+    ] {
+        let (_, label, reference) = value_of(&fields, field);
+        assert_eq!(after_id(label, class), expected, "{field}");
+        assert!(*reference > 0, "{field}");
+        value_of(&client.variables(*reference), raw_field);
+        for context in ["watch", "hover"] {
+            let evaluated = client.request(
+                "evaluate",
+                json!({"expression":format!("row.{field}"), "frameId":frame, "context":context}),
+            );
+            assert_eq!(
+                after_id(evaluated["result"].as_str().unwrap(), class),
+                expected,
+                "{field} {context}"
+            );
+            let reference = evaluated["variablesReference"].as_i64().unwrap();
+            assert!(reference > 0, "{field} {context}");
+            value_of(&client.variables(reference), raw_field);
+        }
+    }
+    let combined = client.variables(value_of(&fields, "combined").2);
+    assert_eq!(
+        after_id(&value_of(&combined, "date").1, "LocalDate"),
+        "-0001-12-31"
+    );
+    assert_eq!(
+        after_id(&value_of(&combined, "time").1, "LocalTime"),
+        "03:07:08.123456700"
+    );
+    assert_eq!(value_of(&fields, "missing").1, "null");
+    assert_eq!(value_of(&fields, "boxed").1, "42");
+    assert_eq!(value_of(&fields, "text").1, "\"abc\"");
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_event("terminated");
+    assert!(client.output.contains("calls=0"), "{}", client.output);
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
