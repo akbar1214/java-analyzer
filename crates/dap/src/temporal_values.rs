@@ -7,9 +7,14 @@ use crate::jdwp::{Value, Vm};
 const INSTANT: &str = "Ljava/time/Instant;";
 const DURATION: &str = "Ljava/time/Duration;";
 const PERIOD: &str = "Ljava/time/Period;";
+const DATE: &str = "Ljava/util/Date;";
+const BASE_CALENDAR_DATE: &str = "Lsun/util/calendar/BaseCalendar$Date;";
+const CALENDAR_DATE: &str = "Lsun/util/calendar/CalendarDate;";
+const GREGORIAN_DATE: &str = "Lsun/util/calendar/Gregorian$Date;";
+const JULIAN_DATE: &str = "Lsun/util/calendar/JulianCalendar$Date;";
 
 pub(crate) fn supports(signature: &str) -> bool {
-    matches!(signature, INSTANT | DURATION | PERIOD)
+    matches!(signature, INSTANT | DURATION | PERIOD | DATE)
 }
 
 /// Only recognized exact bootstrap layouts; never run target methods.
@@ -42,6 +47,7 @@ pub(crate) fn summary(vm: &Vm, id: u64, class: u64, signature: &str) -> Option<S
             };
             Some(format_period(*years, *months, *days))
         }
+        DATE => read_legacy_date(vm, id, class),
         _ => None,
     }
 }
@@ -58,6 +64,69 @@ fn fields(vm: &Vm, id: u64, class: u64, names: &[(&str, &str)]) -> Option<Vec<Va
         })
         .collect::<Option<_>>()?;
     vm.object_values(id, &ids).ok()
+}
+
+/// Date.fastTime is authoritative when its calendar cache is absent or
+/// normalized. Deprecated setters may keep stale fastTime alongside a dirty
+/// cdate; calling getTime or toString would normalize that cache in the target.
+fn read_legacy_date(vm: &Vm, id: u64, class: u64) -> Option<String> {
+    let names = [("fastTime", "J"), ("cdate", BASE_CALENDAR_DATE)];
+    let values = fields(vm, id, class, &names)?;
+    let [Value::Long(millis), cache] = values.as_slice() else {
+        return None;
+    };
+    if cache.is_null() {
+        // A thread-only suspension can race with a setter populating the
+        // calendar cache. Re-read the complete tuple and fall back if it
+        // changed, just as for an already-populated cache.
+        if fields(vm, id, class, &names)? != values {
+            return None;
+        }
+    } else {
+        let cache = cache.object_id()?;
+        let cache_class = vm.object_type(cache).ok()?;
+        let signature = vm.class_signature(cache_class).ok()?;
+        if !matches!(signature.as_str(), GREGORIAN_DATE | JULIAN_DATE)
+            || vm.class_loader(cache_class).ok()? != 0
+        {
+            return None;
+        }
+        // The normalization bit is declared by CalendarDate, not the
+        // concrete Gregorian/Julian cache class.
+        let owner = vm
+            .class_chain(cache_class)
+            .ok()?
+            .into_iter()
+            .find(|&c| vm.class_signature(c).is_ok_and(|s| s == CALENDAR_DATE))?;
+        if vm.class_loader(owner).ok()? != 0 || !cache_normalized(vm, cache, owner)? {
+            return None;
+        }
+        // Even though the usual debugger suspension keeps objects stable, a
+        // thread-only suspension may race with another thread's mutation.
+        // These are separate reads, not an atomic snapshot. Withhold the
+        // summary if we observe a changed timestamp, cache or dirty flag.
+        if fields(vm, id, class, &names)? != values || !cache_normalized(vm, cache, owner)? {
+            return None;
+        }
+    }
+    format_epoch_millis(*millis)
+}
+
+fn cache_normalized(vm: &Vm, id: u64, class: u64) -> Option<bool> {
+    let values = fields(vm, id, class, &[("normalized", "Z")])?;
+    let [Value::Boolean(normalized)] = values.as_slice() else {
+        return None;
+    };
+    Some(*normalized)
+}
+
+/// The Date summary is an explicit ISO UTC instant, independent of the
+/// default target time zone or the legacy calendar's Julian cutover.
+fn format_epoch_millis(millis: i64) -> Option<String> {
+    format_instant(
+        millis.div_euclid(1000),
+        (millis.rem_euclid(1000) as i32) * 1_000_000,
+    )
 }
 
 fn format_instant(seconds: i64, nanos: i32) -> Option<String> {
@@ -165,6 +234,20 @@ fn format_period(years: i32, months: i32, days: i32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_date_millis_preserve_utc_precision_and_boundaries() {
+        for (millis, expected) in [
+            (0, "1970-01-01T00:00:00Z"),
+            (-1, "1969-12-31T23:59:59.999Z"),
+            (-1001, "1969-12-31T23:59:58.999Z"),
+            (1001, "1970-01-01T00:00:01.001Z"),
+            (i64::MIN, "-292275055-05-16T16:47:04.192Z"),
+            (i64::MAX, "+292278994-08-17T07:12:55.807Z"),
+        ] {
+            assert_eq!(format_epoch_millis(millis).as_deref(), Some(expected));
+        }
+    }
 
     #[test]
     fn malformed_temporal_values_fall_back() {
