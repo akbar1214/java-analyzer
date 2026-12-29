@@ -227,6 +227,22 @@ impl Session {
                 lazy: false,
             });
         }
+        // Read the fields of exact JDK UUIDs and atomic holders without invoking
+        // target code. Even if the layout is unknown, keep raw-field expansion.
+        if crate::jdk_value_summaries::supported(&signature) {
+            let mut display = format!("{}@{id}", simple_name(&type_name));
+            if let Some(summary) = crate::jdk_value_summaries::summary(vm, id, class, &signature) {
+                display.push(' ');
+                display.push_str(&summary);
+            }
+            return Ok(Described {
+                value: display,
+                type_name,
+                reference: Some(VarRef::Object(id)),
+                indexed: None,
+                lazy: false,
+            });
+        }
         if BOXED.contains(&type_name.as_str()) {
             if let Some((_, field)) = find_field(vm, class, "value")? {
                 let inner = vm.object_values(id, &[field.id])?;

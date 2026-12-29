@@ -280,6 +280,9 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   inherited backing fields (Hibernate summaries retain their existing layout heuristics).
   Application map entries use their getters on explicit expansion. If entry getters
   are unavailable, raw fields remain viewable (not writable through the entry view).
+  UUID and atomic-holder summaries cover only exact bootstrap JDK UUID, AtomicInteger,
+  AtomicLong and AtomicBoolean instances with recognized field layouts; subclasses and
+  unreadable or unrecognized layouts retain ordinary object labels.
   Function and data breakpoints are not supported. JDWP does not say which event a suspension belongs to:
   an exception event queued while a `continue` cancels its suspension is attributed by comparing
   the thread's top frame with the event location; when that location cannot be compared (native

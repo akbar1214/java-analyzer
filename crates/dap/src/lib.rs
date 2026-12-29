@@ -17,6 +17,7 @@ mod evaluator;
 mod fragment;
 mod hibernate;
 mod hotswap;
+mod jdk_value_summaries;
 pub mod jdwp;
 mod launch;
 mod protocol;
