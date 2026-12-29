@@ -548,6 +548,206 @@ fn after_id<'a>(value: &'a str, simple: &str) -> &'a str {
     rest[digits..].trim_start()
 }
 
+/// Exact JDK UUIDs and atomic holders expose passive summaries, but retain
+/// identity and raw-field expansion; application subclasses are not trusted.
+#[test]
+fn uuid_and_atomic_holders_have_passive_expandable_summaries() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("uuid-atomics");
+    let source = dir.join("src/demo/Values.java");
+    let fixture = r#"package demo;
+import java.util.UUID;
+import java.util.concurrent.atomic.*;
+public class Values {
+    static int calls;
+    static class CustomInteger extends AtomicInteger {
+        CustomInteger() { super(-99); }
+        @Override public String toString() { calls++; return "wrong"; }
+    }
+    static class CustomLong extends AtomicLong {
+        CustomLong() { super(-99); }
+        @Override public String toString() { calls++; return "wrong"; }
+    }
+    static class CustomBoolean extends AtomicBoolean {
+        CustomBoolean() { super(true); }
+        @Override public String toString() { calls++; return "wrong"; }
+    }
+    static class Mimic {
+        long mostSigBits = 0;
+        long leastSigBits = 0;
+        int value = 1;
+        @Override public String toString() { calls++; return "wrong"; }
+    }
+    UUID zero = new UUID(0, 0);
+    UUID mixed = new UUID(0x000123456789abcdL, 0x8001020304050607L);
+    UUID ones = new UUID(-1, -1);
+    UUID signed = new UUID(Long.MIN_VALUE, Long.MAX_VALUE);
+    AtomicInteger intValue = new AtomicInteger(Integer.MIN_VALUE);
+    AtomicLong longValue = new AtomicLong(Long.MAX_VALUE);
+    AtomicBoolean boolValue = new AtomicBoolean(false);
+    AtomicInteger customInt = new CustomInteger();
+    AtomicLong customLong = new CustomLong();
+    AtomicBoolean customBool = new CustomBoolean();
+    Mimic mimic = new Mimic();
+    AtomicReference<String> unsupported = new AtomicReference<>("text");
+    UUID absent = null;
+    Integer boxed = 42;
+    String text = "abc";
+    String oracle() {
+        return zero.toString() + "|" + mixed + "|" + ones + "|" + signed + "|"
+            + intValue + "|" + longValue + "|" + boolValue;
+    }
+    public static void main(String[] args) {
+        Values row = new Values();
+        System.out.println(row.oracle()); // BREAK
+        row.intValue.set(2147483647);
+        row.longValue.set(Long.MIN_VALUE);
+        row.boolValue.set(true);
+        System.out.println(row.oracle()); // BREAK
+        System.out.println("calls=" + calls);
+    }
+}
+"#;
+    write(&source, fixture);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let breakpoints: Vec<_> = fixture
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.contains("// BREAK"))
+        .map(|(i, _)| json!({"line": i + 1}))
+        .collect();
+
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Values", "projectRoot":dir, "classPaths":[out], "javaExec": java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source}, "breakpoints":breakpoints}),
+    );
+    client.request("configurationDone", json!({}));
+    for (int_expected, long_expected, bool_expected, bool_raw) in [
+        ("-2147483648", "9223372036854775807", "false", "0"),
+        ("2147483647", "-9223372036854775808", "true", "1"),
+    ] {
+        let thread = client.wait_stopped("breakpoint");
+        let (frame, _, _, _) = client.top_frame(thread);
+        let locals = client.locals(frame);
+        let fields = client.variables(value_of(&locals, "row").2);
+        let supported = [
+            (
+                "zero",
+                "UUID",
+                "00000000-0000-0000-0000-000000000000",
+                "mostSigBits",
+                "0",
+            ),
+            (
+                "mixed",
+                "UUID",
+                "00012345-6789-abcd-8001-020304050607",
+                "mostSigBits",
+                "320255973501901",
+            ),
+            (
+                "ones",
+                "UUID",
+                "ffffffff-ffff-ffff-ffff-ffffffffffff",
+                "leastSigBits",
+                "-1",
+            ),
+            (
+                "signed",
+                "UUID",
+                "80000000-0000-0000-7fff-ffffffffffff",
+                "mostSigBits",
+                "-9223372036854775808",
+            ),
+            (
+                "intValue",
+                "AtomicInteger",
+                int_expected,
+                "value",
+                int_expected,
+            ),
+            (
+                "longValue",
+                "AtomicLong",
+                long_expected,
+                "value",
+                long_expected,
+            ),
+            (
+                "boolValue",
+                "AtomicBoolean",
+                bool_expected,
+                "value",
+                bool_raw,
+            ),
+        ];
+        for (field, class, expected, raw_field, raw_value) in supported {
+            let (_, label, reference) = value_of(&fields, field);
+            assert_eq!(after_id(label, class), expected, "{field}");
+            assert!(*reference > 0, "{field}");
+            assert_eq!(
+                value_of(&client.variables(*reference), raw_field).1,
+                raw_value
+            );
+            for context in ["watch", "hover"] {
+                let evaluated = client.request(
+                    "evaluate",
+                    json!({"expression":format!("row.{field}"), "frameId":frame, "context":context}),
+                );
+                assert_eq!(evaluated["result"], *label, "{field} {context}");
+                assert_ne!(evaluated["presentationHint"]["lazy"], true);
+                let reference = evaluated["variablesReference"].as_i64().unwrap();
+                assert!(reference > 0, "{field} {context}");
+                assert_eq!(
+                    value_of(&client.variables(reference), raw_field).1,
+                    raw_value
+                );
+            }
+        }
+        for (field, class, raw_field) in [
+            ("customInt", "Values$CustomInteger", "value"),
+            ("customLong", "Values$CustomLong", "value"),
+            ("customBool", "Values$CustomBoolean", "value"),
+            ("mimic", "Values$Mimic", "value"),
+            ("unsupported", "AtomicReference", "value"),
+        ] {
+            let (_, label, reference) = value_of(&fields, field);
+            assert_eq!(after_id(label, class), "", "{field}");
+            assert!(*reference > 0);
+            value_of(&client.variables(*reference), raw_field);
+            for context in ["watch", "hover"] {
+                let evaluated = client.request(
+                    "evaluate",
+                    json!({"expression":format!("row.{field}"), "frameId":frame, "context":context}),
+                );
+                assert_eq!(evaluated["result"], *label, "{field} {context}");
+                assert!(evaluated["variablesReference"].as_i64().unwrap() > 0);
+            }
+        }
+        assert_eq!(value_of(&fields, "absent").1, "null");
+        assert_eq!(value_of(&fields, "boxed").1, "42");
+        assert_eq!(value_of(&fields, "text").1, "\"abc\"");
+        let oracle = supported
+            .iter()
+            .map(|(_, _, summary, _, _)| *summary)
+            .collect::<Vec<_>>()
+            .join("|");
+        client.request("continue", json!({"threadId":thread}));
+        client.wait_output(&oracle);
+    }
+    client.wait_event("terminated");
+    assert!(client.output.contains("calls=0"), "{}", client.output);
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// 集合和 Map 按元素展开（`toArray()`、`entrySet()`），摘要带大小；悬停不调用方法，按字段展开。
 #[test]
 fn collections_expand_to_their_elements() {
