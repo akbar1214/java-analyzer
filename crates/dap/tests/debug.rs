@@ -1256,7 +1256,7 @@ fn evaluate_super_field_reads() {
     let dir = temp_dir("super-field-reads");
     let source = dir.join("src/demo/Main.java");
     let text = r#"package demo;
-interface Marker { int ambiguous = 77; int own = 78; int interfaceOnly = 79; }
+interface Marker { int ambiguous = 77; int own = 78; int interfaceOnly = 79; int lazy = Main.touch(); }
 class Grand {
     public int inherited = 11;
     public int hidden = 12;
@@ -1696,6 +1696,147 @@ public class Main {
     }
     std::fs::remove_dir_all(&dir).ok();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Interface members inherited through a lexical superclass are passive
+/// reads only when their declaration is unambiguous and initialized.
+#[test]
+fn evaluate_initialized_super_interface_fields() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("super-interface-fields");
+    let source = dir.join("src/demo/Main.java");
+    let text = r#"package demo;
+interface Root { int shared=Main.mark(41); String literal="root"; int constant=43; }
+interface Left extends Root {}
+interface Right extends Root {}
+interface Hidden extends Root { int shared=Main.mark(72); }
+interface Lazy { int lazy=Main.mark(91); int uninitializedConstant=93; }
+interface A { int ambiguous=1; int competing=2; int classWins=3; }
+interface B { int ambiguous=4; }
+class Grand { public int competing=55; }
+class Base extends Grand implements Left,Right,Lazy,A,B { public int classWins=57; }
+class Child extends Base {
+    void stop(){
+        System.out.println("log point"); // log
+        System.out.println("child="+super.shared+":"+super.classWins+":"+super.constant+":"+super.literal); // child stop
+    }
+}
+class RuntimeChild extends Child { public static int shared=999; public int childOnly=17; }
+class HBase implements Hidden {}
+class HChild extends HBase {
+    void stop(){ System.out.println("hidden="+super.shared+":"+super.literal); } // hidden stop
+}
+public class Main {
+    static int calls;
+    static int mark(int value){ calls++; return value; }
+    static int touch(){return ++calls;}
+    public static void main(String[] args){
+        System.out.println("initialized="+Root.shared+":"+Hidden.shared+":"+calls);
+        new RuntimeChild().stop(); new HChild().stop();
+        System.out.println("calls="+calls);
+    }
+}
+"#;
+    write(&source, text);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let invalid = dir.join("src/demo/Invalid.java");
+    write(
+        &invalid,
+        r#"package demo;
+class Invalid extends Base {
+    int a(){return super.ambiguous;}
+    int b(){return super.competing;}
+    void c(){super.shared = Main.touch();}
+}
+"#,
+    );
+    let rejected = Command::new(tool(&jdk, "javac"))
+        .arg("-cp")
+        .arg(&out)
+        .arg("-d")
+        .arg(&out)
+        .arg(&invalid)
+        .output()
+        .unwrap();
+    assert!(
+        !rejected.status.success(),
+        "javac accepted invalid super fields"
+    );
+    let errors = String::from_utf8_lossy(&rejected.stderr);
+    for name in ["ambiguous", "competing", "shared"] {
+        assert!(errors.contains(name), "{name}: {errors}");
+    }
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Main","projectRoot":dir,"classPaths":[out],"javaExec":java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request("setBreakpoints",json!({"source":{"path":source},"breakpoints":[
+        {"line":line_of(text,"// log"),"logMessage":"read={super.shared} final={super.shared = Main.touch()}"},
+        {"line":line_of(text,"// child stop")},
+        {"line":line_of(text,"// hidden stop")}
+    ]}));
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, ..) = client.top_frame(thread);
+    for (expr, expected) in [
+        ("super.shared", "41"),
+        ("Child.super.shared", "41"),
+        ("super.classWins", "57"),
+        ("super.constant", "43"),
+        ("super.literal", "\"root\""),
+    ] {
+        assert_eq!(client.evaluate(frame, expr), expected, "{expr}");
+        let result = client.request(
+            "evaluate",
+            json!({"frameId":frame,"expression":expr,"context":"hover"}),
+        );
+        assert_eq!(result["result"], json!(expected), "{expr}");
+    }
+    for expr in [
+        "super.ambiguous",
+        "super.competing",
+        "super.lazy",
+        "super.uninitializedConstant",
+        "super.childOnly",
+    ] {
+        assert!(
+            !evaluate_error(&mut client, frame, expr).is_empty(),
+            "{expr}"
+        );
+        let result = client.response(
+            "evaluate",
+            json!({"frameId":frame,"expression":expr,"context":"hover"}),
+        );
+        assert_eq!(result["success"], json!(false), "{expr}: {result}");
+    }
+    assert_eq!(client.evaluate(frame, "Main.calls"), "2");
+    client.request("continue", json!({"threadId":thread}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, ..) = client.top_frame(thread);
+    assert_eq!(client.evaluate(frame, "super.shared"), "72");
+    assert_eq!(client.evaluate(frame, "super.literal"), "\"root\"");
+    assert_eq!(client.evaluate(frame, "Main.calls"), "2");
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_event("terminated");
+    for expected in [
+        "initialized=41:72:2",
+        "read=41",
+        "Cannot assign a value to the final field `shared`",
+        "child=41:57:43:root",
+        "hidden=72:root",
+        "calls=2",
+    ] {
+        assert!(
+            client.output.contains(expected),
+            "{expected}: {}",
+            client.output
+        );
+    }
+    client.finish();
+    std::fs::remove_dir_all(dir).ok();
 }
 
 #[test]
@@ -6440,7 +6581,7 @@ fn logpoint_super_field_assignments() {
     let dir = temp_dir("logpoint-super-fields");
     let source = dir.join("src/demo/Main.java");
     let text = r#"package demo;
-interface Marker { int ambiguous = 90; int interfaceOnly = 91; }
+interface Marker { int ambiguous = 90; int interfaceOnly = 91; int lazy = Main.touch(); }
 class Grand extends foreign.Root {
     public int inherited = 11;
     public int ambiguous = 12;
