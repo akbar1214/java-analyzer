@@ -7297,3 +7297,166 @@ public class Times {
     client.finish();
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Offset and zoned timestamps use the held local time, offset and zone ID;
+/// passive inspection must not query time-zone rules or arbitrary toString().
+#[test]
+fn offset_zoned_date_times_have_passive_summaries() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("offset-zoned-date-time");
+    let source = dir.join("src/demo/ZonedTimes.java");
+    let fixture = r#"package demo;
+import java.time.*;
+import java.time.zone.*;
+import java.util.*;
+public class ZonedTimes {
+    static int calls;
+    static class Provider extends ZoneRulesProvider {
+        static final String ID;
+        static {
+            char[] chars = new char[2048];
+            Arrays.fill(chars,'X'); chars[0]='A'; ID = new String(chars);
+        }
+        protected Set<String> provideZoneIds(){ return Collections.singleton(ID); }
+        protected ZoneRules provideRules(String id,boolean forCaching){ calls++; return ZoneRules.of(ZoneOffset.UTC); }
+        protected NavigableMap<String,ZoneRules> provideVersions(String id){
+            NavigableMap<String,ZoneRules> m=new TreeMap<>();
+            m.put("test",provideRules(id,true)); return m;
+        }
+    }
+    static class Imposter {
+        LocalDateTime dateTime = LocalDateTime.MIN;
+        ZoneOffset offset = ZoneOffset.UTC;
+        @Override public String toString(){ calls++; return "fake"; }
+    }
+    LocalDateTime local = LocalDateTime.of(2024,2,29,12,34,56,123000000);
+    OffsetDateTime utc = OffsetDateTime.of(local, ZoneOffset.UTC);
+    OffsetDateTime east = OffsetDateTime.of(local, ZoneOffset.ofHoursMinutes(5,30));
+    OffsetDateTime westSeconds = OffsetDateTime.of(local, ZoneOffset.ofTotalSeconds(-1));
+    OffsetDateTime low = OffsetDateTime.of(LocalDateTime.MIN,ZoneOffset.MAX);
+    OffsetDateTime high = OffsetDateTime.of(LocalDateTime.MAX,ZoneOffset.MIN);
+    ZonedDateTime utcRegion = ZonedDateTime.of(local,ZoneId.of("UTC"));
+    ZonedDateTime gmtRegion = ZonedDateTime.of(local,ZoneId.of("GMT+05:30"));
+    ZonedDateTime fixed = ZonedDateTime.of(local, ZoneOffset.ofTotalSeconds(1));
+    ZonedDateTime distinct = ZonedDateTime.ofStrict(local, ZoneOffset.ofTotalSeconds(1),ZoneOffset.ofTotalSeconds(1));
+    ZonedDateTime gap = ZonedDateTime.of(LocalDateTime.of(2024,3,10,2,30),ZoneId.of("America/New_York"));
+    ZonedDateTime early = ZonedDateTime.of(LocalDateTime.of(2024,11,3,1,30),ZoneId.of("America/New_York"));
+    ZonedDateTime late = early.withLaterOffsetAtOverlap();
+    ZonedDateTime huge = ZonedDateTime.of(local,ZoneId.of(Provider.ID));
+    Imposter fake = new Imposter();
+    OffsetDateTime missing = null;
+    public static void main(String[] args) {
+        ZoneRulesProvider.registerProvider(new Provider());
+        ZonedTimes row = new ZonedTimes();
+        calls = 0;
+        System.out.println("calls=" + calls); // BREAK
+    }
+}
+"#;
+    write(&source, fixture);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let line = fixture
+        .lines()
+        .position(|s| s.contains("// BREAK"))
+        .unwrap()
+        + 1;
+    // Exercise both compact byte strings and UTF-16 backing arrays on JDK9+.
+    // The ignore flag makes this fixture backward compatible with JDK8.
+    for vm_args in ["", "-XX:+IgnoreUnrecognizedVMOptions -XX:-CompactStrings"] {
+        let mut client = Client::start();
+        client.request(
+            "launch",
+            json!({"mainClass":"demo.ZonedTimes", "projectRoot":dir, "classPaths":[out],
+                "javaExec":java(&jdk), "vmArgs":vm_args}),
+        );
+        client.wait_event("initialized");
+        client.request(
+            "setBreakpoints",
+            json!({"source":{"path":source}, "breakpoints":[{"line":line}]}),
+        );
+        client.request("configurationDone", json!({}));
+        let thread = client.wait_stopped("breakpoint");
+        let (frame, _, _, _) = client.top_frame(thread);
+        let locals = client.locals(frame);
+        let fields = client.variables(value_of(&locals, "row").2);
+        for (field, class, expected) in [
+            ("utc", "OffsetDateTime", "2024-02-29T12:34:56.123Z"),
+            ("east", "OffsetDateTime", "2024-02-29T12:34:56.123+05:30"),
+            (
+                "westSeconds",
+                "OffsetDateTime",
+                "2024-02-29T12:34:56.123-00:00:01",
+            ),
+            ("low", "OffsetDateTime", "-999999999-01-01T00:00+18:00"),
+            (
+                "high",
+                "OffsetDateTime",
+                "+999999999-12-31T23:59:59.999999999-18:00",
+            ),
+            (
+                "utcRegion",
+                "ZonedDateTime",
+                "2024-02-29T12:34:56.123Z[UTC]",
+            ),
+            (
+                "gmtRegion",
+                "ZonedDateTime",
+                "2024-02-29T12:34:56.123+05:30[GMT+05:30]",
+            ),
+            ("fixed", "ZonedDateTime", "2024-02-29T12:34:56.123+00:00:01"),
+            (
+                "distinct",
+                "ZonedDateTime",
+                "2024-02-29T12:34:56.123+00:00:01[+00:00:01]",
+            ),
+            (
+                "gap",
+                "ZonedDateTime",
+                "2024-03-10T03:30-04:00[America/New_York]",
+            ),
+            (
+                "early",
+                "ZonedDateTime",
+                "2024-11-03T01:30-04:00[America/New_York]",
+            ),
+            (
+                "late",
+                "ZonedDateTime",
+                "2024-11-03T01:30-05:00[America/New_York]",
+            ),
+            ("huge", "ZonedDateTime", ""),
+            ("fake", "ZonedTimes$Imposter", ""),
+        ] {
+            let (_, label, reference) = value_of(&fields, field);
+            assert_eq!(after_id(label, class), expected, "{field} {vm_args}");
+            assert!(*reference > 0, "{field}");
+            value_of(&client.variables(*reference), "dateTime");
+            for context in ["watch", "hover"] {
+                let evaluated = client.request(
+                    "evaluate",
+                    json!({"expression":format!("row.{field}"), "frameId":frame, "context":context}),
+                );
+                assert_eq!(
+                    after_id(evaluated["result"].as_str().unwrap(), class),
+                    expected,
+                    "{field} {context}"
+                );
+                let reference = evaluated["variablesReference"].as_i64().unwrap();
+                assert!(reference > 0, "{field} {context}");
+                value_of(&client.variables(reference), "dateTime");
+            }
+        }
+        let utc = client.variables(value_of(&fields, "utc").2);
+        assert_eq!(
+            after_id(&value_of(&utc, "dateTime").1, "LocalDateTime"),
+            "2024-02-29T12:34:56.123"
+        );
+        assert_eq!(value_of(&fields, "missing").1, "null");
+        client.request("continue", json!({"threadId":thread}));
+        client.wait_event("terminated");
+        assert!(client.output.contains("calls=0"), "{}", client.output);
+        client.finish();
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
