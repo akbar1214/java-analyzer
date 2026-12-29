@@ -2334,6 +2334,145 @@ public class TemporalValues {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Legacy Date exposes the UTC instant only from a reliable cached timestamp;
+/// reading a dirty cache must neither normalize it nor show stale fastTime.
+#[test]
+fn legacy_date_has_passive_utc_summary() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("legacy-date");
+    let source = dir.join("src/demo/LegacyDates.java");
+    let fixture = r#"package demo;
+import java.util.*;
+public class LegacyDates {
+    static int calls;
+    static class EvilDate extends java.util.Date {
+        EvilDate(){ super(42L); }
+        @Override public long getTime(){ calls++; return super.getTime(); }
+        @Override public String toString(){ calls++; return "unexpected"; }
+    }
+    Date epoch = new Date(0);
+    Date negative = new Date(-1);
+    Date positive = new Date(1001);
+    Date low = new Date(Long.MIN_VALUE);
+    Date high = new Date(Long.MAX_VALUE);
+    Date normalGregorian = new Date(951782400000L);
+    Date normalJulian = new Date(-12219292900000L);
+    Date dirtyYear = new Date(1000);
+    Date dirtyMonth = new Date(1000);
+    Date dirtyMinute = new Date(1000);
+    Date restored = new Date(1000);
+    Date replaced = new Date(1000);
+    Date fake = new EvilDate();
+    java.sql.Date sql = new java.sql.Date(1000);
+    Date missing = null;
+    Integer boxed = 42;
+    String text = "abc";
+    public static void main(String[] args) {
+        TimeZone.setDefault(TimeZone.getTimeZone("GMT+05:30"));
+        LegacyDates row = new LegacyDates();
+        row.normalGregorian.getYear();
+        row.normalJulian.getYear();
+        row.dirtyYear.getYear(); row.dirtyYear.setYear(124);
+        row.dirtyMonth.getYear(); row.dirtyMonth.setMonth(1);
+        row.dirtyMinute.getYear(); row.dirtyMinute.setMinutes(45);
+        row.restored.getYear(); row.restored.setYear(124); row.restored.getTime();
+        row.replaced.getYear(); row.replaced.setYear(124); row.replaced.setTime(-1001);
+        calls=0;
+        System.out.println("calls="+calls); // BREAK
+        System.out.println("dirtyYear="+row.dirtyYear.getTime());
+    }
+}
+"#;
+    write(&source, fixture);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let line = fixture
+        .lines()
+        .position(|s| s.contains("// BREAK"))
+        .unwrap()
+        + 1;
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.LegacyDates", "projectRoot":dir, "classPaths":[out], "javaExec":java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source}, "breakpoints":[{"line":line}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    let locals = client.locals(frame);
+    let fields = client.variables(value_of(&locals, "row").2);
+    for (field, class, expected) in [
+        ("epoch", "Date", "1970-01-01T00:00:00Z"),
+        ("negative", "Date", "1969-12-31T23:59:59.999Z"),
+        ("positive", "Date", "1970-01-01T00:00:01.001Z"),
+        ("low", "Date", "-292275055-05-16T16:47:04.192Z"),
+        ("high", "Date", "+292278994-08-17T07:12:55.807Z"),
+        ("normalGregorian", "Date", "2000-02-29T00:00:00Z"),
+        ("normalJulian", "Date", "1582-10-14T23:58:20Z"),
+        ("dirtyYear", "Date", ""),
+        ("dirtyMonth", "Date", ""),
+        ("dirtyMinute", "Date", ""),
+        ("restored", "Date", "2024-01-01T00:00:01Z"),
+        ("replaced", "Date", "1969-12-31T23:59:58.999Z"),
+        ("fake", "LegacyDates$EvilDate", ""),
+        ("sql", "Date", ""),
+    ] {
+        let (_, label, reference) = value_of(&fields, field);
+        assert_eq!(after_id(label, class), expected, "{field}");
+        assert!(*reference > 0, "{field}");
+        value_of(&client.variables(*reference), "fastTime");
+        for context in ["watch", "hover"] {
+            let evaluated = client.request(
+                "evaluate",
+                json!({"expression":format!("row.{field}"), "frameId":frame, "context":context}),
+            );
+            assert_eq!(
+                after_id(evaluated["result"].as_str().unwrap(), class),
+                expected,
+                "{field} {context}"
+            );
+            let reference = evaluated["variablesReference"].as_i64().unwrap();
+            assert!(reference > 0, "{field}");
+            value_of(&client.variables(reference), "fastTime");
+        }
+    }
+    // A deprecated setter can leave fastTime stale. Every automatic view
+    // must leave both the dirty flag and the stored milliseconds unchanged.
+    for field in ["dirtyYear", "dirtyMonth", "dirtyMinute"] {
+        let raw = client.variables(value_of(&fields, field).2);
+        assert_eq!(value_of(&raw, "fastTime").1, "1000", "{field}");
+        let cache = client.variables(value_of(&raw, "cdate").2);
+        assert_eq!(value_of(&cache, "normalized").1, "false", "{field}");
+    }
+    for field in ["normalGregorian", "normalJulian", "restored"] {
+        let raw = client.variables(value_of(&fields, field).2);
+        let cache = client.variables(value_of(&raw, "cdate").2);
+        assert_eq!(value_of(&cache, "normalized").1, "true", "{field}");
+    }
+    for field in ["epoch", "replaced"] {
+        let raw = client.variables(value_of(&fields, field).2);
+        assert_eq!(value_of(&raw, "cdate").1, "null", "{field}");
+    }
+    assert_eq!(value_of(&fields, "missing").1, "null");
+    assert_eq!(value_of(&fields, "boxed").1, "42");
+    assert_eq!(value_of(&fields, "text").1, "\"abc\"");
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_event("terminated");
+    assert!(client.output.contains("calls=0"), "{}", client.output);
+    assert!(
+        client.output.contains("dirtyYear=1704067201000"),
+        "{}",
+        client.output
+    );
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// 同名的类由两个 ClassLoader 各载入一份：静态字段要读当前对象自己那份，不是 JVM 里同名的第一个。
 #[test]
 fn evaluate_static_fields_with_the_same_class_in_two_class_loaders() {
