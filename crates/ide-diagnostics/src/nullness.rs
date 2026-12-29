@@ -2704,6 +2704,104 @@ import java.lang.annotation.*;
     }
 
     #[test]
+    fn jspecify_package_field_defaults_are_exact_and_follow_edits() {
+        use base_db::salsa::Setter;
+        use std::sync::Arc;
+
+        let mut fx = fixture(
+            r#"
+//- /left/demo/A.java
+package demo;
+import org.jspecify.annotations.*;
+class A<T> {
+    String required = null;
+    @Nullable String optional = null;
+    T typeVariable = null;
+    String[] array = null;
+    void reset() { required = null; }
+    class Nested { String value = null; }
+    @NullUnmarked class Legacy { String value = null; }
+    @NullMarked class Explicit { String value = null; }
+}
+//- /left/demo/package-info.java
+@NullMarked
+package demo;
+import org.jspecify.annotations.NullMarked;
+//- /right/demo/B.java
+package demo;
+class B { String value = null; }
+//- /module-info.java
+@org.jspecify.annotations.NullMarked module loose {}
+//- /left/demo/sub/Child.java
+package demo.sub;
+class Child { String value = null; }
+//- /left/fake/package-info.java
+@fake.NullMarked package fake;
+//- /left/fake/NullMarked.java
+package fake;
+public @interface NullMarked {}
+//- /left/fake/Fake.java
+package fake;
+class Fake { String value = null; }
+//- /left/missing/package-info.java
+@unknown.NullMarked package missing;
+//- /left/missing/Missing.java
+package missing;
+class Missing { String value = null; }
+//- /left/mixed/package-info.java
+@org.jspecify.annotations.NullMarked @mixed.DefaultQualifier package mixed;
+//- /left/mixed/DefaultQualifier.java
+package mixed;
+public @interface DefaultQualifier {}
+//- /left/mixed/Mixed.java
+package mixed;
+class Mixed { String value = null; }
+//- /org/jspecify/annotations/NullMarked.java
+package org.jspecify.annotations;
+import java.lang.annotation.*;
+@Target({ElementType.TYPE, ElementType.PACKAGE, ElementType.MODULE}) public @interface NullMarked {}
+//- /org/jspecify/annotations/NullUnmarked.java
+package org.jspecify.annotations;
+import java.lang.annotation.*;
+@Target({ElementType.TYPE, ElementType.PACKAGE}) public @interface NullUnmarked {}
+//- /org/jspecify/annotations/Nullable.java
+package org.jspecify.annotations;
+import java.lang.annotation.*;
+@Target(ElementType.TYPE_USE) public @interface Nullable {}
+"#,
+        );
+        let count = |fx: &test_fixture::Fixture, path: &str| {
+            let file = fx.file_by_path(path).source;
+            let config = DiagnosticsConfig::default();
+            let diags = diagnostics(&fx.db, file, &config);
+            assert_eq!(diags, whole_file_diagnostics(&fx.db, file, &config));
+            diags
+                .iter()
+                .filter(|d| d.code == DiagnosticCode::NullabilityViolation)
+                .count()
+        };
+        assert_eq!(count(&fx, "/left/demo/A.java"), 4);
+        for path in [
+            "/right/demo/B.java",
+            "/left/demo/sub/Child.java",
+            "/left/fake/Fake.java",
+            "/left/missing/Missing.java",
+            "/left/mixed/Mixed.java",
+        ] {
+            assert_eq!(count(&fx, path), 0, "{path}");
+        }
+        let descriptor = fx.file_by_path("/left/demo/package-info.java").source;
+        descriptor.set_text(&mut fx.db).to(Arc::from(
+            "@org.jspecify.annotations.NullUnmarked package demo;",
+        ));
+        assert_eq!(count(&fx, "/left/demo/A.java"), 1);
+        descriptor.set_text(&mut fx.db).to(Arc::from(
+            "@org.jspecify.annotations.NullMarked package demo;",
+        ));
+        assert_eq!(count(&fx, "/left/demo/A.java"), 4);
+    }
+
+    #[test]
     fn explicit_nonnull_reference_field_writes() {
         let diags = nullness(
             r#"
