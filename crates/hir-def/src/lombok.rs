@@ -2889,7 +2889,8 @@ mod tests {
         };
         // Compare visibility and arity to Lombok 1.18.48's actual class files.
         use Visibility::{Package, Private, Protected, Public};
-        let cases: &[(&str, &[(usize, Visibility)], bool)] = &[
+        type ConstructorCase = (&'static str, &'static [(usize, Visibility)], bool);
+        let cases: &[ConstructorCase] = &[
             ("DataFinal", &[(1, Public)], true),
             ("ValueFinal", &[(1, Public)], true),
             ("DataMutable", &[(0, Public)], false),
