@@ -2669,7 +2669,7 @@ class SamePackageProtected { @Autowired @wild.Mode(region=NORTH) wild.Service ta
 
         let mut fx = test_fixture::fixture(
             r#"
-//- /module-info.java
+//- /named/module-info.java
 module sample {}
 //- /java/lang/Object.java
 package java.lang; public class Object {}
@@ -2704,24 +2704,37 @@ package demo;
 import q.*;
 import org.springframework.stereotype.Component;
 @Component @Mode(region=Region.EAST) class East implements Service {}
-//- /demo/Consumer.java
+//- /named/demo/Consumer.java
 package demo;
 import static q.Region.*;
 import org.springframework.beans.factory.annotation.Autowired;
 class Consumer { @Autowired @q.Mode(region=EAST) Service target; }
-//- /demo/ExplicitConsumer.java
+//- /named/demo/ExplicitConsumer.java
 package demo;
 import static q.Region.EAST;
 import org.springframework.beans.factory.annotation.Autowired;
 class ExplicitConsumer { @Autowired @q.Mode(region=EAST) Service target; }
-//- /demo/OtherModule.java
-package demo; class OtherModule {}
+//- /other-window/module-info.java
+// Descriptor is incomplete and unowned in the shared daemon.
+//- /ordinary/demo/OtherModule.java
+package demo;
+import static q.Region.*;
+import org.springframework.beans.factory.annotation.Autowired;
+class OtherModule { @Autowired @q.Mode(region=EAST) Service target; }
 "#,
         );
-        let consumer = fx.file_by_path("/demo/Consumer.java").source;
-        let explicit = fx.file_by_path("/demo/ExplicitConsumer.java").source;
-        let descriptor = fx.file_by_path("/module-info.java").source;
-        let other = fx.file_by_path("/demo/OtherModule.java").source;
+        let consumer = fx.file_by_path("/named/demo/Consumer.java").source;
+        let explicit = fx.file_by_path("/named/demo/ExplicitConsumer.java").source;
+        let descriptor = fx.file_by_path("/named/module-info.java").source;
+        let other = fx.file_by_path("/ordinary/demo/OtherModule.java").source;
+        // An unrelated named or incomplete descriptor in another directory
+        // must not affect a loose file's qualifier markers.
+        assert!(!super::qualifier_wildcard_needs_module_visibility(&fx.db, other));
+        assert!(super::bean_markers(&fx.db, other).iter().any(|marker| {
+            marker.direction == super::BeanMarkerDirection::ToBean
+                && marker.targets.len() == 1
+                && marker.targets[0].resolved
+        }));
         assert!(!super::bean_markers(&fx.db, consumer)
             .iter()
             .any(|marker| marker.direction == super::BeanMarkerDirection::ToBean));
@@ -2746,6 +2759,8 @@ package demo; class OtherModule {}
             );
         }
         ws.set_files(&mut fx.db).to(Arc::new(files));
+        // The still-unowned, incomplete descriptor belongs to a different
+        // directory; it must not suppress a file with known module ownership.
         // The descriptor ownership check is file-based: an unrelated
         // ordinary classpath module is unaffected.
         assert!(super::qualifier_wildcard_needs_module_visibility(
