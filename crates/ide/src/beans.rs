@@ -1998,6 +1998,166 @@ class Consumer {
     }
 
     #[test]
+    fn custom_qualifiers_match_resolved_enum_constants_and_defaults() {
+        let fx = test_fixture::fixture(
+            r#"
+//- /java/lang/annotation/Retention.java
+package java.lang.annotation; public @interface Retention { RetentionPolicy value(); }
+//- /java/lang/annotation/RetentionPolicy.java
+package java.lang.annotation; public enum RetentionPolicy { SOURCE, CLASS, RUNTIME }
+//- /org/springframework/beans/factory/annotation/Qualifier.java
+package org.springframework.beans.factory.annotation;
+public @interface Qualifier { String value() default ""; }
+//- /org/springframework/beans/factory/annotation/Autowired.java
+package org.springframework.beans.factory.annotation;
+public @interface Autowired { boolean required() default true; }
+//- /org/springframework/context/annotation/Bean.java
+package org.springframework.context.annotation;
+public @interface Bean { String[] value() default {}; String[] name() default {}; }
+//- /org/springframework/context/annotation/Primary.java
+package org.springframework.context.annotation;
+public @interface Primary {}
+//- /org/springframework/stereotype/Component.java
+package org.springframework.stereotype;
+public @interface Component { String value() default ""; }
+//- /q/Region.java
+package q;
+public enum Region { EAST, WEST, NORTH; public static final Region ALIAS = EAST; }
+//- /other/Region.java
+package other; public enum Region { EAST, WEST }
+//- /q/Mode.java
+package q;
+import java.lang.annotation.*;
+import org.springframework.beans.factory.annotation.Qualifier;
+import static q.Region.EAST;
+@Qualifier @Retention(RetentionPolicy.RUNTIME)
+public @interface Mode { Region region() default EAST; boolean enabled() default true; }
+//- /q/Location.java
+package q;
+import java.lang.annotation.*;
+import org.springframework.beans.factory.annotation.Qualifier;
+@Qualifier @Retention(RetentionPolicy.RUNTIME)
+public @interface Location { Region value(); }
+//- /q/Existing.java
+package q;
+import java.lang.annotation.*;
+import org.springframework.beans.factory.annotation.Qualifier;
+@Qualifier @Retention(RetentionPolicy.RUNTIME)
+public @interface Existing { String value(); int count() default 2; boolean enabled() default true; }
+//- /p/Beans.java
+package p;
+import q.*;
+import org.springframework.stereotype.Component;
+import org.springframework.context.annotation.*;
+interface Service {}
+interface FactoryService {}
+interface AmbiguousService {}
+interface ControlService {}
+@Component @Existing("stable") class Stable implements ControlService {}
+@Component @Existing(value="stable", count=3, enabled=false) @Primary class Alternate implements ControlService {}
+@Component @Mode(region=Region.WEST) class First implements AmbiguousService {}
+@Component @Mode(region=Region.WEST) class Second implements AmbiguousService {}
+@Component @Mode class East implements Service {}
+@Component @Mode(region=Region.WEST) @Primary class West implements Service {}
+@Component @Mode(enabled=false) class Disabled implements Service {}
+@Component @Location(Region.NORTH) class North implements Service {}
+@Mode(region=Region.NORTH) class FactoryImpl implements FactoryService {}
+class Config {
+ @Bean FactoryImpl inherited(){return null;}
+ @Bean @Mode(region=Region.WEST) FactoryImpl override(){return null;}
+}
+//- /p/Consumer.java
+package p;
+import q.*;
+import static q.Region.EAST;
+import org.springframework.beans.factory.annotation.Autowired;
+@Component class Consumer {
+ @Autowired @Mode Service defaults;
+ @Autowired @Mode(region=EAST) Service imported;
+ @Autowired @Mode(region=q.Region.EAST) Service qualified;
+ @Autowired @Mode(region=Region.WEST) Service west;
+ @Autowired @Mode(region=Region.EAST, enabled=false) Service disabled;
+ @Autowired @Location(Region.NORTH) Service north;
+ @Autowired @Mode(region=Region.NORTH) FactoryService inherited;
+ @Autowired @Mode(region=Region.WEST) FactoryService override;
+ @Autowired @Mode(region=Region.ALIAS) Service nonEnumField;
+ @Autowired @Mode(region=other.Region.EAST) Service wrongEnum;
+ @Autowired @Mode(region=Region.MISSING) Service unknown;
+ @Autowired @Mode(region=Region.NORTH) Service absent;
+ Region instance = Region.EAST;
+ @Autowired @Mode(region=instance.EAST) Service objectQualified;
+ @Autowired @Mode(region=Region.WEST) AmbiguousService ambiguous;
+ @Autowired @Mode(region=Region.WEST) AmbiguousService[] multiple;
+ @Autowired @Existing("stable") ControlService stable;
+ @Autowired @Existing(value="stable", count=3, enabled=false) ControlService alternate;
+}
+//- /p/AmbiguousImport.java
+package p;
+import q.Mode;
+import static q.Region.EAST;
+import static other.Region.EAST;
+import org.springframework.beans.factory.annotation.Autowired;
+class AmbiguousImport {
+ @Autowired @Mode(region=EAST) Service ambiguousImport;
+}
+"#,
+        );
+        let file = fx.file_by_path("/p/Consumer.java");
+        let markers = super::bean_markers(&fx.db, file.source);
+        let mut actual: Vec<_> = markers
+            .iter()
+            .filter(|m| {
+                m.direction == super::BeanMarkerDirection::ToBean
+                    && !matches!(m.name.as_str(), "ambiguous" | "multiple")
+            })
+            .map(|m| {
+                assert_eq!(m.targets.len(), 1, "{m:?}");
+                assert!(m.targets[0].resolved, "{m:?}");
+                (
+                    m.name.as_str(),
+                    m.targets[0].label.split(" · ").next().unwrap(),
+                )
+            })
+            .collect();
+        actual.sort_unstable();
+        assert_eq!(
+            actual,
+            [
+                ("alternate", "alternate"),
+                ("defaults", "east"),
+                ("disabled", "disabled"),
+                ("imported", "east"),
+                ("inherited", "inherited"),
+                ("north", "north"),
+                ("override", "override"),
+                ("qualified", "east"),
+                ("stable", "stable"),
+                ("west", "west"),
+            ]
+        );
+        for (name, resolved) in [("ambiguous", false), ("multiple", true)] {
+            let marker = markers
+                .iter()
+                .find(|m| m.name == name && m.direction == super::BeanMarkerDirection::ToBean)
+                .unwrap_or_else(|| panic!("{name}: {markers:?}"));
+            let mut labels: Vec<_> = marker
+                .targets
+                .iter()
+                .map(|target| {
+                    assert_eq!(target.resolved, resolved);
+                    target.label.split(" · ").next().unwrap()
+                })
+                .collect();
+            labels.sort_unstable();
+            assert_eq!(labels, ["first", "second"], "{name}");
+        }
+        let ambiguous = fx.file_by_path("/p/AmbiguousImport.java");
+        assert!(!super::bean_markers(&fx.db, ambiguous.source)
+            .iter()
+            .any(|m| m.direction == super::BeanMarkerDirection::ToBean));
+    }
+
+    #[test]
     fn explicit_spring_profiles_filter_in_application_context_and_preserve_unknown_mode() {
         use base_db::{
             salsa::Setter, workspace, Dependency, DependencyTarget, FileEntry, ModuleData,
