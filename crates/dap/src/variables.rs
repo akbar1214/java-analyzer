@@ -8,7 +8,7 @@ use serde_json::{json, Value as Json};
 use syntax::{ast, SyntaxKind};
 
 use crate::{
-    eval,
+    big_numbers, eval,
     evaluator::{incomplete, is_subtype, Cx, Val, OBJECT},
     hibernate::{self, Lazy},
     jdwp::{self, signature_to_type_name, simple_name, tag, FieldInfo, Value, Vm},
@@ -240,6 +240,25 @@ impl Session {
                     });
                 }
             }
+        }
+        // Big-number summaries are exclusively passive; even unsupported values
+        // stay expandable and do not fall through to method-based collection views.
+        if matches!(
+            signature.as_str(),
+            "Ljava/math/BigDecimal;" | "Ljava/math/BigInteger;"
+        ) {
+            let mut display = format!("{}@{id}", simple_name(&type_name));
+            if let Some(summary) = big_numbers::summary(vm, id, class, &signature) {
+                display.push(' ');
+                display.push_str(&summary);
+            }
+            return Ok(Described {
+                value: display,
+                type_name,
+                reference: Some(VarRef::Object(id)),
+                indexed: None,
+                lazy: false,
+            });
         }
         let not_initialized = match hibernate::classify(vm, id, class, &signature)? {
             // 加载过的代理显示成它代理的实体

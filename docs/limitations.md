@@ -278,6 +278,9 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   remove methods and fields. Collections and maps normally expand into logical elements or entries;
   hover shows raw fields. Ordinary application collection subclasses do not infer size from
   inherited backing fields (Hibernate summaries retain their existing layout heuristics).
+  BigInteger and BigDecimal summaries use only recognized bootstrap JDK field layouts and
+  magnitudes of at most 4096 bits; subclasses, unreadable layouts and larger magnitudes keep
+  their ordinary expandable object labels.
   Application map entries use their getters on explicit expansion. If entry getters
   are unavailable, raw fields remain viewable (not writable through the entry view).
   Function and data breakpoints are not supported. JDWP does not say which event a suspension belongs to:

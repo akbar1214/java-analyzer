@@ -9,6 +9,7 @@
 //! - `attach`：连接已经带着 `-agentlib:jdwp=...,server=y` 运行的 JVM。
 //! - 自定义请求 `redefineClasses`：把重新编译过的类热替换进 JVM（见 `hotswap`）。
 
+mod big_numbers;
 mod breakpoints;
 mod completions;
 mod decompiled;
