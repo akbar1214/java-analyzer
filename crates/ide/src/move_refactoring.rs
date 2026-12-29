@@ -10,7 +10,7 @@
 //! the declaring class. References are rewritten in the same edit; uses that cannot be
 //! rewritten safely are left in place and reported as warnings with a location.
 
-use base_db::{workspace, Db, SourceFile};
+use base_db::{workspace, Db, SourceFile, WindowScope};
 use hir::{
     class_data, field_ty, is_subclass_of, method_sig, outermost_class, resolve_simple_type,
     ClassId, ClassKind, Definition, Modifiers, Semantics, Ty, TypeNs, Visibility,
@@ -86,32 +86,43 @@ impl Builder {
         self.edits.push((file.file_id(db), edit));
     }
 
-    fn finish(mut self) -> SourceChange {
+    fn finish(mut self) -> Result<SourceChange, Vec<String>> {
         let mut seen = FxHashSet::default();
         self.edits
             .retain(|(file_id, edit)| seen.insert((*file_id, edit.range, edit.new_text.clone())));
-        self.edits.sort_by_key(|(file_id, edit)| {
-            (
-                *file_id,
-                edit.range.start(),
-                std::cmp::Reverse(edit.range.end()),
-            )
-        });
+        // Stable ordering places insertions before a replacement at the
+        // same start, preserving the order of insertions at that position.
+        self.edits
+            .sort_by_key(|(file_id, edit)| (*file_id, edit.range.start(), edit.range.end()));
         let mut kept: Vec<(crate::FileId, TextEdit)> = Vec::new();
-        let mut last_end: FxHashMap<crate::FileId, TextSize> = FxHashMap::default();
         for (file_id, edit) in self.edits {
-            let end = last_end.entry(file_id).or_insert_with(|| TextSize::from(0));
-            if edit.range.start() < *end {
-                continue;
+            if let Some((last_file, last)) = kept.last_mut() {
+                if *last_file == file_id {
+                    if edit.range.start() < last.range.end() {
+                        // A move's declaration and reference changes are one
+                        // operation. Dropping one edit can leave invalid Java
+                        // or unresolved references to a removed declaration.
+                        return Err(fail(base_db::trs!(
+                            "移动产生了冲突的文本修改，未生成任何更改",
+                            "The move produces conflicting text edits; no changes were generated"
+                        )));
+                    }
+                    // Combine insertion(s) at the start of another edit so
+                    // the result is unambiguous to clients applying LSP edits.
+                    if last.range.is_empty() && last.range.start() == edit.range.start() {
+                        last.range = edit.range;
+                        last.new_text.push_str(&edit.new_text);
+                        continue;
+                    }
+                }
             }
-            *end = edit.range.end();
             kept.push((file_id, edit));
         }
         self.edits = kept;
         let mut change = crate::assists::group_edits(self.edits);
         change.file_creates = self.creates;
         change.file_renames = self.renames;
-        change
+        Ok(change)
     }
 }
 
@@ -1303,13 +1314,14 @@ fn enclosing_class_at(
 /// referencing class must be able to access the target and its outer chain.
 fn check_refs_can_access_target(
     db: &dyn Db,
+    window: WindowScope,
     def: &Definition,
     target: ClassId,
     skip_decl: Option<(crate::FileId, TextRange)>,
 ) -> Result<(), Vec<String>> {
     let platform = hir::Platform::of_class(db, target);
     let sema = Semantics::new(db);
-    let refs = ide_db::search::find_references(db, def);
+    let refs = ide_db::search::find_references(db, window, def);
     let mut roots: FxHashMap<crate::FileId, SyntaxNode> = FxHashMap::default();
     let binary = target.binary_name(db).to_string();
     let mut chain = vec![target];
@@ -1509,6 +1521,7 @@ fn target_has_static_method(db: &dyn Db, target: ClassId, method: hir::MethodId)
 #[allow(clippy::too_many_arguments)]
 fn rewrite_static_refs(
     db: &dyn Db,
+    window: WindowScope,
     sema: &Semantics<'_>,
     def: &Definition,
     source: &ClassAt,
@@ -1518,7 +1531,7 @@ fn rewrite_static_refs(
     builder: &mut Builder,
     warnings: &mut Vec<HierarchyWarning>,
 ) {
-    let refs = ide_db::search::find_references(db, def);
+    let refs = ide_db::search::find_references(db, window, def);
     // Files whose explicit static import of this member we will rewrite.
     let sibling_overload = matches!(def, Definition::Method(method)
     if class_data(db, method.class).is_some_and(|data| {
@@ -1580,7 +1593,12 @@ fn rewrite_static_refs(
             }
             continue;
         }
-        let target_expr = expr_for_class(db, sema, file, &root, target, builder);
+        // Resolving the qualifier may also add an ordinary import. Do that
+        // only for an actual replacement: a use served by the already
+        // rewritten static import (or an explicit manual-update warning)
+        // does not need the destination class imported.
+        let target_expr =
+            |builder: &mut Builder| expr_for_class(db, sema, file, &root, target, builder);
         let rewrite_receiver = |builder: &mut Builder,
                                 warnings: &mut Vec<HierarchyWarning>,
                                 receiver: Option<&ast::Expr>,
@@ -1588,6 +1606,7 @@ fn rewrite_static_refs(
             match receiver {
                 None => {
                     if !updated_import_files.contains(&reference.file_id) && !inside_moved {
+                        let target_expr = target_expr(builder);
                         builder.add(
                             db,
                             file,
@@ -1604,13 +1623,15 @@ fn rewrite_static_refs(
                     }
                     if is_class_receiver(sema, file, expr, source.class)
                         || matches!(expr, ast::Expr::ThisExpr(_) | ast::Expr::SuperExpr(_))
+                        || !has_side_effects(expr.syntax())
                     {
+                        let target_expr = target_expr(builder);
                         builder.add(
                             db,
                             file,
-                            TextEdit::replace(expr.syntax().text_range(), target_expr.clone()),
+                            TextEdit::replace(expr.syntax().text_range(), target_expr),
                         );
-                    } else if has_side_effects(expr.syntax()) {
+                    } else {
                         warnings.push(warning(
                             base_db::tr!(
                                 "这里对 `{}` 的引用有副作用，移动后需要手动更新",
@@ -1620,12 +1641,6 @@ fn rewrite_static_refs(
                             reference.file_id,
                             reference.range,
                         ));
-                    } else {
-                        builder.add(
-                            db,
-                            file,
-                            TextEdit::replace(expr.syntax().text_range(), target_expr.clone()),
-                        );
                     }
                 }
             }
@@ -1650,6 +1665,7 @@ fn rewrite_static_refs(
                 .is_some_and(|found| found.syntax().text_range() == reference.range)
             {
                 if let Some(ty) = method_ref.receiver_type() {
+                    let target_expr = target_expr(builder);
                     builder.add(
                         db,
                         file,
@@ -1668,6 +1684,7 @@ fn rewrite_static_refs(
                         })
                         .map(|token| token.text_range().start())
                         .unwrap_or(reference.range.start());
+                    let target_expr = target_expr(builder);
                     builder.add(
                         db,
                         file,
@@ -1700,6 +1717,7 @@ fn rewrite_static_refs(
         }
         // An unqualified field (or an unqualified call that is not a MethodCall child's name).
         if !updated_import_files.contains(&reference.file_id) && !inside_moved {
+            let target_expr = target_expr(builder);
             builder.add(
                 db,
                 file,
@@ -1711,6 +1729,7 @@ fn rewrite_static_refs(
 
 fn static_member_edit(
     db: &dyn Db,
+    window: WindowScope,
     platform: hir::Platform,
     movable: &Movable,
     destination: &str,
@@ -1789,6 +1808,7 @@ fn static_member_edit(
     // References rewritten to `Target.member` must be able to name the target.
     check_refs_can_access_target(
         db,
+        window,
         &def,
         target_class,
         Some((source.file.file_id(db), decl_syntax.text_range())),
@@ -1916,6 +1936,7 @@ fn static_member_edit(
     insert_decl_text(&mut builder, db, &target, &text, &own_indent)?;
     rewrite_static_refs(
         db,
+        window,
         &sema,
         &def,
         source,
@@ -1925,7 +1946,7 @@ fn static_member_edit(
         &mut builder,
         &mut warnings,
     );
-    Ok((builder.finish(), warnings))
+    Ok((builder.finish()?, warnings))
 }
 
 trait SourceInterface {
@@ -2024,6 +2045,7 @@ pub(crate) fn package_rename(
 
 fn package_edit(
     db: &dyn Db,
+    window: WindowScope,
     movable: &Movable,
     destination: &str,
 ) -> Result<MoveEdit, Vec<String>> {
@@ -2050,7 +2072,7 @@ fn package_edit(
         )));
     }
     let mut change =
-        crate::move_class::move_to_package_checked(db, at.file.file_id(db), destination)?;
+        crate::move_class::move_to_package_checked(db, window, at.file.file_id(db), destination)?;
     let rename = package_rename(db, at.file, &current, destination).map_err(fail)?;
     change.file_renames.push((at.file.file_id(db), rename));
     Ok((change, Vec::new()))
@@ -2108,6 +2130,11 @@ fn expr_for_moved_type(
             return dest.simple.clone();
         }
     }
+    // JLS 7.5: types in the unnamed package, including their member types,
+    // cannot be imported. Use the enclosing type's qualified source name instead.
+    if package_of(db, container).is_empty() {
+        return dest.qualified.clone();
+    }
     let scope = sema.type_scope(file, node);
     match resolve_simple_type(db, &scope, &dest.simple) {
         Some(TypeNs::Class(found))
@@ -2131,6 +2158,7 @@ fn expr_for_moved_type(
 #[allow(clippy::too_many_arguments)]
 fn rewrite_type_refs(
     db: &dyn Db,
+    window: WindowScope,
     sema: &Semantics<'_>,
     moved: ClassId,
     moved_decl_range: TextRange,
@@ -2138,9 +2166,12 @@ fn rewrite_type_refs(
     dest: &TypeDest,
     builder: &mut Builder,
     warnings: &mut Vec<HierarchyWarning>,
-) {
+) -> Result<(), Vec<String>> {
+    let unnamed_destination = dest
+        .container
+        .is_some_and(|container| package_of(db, container).is_empty());
     let def = Definition::Class(moved);
-    let refs = ide_db::search::find_references_with_docs(db, &def);
+    let refs = ide_db::search::find_references_with_docs(db, window, &def);
     let mut roots: FxHashMap<crate::FileId, SyntaxNode> = FxHashMap::default();
     for reference in &refs {
         let Some(file) = base_db::source_file(db, reference.file_id) else {
@@ -2171,11 +2202,42 @@ fn rewrite_type_refs(
             ));
             continue;
         }
+        // Access to types in the unnamed package is impossible from a named
+        // package, regardless of the type's public visibility.
+        if unnamed_destination && sema.parse(file).package().is_some() {
+            return Err(fail(base_db::trs!(
+                "命名包中的代码无法访问未命名包内的目标类型",
+                "A named package cannot access a destination type in the unnamed package"
+            )));
+        }
         if let Some(import) = root
             .covering_element(reference.range)
             .ancestors()
             .find_map(ast::ImportDecl::cast)
         {
+            if unnamed_destination {
+                // A direct type import becomes redundant when its references are
+                // rewritten. Member and wildcard imports can also introduce names
+                // not rewritten by this move, so refuse them rather than emit an
+                // illegal import or silently erase their bindings.
+                if import.is_on_demand()
+                    || !import
+                        .name()
+                        .and_then(|name| name.name_ref())
+                        .is_some_and(|name| name.syntax().text_range() == reference.range)
+                {
+                    return Err(fail(base_db::trs!(
+                        "无法将此导入改写为未命名包中的类型",
+                        "Cannot rewrite this import to a type in the unnamed package"
+                    )));
+                }
+                builder.add(
+                    db,
+                    file,
+                    TextEdit::replace(import.syntax().text_range(), ""),
+                );
+                continue;
+            }
             if let Some(name) = import.name() {
                 // Keep whatever follows the moved segment (`import p.Outer.Inner;`
                 // moving Outer, or the member of a static import).
@@ -2225,25 +2287,16 @@ fn rewrite_type_refs(
                     .is_some_and(|name| name.syntax().text_range() == reference.range)
             })
         {
-            let mut outer = segment.clone();
-            while let Some(parent) = outer.syntax().parent() {
-                match ast::ClassType::cast(parent) {
-                    Some(next) => outer = next,
-                    None => break,
-                }
-            }
-            let type_args = segment
-                .type_arg_list()
-                .map(|list| list.syntax().text().to_string())
-                .unwrap_or_default();
-            let suffix = &text[usize::from(segment.syntax().text_range().end())
-                ..usize::from(outer.syntax().text_range().end())];
+            // Replace only the qualification and moved name. Type arguments
+            // and following member-type segments are already correct text,
+            // and may themselves contain references that also need rewriting
+            // (for example Outer<Outer<String>>).
             builder.add(
                 db,
                 file,
                 TextEdit::replace(
-                    outer.syntax().text_range(),
-                    format!("{dest_expr}{type_args}{suffix}"),
+                    TextRange::new(segment.syntax().text_range().start(), reference.range.end()),
+                    dest_expr.clone(),
                 ),
             );
             replaced = true;
@@ -2295,10 +2348,12 @@ fn rewrite_type_refs(
         }
         builder.add(db, file, TextEdit::replace(reference.range, dest_expr));
     }
+    Ok(())
 }
 
 fn type_to_class_edit(
     db: &dyn Db,
+    window: WindowScope,
     platform: hir::Platform,
     movable: &Movable,
     destination: &str,
@@ -2377,6 +2432,7 @@ fn type_to_class_edit(
     check_outer_instance_refs(db, &sema, at)?;
     check_refs_can_access_target(
         db,
+        window,
         &Definition::Class(at.class),
         target_class,
         Some((at.file.file_id(db), at.decl.syntax().text_range())),
@@ -2436,6 +2492,7 @@ fn type_to_class_edit(
     };
     rewrite_type_refs(
         db,
+        window,
         &sema,
         at.class,
         at.decl.syntax().text_range(),
@@ -2443,8 +2500,8 @@ fn type_to_class_edit(
         &dest,
         &mut builder,
         &mut warnings,
-    );
-    Ok((builder.finish(), warnings))
+    )?;
+    Ok((builder.finish()?, warnings))
 }
 
 fn check_outer_instance_refs(
@@ -2660,9 +2717,14 @@ fn is_java_identifier(name: &str) -> bool {
         && SyntaxKind::from_keyword(name).is_none()
 }
 
-fn has_external_refs(db: &dyn Db, sema: &Semantics<'_>, class: ClassId) -> bool {
+fn has_external_refs(
+    db: &dyn Db,
+    window: WindowScope,
+    sema: &Semantics<'_>,
+    class: ClassId,
+) -> bool {
     let package = package_of(db, class);
-    ide_db::search::find_references(db, &Definition::Class(class))
+    ide_db::search::find_references(db, window, &Definition::Class(class))
         .iter()
         .any(|reference| {
             base_db::source_file(db, reference.file_id).is_some_and(|file| {
@@ -2678,6 +2740,7 @@ fn has_external_refs(db: &dyn Db, sema: &Semantics<'_>, class: ClassId) -> bool 
 
 fn type_to_new_file_edit(
     db: &dyn Db,
+    window: WindowScope,
     movable: &Movable,
     name: &str,
 ) -> Result<MoveEdit, Vec<String>> {
@@ -2751,7 +2814,7 @@ fn type_to_new_file_edit(
             }
         )));
     }
-    let external_refs = has_external_refs(db, &sema, at.class);
+    let external_refs = has_external_refs(db, window, &sema, at.class);
     if name != simple
         && (definition_flags(db, &Definition::Class(at.class)).visibility() == Visibility::Public
             || external_refs)
@@ -2814,6 +2877,7 @@ fn type_to_new_file_edit(
     };
     rewrite_type_refs(
         db,
+        window,
         &sema,
         at.class,
         at.decl.syntax().text_range(),
@@ -2821,8 +2885,8 @@ fn type_to_new_file_edit(
         &dest,
         &mut builder,
         &mut warnings,
-    );
-    Ok((builder.finish(), warnings))
+    )?;
+    Ok((builder.finish()?, warnings))
 }
 
 // ---------------------------------------------------------------------------
@@ -3087,6 +3151,7 @@ fn needs_public_for_refs(
 #[allow(clippy::too_many_lines)]
 fn instance_method_edit(
     db: &dyn Db,
+    window: WindowScope,
     movable: &Movable,
     destination: &MoveDestination,
 ) -> Result<MoveEdit, Vec<String>> {
@@ -3305,7 +3370,7 @@ fn instance_method_edit(
             )));
         }
         let params = erased_params(db, platform, &method_sig(db, method).params);
-        let overrides = crate::navigation::all_subclasses(db, source.class)
+        let overrides = crate::navigation::all_subclasses(db, window, source.class)
             .iter()
             .any(|sub| declares_erased(db, *sub, &method_data.name, &params));
         if overrides {
@@ -3314,7 +3379,7 @@ fn instance_method_edit(
     }
     // Recursive calls keep this from being a plain move.
     let def = Definition::Method(method);
-    let refs = ide_db::search::find_references(db, &def);
+    let refs = ide_db::search::find_references(db, window, &def);
     if refs.iter().any(|reference| {
         reference.range.start() >= body.syntax().text_range().start()
             && reference.range.end() <= body.syntax().text_range().end()
@@ -3327,6 +3392,7 @@ fn instance_method_edit(
     }
     check_refs_can_access_target(
         db,
+        window,
         &def,
         target_class,
         Some((source.file.file_id(db), decl.syntax().text_range())),
@@ -3552,7 +3618,7 @@ fn instance_method_edit(
         let clash = visible_method_params(db, target_platform, target_class, &method_data.name)
             .iter()
             .any(|seen| same_erased_params(db, platform, seen, &params))
-            || crate::navigation::all_subclasses(db, target_class)
+            || crate::navigation::all_subclasses(db, window, target_class)
                 .iter()
                 .any(|sub| declares_erased(db, *sub, &method_data.name, &params));
         if clash {
@@ -4189,7 +4255,7 @@ fn instance_method_edit(
             ));
         }
     }
-    Ok((builder.finish(), warnings))
+    Ok((builder.finish()?, warnings))
 }
 
 fn paren_inner(list: &SyntaxNode) -> Option<TextRange> {
@@ -4210,6 +4276,7 @@ fn paren_inner(list: &SyntaxNode) -> Option<TextRange> {
 
 pub(crate) fn move_edit(
     db: &dyn Db,
+    window: WindowScope,
     position: FilePosition,
     choice: &MoveChoice,
     expected_kind: MoveKind,
@@ -4249,7 +4316,7 @@ pub(crate) fn move_edit(
                     target_type: String::new(),
                     is_field: choice.kind == "field",
                 };
-                instance_method_edit(db, &movable, &destination)
+                instance_method_edit(db, window, &movable, &destination)
             }
             _ => Err(fail(base_db::trs!(
                 "实例方法只能移到字段或形参",
@@ -4258,17 +4325,19 @@ pub(crate) fn move_edit(
         };
     }
     match choice.kind.as_str() {
-        "package" => package_edit(db, &movable, &choice.id),
-        "newFile" => type_to_new_file_edit(db, &movable, &choice.name),
+        "package" => package_edit(db, window, &movable, &choice.id),
+        "newFile" => type_to_new_file_edit(db, window, &movable, &choice.name),
         "class" => match &movable {
             Movable::Type(_) => type_to_class_edit(
                 db,
+                window,
                 crate::platform_at(db, position.file_id),
                 &movable,
                 &choice.id,
             ),
             Movable::StaticMethod { .. } | Movable::StaticField { .. } => static_member_edit(
                 db,
+                window,
                 crate::platform_at(db, position.file_id),
                 &movable,
                 &choice.id,
@@ -4283,5 +4352,74 @@ pub(crate) fn move_edit(
             "Unknown move destination kind `{}`",
             other
         ))),
+    }
+}
+
+#[cfg(test)]
+mod builder_tests {
+    use super::*;
+
+    fn edit(start: u32, end: u32, text: &str) -> TextEdit {
+        TextEdit::replace(
+            TextRange::new(TextSize::from(start), TextSize::from(end)),
+            text,
+        )
+    }
+
+    #[test]
+    fn builder_rejects_conflicting_move_edits_atomically() {
+        let file = crate::FileId(0);
+        for (first, second) in [
+            (edit(2, 8, "outer"), edit(4, 6, "inner")),
+            (edit(2, 6, "a"), edit(4, 8, "b")),
+            (edit(2, 6, "a"), edit(2, 6, "b")),
+            (edit(2, 8, "a"), edit(4, 4, "insert")),
+        ] {
+            let builder = Builder {
+                edits: vec![(file, first), (file, second)],
+                creates: vec![(file, "Other.java".into(), "class Other {}".into())],
+                renames: vec![(file, "Moved.java".into())],
+            };
+            assert!(builder.finish().is_err());
+        }
+    }
+
+    #[test]
+    fn builder_keeps_boundary_inserts_deduplicates_and_preserves_operation_order() {
+        let file = crate::FileId(0);
+        let other = crate::FileId(1);
+        let builder = Builder {
+            edits: vec![
+                (file, edit(2, 6, "replacement")),
+                (file, edit(2, 2, "first")),
+                (file, edit(2, 2, "second")),
+                (file, edit(2, 2, "first")), // duplicate from another reference
+                (file, edit(6, 6, "suffix")),
+                (file, edit(6, 6, "suffix")),
+                (file, edit(6, 8, "adjacent")),
+                (other, edit(2, 6, "separate")),
+            ],
+            creates: vec![(file, "Other.java".into(), "class Other {}".into())],
+            renames: vec![(other, "Moved.java".into())],
+        };
+        let change = builder.finish().unwrap();
+        assert_eq!(
+            change.edits,
+            vec![
+                (
+                    file,
+                    vec![
+                        edit(2, 6, "firstsecondreplacement"),
+                        edit(6, 8, "suffixadjacent")
+                    ]
+                ),
+                (other, vec![edit(2, 6, "separate")]),
+            ]
+        );
+        assert_eq!(
+            change.file_creates,
+            vec![(file, "Other.java".to_owned(), "class Other {}".to_owned())]
+        );
+        assert_eq!(change.file_renames, vec![(other, "Moved.java".to_owned())]);
     }
 }

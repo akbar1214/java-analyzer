@@ -7,7 +7,7 @@
 //! 编辑协议是两步：`info` 返回符号、建议的新名字和问题；`edit` 按对话框里的名字重新计算，
 //! 服务器不保存状态。
 
-use base_db::{Db, SourceFile};
+use base_db::{Db, SourceFile, WindowScope};
 use hir::{class_data, ClassKind, Definition, LocalKind, Modifiers, Semantics, Ty};
 use ide_db::{search::find_references, TextEdit};
 use rustc_hash::FxHashMap;
@@ -41,12 +41,13 @@ pub struct InvertBooleanInfo {
 
 pub(crate) fn invert_boolean_info(
     db: &dyn Db,
+    window: WindowScope,
     position: FilePosition,
 ) -> Option<InvertBooleanInfo> {
     let (def, kind) = target(db, position)?;
     let name = def.name(db)?.to_string();
     let suggested_name = suggest_name(&name);
-    let problems = invert_boolean_edit(db, position, &suggested_name)
+    let problems = invert_boolean_edit(db, window, position, &suggested_name)
         .err()
         .unwrap_or_default();
     Some(InvertBooleanInfo {
@@ -59,6 +60,7 @@ pub(crate) fn invert_boolean_info(
 
 pub(crate) fn invert_boolean_edit(
     db: &dyn Db,
+    window: WindowScope,
     position: FilePosition,
     new_name: &str,
 ) -> Result<SourceChange, Vec<RefactorProblem>> {
@@ -75,13 +77,14 @@ pub(crate) fn invert_boolean_edit(
             "The new name must differ from `{old_name}`"
         ))]);
     }
-    if let Some(problem) = unsupported(db, &def, kind) {
+    if let Some(problem) = unsupported(db, window, &def, kind) {
         return Err(vec![problem]);
     }
-    let renamed = rename::rename(db, position, new_name).map_err(|m| vec![error(m)])?;
+    let renamed = rename::rename(db, window, position, new_name).map_err(|m| vec![error(m)])?;
 
     let mut inv = Inverter {
         db,
+        window,
         new_name,
         files: FxHashMap::default(),
         values: Vec::new(),
@@ -114,7 +117,7 @@ pub(crate) fn invert_boolean_edit(
     }
     match (kind, &def) {
         (InvertBooleanKind::Method, Definition::Method(method)) => {
-            for member in rename::method_family(db, *method) {
+            for member in rename::method_family(db, window, *method) {
                 inv.collect_returns(member);
             }
         }
@@ -167,7 +170,12 @@ fn target(db: &dyn Db, position: FilePosition) -> Option<(Definition, InvertBool
 
 /// 记录的组件和规范构造器的形参跟访问器、构造器绑在一起；有覆写关系或可变参数的方法的形参，
 /// 调用点的实参对应不上。这些都不改写。
-fn unsupported(db: &dyn Db, def: &Definition, kind: InvertBooleanKind) -> Option<RefactorProblem> {
+fn unsupported(
+    db: &dyn Db,
+    window: WindowScope,
+    def: &Definition,
+    kind: InvertBooleanKind,
+) -> Option<RefactorProblem> {
     let in_record = |class| class_data(db, class).is_some_and(|d| d.kind == ClassKind::Record);
     match (kind, def) {
         (InvertBooleanKind::Field, Definition::Field(field)) if in_record(field.class) => {
@@ -189,7 +197,7 @@ fn unsupported(db: &dyn Db, def: &Definition, kind: InvertBooleanKind) -> Option
                     "Record constructor parameters are not supported"
                 )));
             }
-            if rename::method_family(db, method).len() > 1 {
+            if rename::method_family(db, window, method).len() > 1 {
                 return Some(error(base_db::tr!(
                     "暂不支持覆写了别的方法或被覆写的方法的形参",
                     "Parameters of overriding or overridden methods are not supported"
@@ -205,7 +213,7 @@ fn unsupported(db: &dyn Db, def: &Definition, kind: InvertBooleanKind) -> Option
         }
         (InvertBooleanKind::Method, Definition::Method(method)) => {
             // lambda 和方法引用实现的函数式接口方法：它们的返回值改写不到
-            let functional = rename::method_family(db, *method)
+            let functional = rename::method_family(db, window, *method)
                 .into_iter()
                 .any(|member| {
                     hir::functional_method(
@@ -369,6 +377,7 @@ fn method_ref_problem(node: &SyntaxNode) -> RefactorProblem {
 
 struct Inverter<'a> {
     db: &'a dyn Db,
+    window: WindowScope,
     new_name: &'a str,
     files: FxHashMap<FileId, FileEdits>,
     /// 要取反的值：赋给符号的值、初始化式、返回值、实参
@@ -548,7 +557,7 @@ impl Inverter<'_> {
             )));
             return;
         };
-        for reference in find_references(self.db, &Definition::Method(method)) {
+        for reference in find_references(self.db, self.window, &Definition::Method(method)) {
             let call = self
                 .file(reference.file_id)
                 .root

@@ -2,13 +2,18 @@
 //! same-class overload. Only compare concrete, non-generic, fixed-arity
 //! signatures and arguments whose types do not depend on the call target.
 
-use base_db::Db;
+use base_db::{Db, WindowScope};
 use hir::{Arg, ClassId, Definition, MethodCandidate, MethodId, Semantics, SourceFile, Ty};
 use ide_db::search::find_references;
 use rustc_hash::{FxHashMap, FxHashSet};
 use syntax::ast::{self, AstNode};
 
-pub(super) fn check(db: &dyn Db, family: &[MethodId], new_name: &str) -> Result<(), String> {
+pub(super) fn check(
+    db: &dyn Db,
+    window: WindowScope,
+    family: &[MethodId],
+    new_name: &str,
+) -> Result<(), String> {
     let members: FxHashSet<_> = family.iter().copied().collect();
     // Search references to each declaration only once, even when there are
     // several potentially competing overloads.
@@ -50,7 +55,7 @@ pub(super) fn check(db: &dyn Db, family: &[MethodId], new_name: &str) -> Result<
     }
     let sema = Semantics::new(db);
     for (method, alternatives) in competing {
-        for reference in find_references(db, &Definition::Method(method)) {
+        for reference in find_references(db, window, &Definition::Method(method)) {
             let Some(file) = base_db::source_file(db, reference.file_id) else {
                 continue;
             };

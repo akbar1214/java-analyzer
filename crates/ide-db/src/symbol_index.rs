@@ -345,7 +345,7 @@ fn class_kind(summary: &classfile::ClassSummary) -> SymbolKind {
 
 /// 平台 `platform` 上叫 `binary_name` 的类在 `scope` 里的第一份。主副本可能是别的窗口的源码，或者别的
 /// 窗口的 jar 里的那一份。
-fn copy_in_scope(
+pub fn copy_in_scope(
     db: &dyn Db,
     scope: WindowScope,
     platform: hir::Platform,
@@ -1118,9 +1118,9 @@ pub fn static_member_owners(
     classes
 }
 
-/// 工作区源码里声明了枚举常量 `name` 的枚举。
-pub fn source_enums_with_constant(db: &dyn Db, name: &str) -> Vec<ClassId> {
-    source_symbol_index(db, WindowScope::All)
+/// `scope` 的源码里声明了枚举常量 `name` 的枚举。
+pub fn source_enums_with_constant(db: &dyn Db, scope: WindowScope, name: &str) -> Vec<ClassId> {
+    source_symbol_index(db, scope)
         .exact(name)
         .into_iter()
         .filter(|entry| entry.kind == SymbolKind::EnumConstant)
@@ -1131,8 +1131,8 @@ pub fn source_enums_with_constant(db: &dyn Db, name: &str) -> Vec<ClassId> {
         .collect()
 }
 
-/// 依赖库和 JDK 里的公开枚举。JDK 内部包里没有无条件导出的不算：工作区的代码用不到。
-pub fn library_enums(db: &dyn Db, platform: hir::Platform) -> Vec<ClassId> {
+/// `scope` 的依赖库和 JDK 里的公开枚举。JDK 内部包里没有无条件导出的不算：工作区的代码用不到。
+pub fn library_enums(db: &dyn Db, scope: WindowScope, platform: hir::Platform) -> Vec<ClassId> {
     let index = binary_class_index(db, platform);
     let summaries = index.class_path.summaries();
     let graph = hir::module_graph(db, platform);
@@ -1160,7 +1160,10 @@ pub fn library_enums(db: &dyn Db, platform: hir::Platform) -> Vec<ClassId> {
         .filter(|(_, (_, kind))| *kind == SymbolKind::Enum)
         .map(|(_, (idx, _))| &summaries[*idx as usize].name)
         .filter(|name| usable(name))
-        .map(|name| ClassId::primary(db, platform, name))
+        .filter_map(|name| match scope {
+            WindowScope::All => Some(ClassId::primary(db, platform, name)),
+            _ => copy_in_scope(db, scope, platform, name).map(|(class, _)| class),
+        })
         .collect()
 }
 
