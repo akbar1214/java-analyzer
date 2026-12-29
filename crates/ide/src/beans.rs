@@ -249,6 +249,7 @@ enum QualifierValue {
     String(SmolStr),
     Boolean(bool),
     Int(i32),
+    Enum(hir::FieldId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,6 +257,7 @@ enum QualifierValueKind {
     String,
     Boolean,
     Int,
+    Enum(ClassId),
 }
 
 impl QualifierValue {
@@ -264,6 +266,7 @@ impl QualifierValue {
             Self::String(_) => QualifierValueKind::String,
             Self::Boolean(_) => QualifierValueKind::Boolean,
             Self::Int(_) => QualifierValueKind::Int,
+            Self::Enum(field) => QualifierValueKind::Enum(field.class),
         }
     }
 }
@@ -295,12 +298,124 @@ fn qualifier_value(expr: &ast::Expr) -> Option<QualifierValue> {
     }
 }
 
+/// Preserve enum candidate ranges in the syntax-only cache. Only the
+/// semantic pass can establish that a reference denotes an enum constant of
+/// the annotation element's declared enum type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum QualifierSyntaxValue {
+    Literal(QualifierValue),
+    EnumReference(TextRange),
+}
+
+fn qualifier_syntax_value(expr: &ast::Expr) -> Option<QualifierSyntaxValue> {
+    if let Some(value) = qualifier_value(expr) {
+        return Some(QualifierSyntaxValue::Literal(value));
+    }
+    matches!(expr, ast::Expr::NameExpr(_) | ast::Expr::FieldAccess(_))
+        .then(|| QualifierSyntaxValue::EnumReference(expr.syntax().text_range()))
+}
+
+/// A direct enum constant reference must resolve to the actual enum field.
+/// A static final field of enum type (an alias), an unresolved or ambiguous
+/// name, and an enum constant from the wrong enum never prove a match.
+fn qualifier_enum_value(
+    db: &dyn Db,
+    file: SourceFile,
+    class: ClassId,
+    expr: &ast::Expr,
+) -> Option<QualifierValue> {
+    let name = match expr {
+        ast::Expr::NameExpr(name) => name.name_ref()?,
+        ast::Expr::FieldAccess(access) => access.name_ref()?,
+        _ => return None,
+    };
+    let inference = hir::infer_annotation_value(db, file, class, expr);
+    if !inference.diagnostics().is_empty() {
+        return None;
+    }
+    let &hir::Resolution::Field(field) = inference.resolution(name.syntax().text_range())? else {
+        return None;
+    };
+    if !hir::field_data(db, field)?.is_enum_constant()
+        || class_data(db, field.class)?.kind != hir::ClassKind::Enum
+    {
+        return None;
+    }
+    match expr {
+        ast::Expr::FieldAccess(access) => {
+            // Java permits an enum type name here, not a value expression
+            // accessing the same static field (e.g. instance.EAST).
+            let receiver = match access.receiver()? {
+                ast::Expr::NameExpr(receiver) => receiver.name_ref()?,
+                ast::Expr::FieldAccess(receiver) => receiver.name_ref()?,
+                _ => return None,
+            };
+            if inference.resolution(receiver.syntax().text_range())
+                != Some(&hir::Resolution::Class(field.class))
+            {
+                return None;
+            }
+        }
+        ast::Expr::NameExpr(_) => {
+            // Require an explicit, unambiguous static import for an
+            // unqualified reference. Incomplete on-demand imports may make
+            // the general expression resolver choose a tentative candidate.
+            let imports = hir::file_scope(db, file);
+            let mut matched = false;
+            for import in imports
+                .static_imports()
+                .filter(|import| !import.is_on_demand)
+            {
+                let Some((last, owner)) = import.segments.split_last() else {
+                    continue;
+                };
+                if *last != name.text() {
+                    continue;
+                }
+                if hir::resolve_import_class_visible(db, file, owner) != Some(field.class) {
+                    return None;
+                }
+                matched = true;
+            }
+            if !matched {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    Some(QualifierValue::Enum(field))
+}
+
+fn resolve_qualifier_syntax_value(
+    db: &dyn Db,
+    scope: TypeScope,
+    value: &QualifierSyntaxValue,
+    expected: QualifierValueKind,
+) -> Option<QualifierValue> {
+    match value {
+        QualifierSyntaxValue::Literal(value) => Some(value.clone()),
+        QualifierSyntaxValue::EnumReference(range)
+            if matches!(expected, QualifierValueKind::Enum(_)) =>
+        {
+            let file = scope.file?;
+            let root = base_db::parse(db, file).syntax_node();
+            let expr = root
+                .covering_element(*range)
+                .ancestors()
+                .filter(|node| node.text_range() == *range)
+                .find_map(ast::Expr::cast)?;
+            qualifier_enum_value(db, file, scope.class?, &expr)
+        }
+        _ => None,
+    }
+}
+
 type QualifierAttributes = Vec<(SmolStr, QualifierValue)>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct QualifierSyntax {
     path: Vec<SmolStr>,
-    attributes: Option<QualifierAttributes>,
+    attributes: Option<Vec<(SmolStr, QualifierSyntaxValue)>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -326,7 +441,7 @@ fn custom_qualifier_syntax(
                     if values.iter().any(|(existing, _)| *existing == name) {
                         return None;
                     }
-                    values.push((name, qualifier_value(&arg.value_expr()?)?));
+                    values.push((name, qualifier_syntax_value(&arg.value_expr()?)?));
                 }
                 Some(values)
             })();
@@ -478,10 +593,21 @@ fn qualifier_definition(db: &dyn Db, class: ClassId) -> QualifierDefinition {
             }
             Ty::Primitive(hir::PrimitiveType::Boolean) => QualifierValueKind::Boolean,
             Ty::Primitive(hir::PrimitiveType::Int) => QualifierValueKind::Int,
+            Ty::Class(class, _)
+                if class_data(db, class).is_some_and(|data| data.kind == hir::ClassKind::Enum) =>
+            {
+                QualifierValueKind::Enum(class)
+            }
             _ => return QualifierDefinition::Unsupported,
         };
         let default = match element.default_value() {
-            Some(default) => match default.expr().and_then(|expr| qualifier_value(&expr)) {
+            Some(default) => match default.expr().and_then(|expr| {
+                if matches!(kind, QualifierValueKind::Enum(_)) {
+                    qualifier_enum_value(db, file, class, &expr)
+                } else {
+                    qualifier_value(&expr)
+                }
+            }) {
                 Some(value) if value.kind() == kind => Some(value),
                 _ => return QualifierDefinition::Unsupported,
             },
@@ -530,11 +656,12 @@ fn resolve_custom_qualifiers(
                     definitions
                         .into_iter()
                         .map(|def| {
-                            let value = written
-                                .iter()
-                                .find(|(name, _)| *name == def.name)
-                                .map(|(_, value)| value.clone())
-                                .or(def.default)?;
+                            let value = match written.iter().find(|(name, _)| *name == def.name) {
+                                Some((_, value)) => {
+                                    resolve_qualifier_syntax_value(db, scope, value, def.kind)?
+                                }
+                                None => def.default?,
+                            };
                             (value.kind() == def.kind).then_some((def.name, value))
                         })
                         .collect::<Option<QualifierAttributes>>()

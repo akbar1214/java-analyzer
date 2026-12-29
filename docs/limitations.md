@@ -151,9 +151,11 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   bean registration are not filtered by this setting. Other `@Conditional…` and XML / programmatic beans
   are ignored. Source-defined
   runtime custom annotations directly marked with Spring's `@Qualifier` can narrow injection by
-  exact annotation identity, marker or supported literal String/boolean/decimal-int attributes and
-  defaults, including factory methods and declared source return types. Multiple custom qualifiers
-  are intersected before candidate/primary selection. Unknown values, inherited custom qualifiers,
+  exact annotation identity, marker or supported literal String/boolean/decimal-int attributes,
+  directly qualified or explicitly statically imported enum constants of the declared enum type,
+  and defaults, including factory methods and declared source return types. Multiple custom
+  qualifiers are intersected before candidate/primary selection. Unknown values, unqualified
+  enum constants from on-demand imports, inherited custom qualifiers,
   fixed or indirect meta-qualifiers, `@AliasFor`, and non-source qualifier metadata are not guessed;
   broader Spring qualifier semantics remain incomplete.
   YAML supports block syntax and single-line flow mappings with scalar values and nested
