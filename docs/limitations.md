@@ -272,7 +272,9 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   Qualified `Interface.super.method(...)` can invoke an unambiguous public default from a
   resolved direct superinterface without virtual dispatch; qualified enclosing-class
   `Outer.super`, private interface-super methods, and uncertain inherited or overloaded
-  declarations are not supported. Evaluation invokes methods only on threads
+  declarations are not supported. Instant, Duration and Period summaries only recognize
+  exact bootstrap JDK field layouts; failed reads or malformed values retain expandable
+  object labels. Evaluation invokes methods only on threads
   stopped by a breakpoint, step or exception, and aborts calls and code fragments after 5 seconds
   (a call stuck in native code or in an empty loop may not be abortable). Hot swap is triggered manually and, as in the JVM, cannot add or
   remove methods and fields. Collections and maps normally expand into logical elements or entries;
