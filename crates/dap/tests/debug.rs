@@ -6422,6 +6422,163 @@ public class FloatPromotion {
 }
 "#;
 
+/// Optional summaries must inspect only a proven JDK holder and safe bounded
+/// values, never call toString on its content or recursively summarize objects.
+#[test]
+fn optional_has_passive_expandable_presence_and_value_summaries() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("optional-summary");
+    let source = dir.join("src/demo/OptionalValues.java");
+    let fixture = r#"package demo;
+import java.util.Optional;
+public class OptionalValues {
+    static int calls;
+    static class Payload {
+        @Override public String toString() { calls++; return "side effect"; }
+    }
+    static class Mimic {
+        Object value = 42;
+        @Override public String toString() { calls++; return "wrong"; }
+    }
+    Optional<?> empty = Optional.empty();
+    Optional<?> emptyString = Optional.of("");
+    Optional<?> limit = Optional.of(new String(new char[256]).replace('\0', 'x'));
+    Optional<?> overLimit = Optional.of(new String(new char[257]).replace('\0', 'x'));
+    Optional<?> ascii = Optional.of("a\"b\\c\n");
+    Optional<?> latin1 = Optional.of("hé");
+    Optional<?> utf16 = Optional.of("A😀中");
+    Optional<?> integer = Optional.of(Integer.MIN_VALUE);
+    Optional<?> longValue = Optional.of(Long.MAX_VALUE);
+    Optional<?> byteValue = Optional.of((byte)-128);
+    Optional<?> shortValue = Optional.of((short)-32768);
+    Optional<?> floatValue = Optional.of(-0.0f);
+    Optional<?> doubleValue = Optional.of(1.25);
+    Optional<?> boolValue = Optional.of(true);
+    Optional<?> charValue = Optional.of('\n');
+    Optional<?> object = Optional.of(new Payload());
+    Optional<?> nested = Optional.of(Optional.of(42));
+    Optional<?> invalidUtf16 = Optional.of(new String(new char[]{'\uD800'}));
+    Optional<?> huge = Optional.of(new String(new char[65536]));
+    boolean malformedBackingCreated;
+    Optional<?> nullBacking = malformed();
+    Optional<?> absent = null;
+    Mimic mimic = new Mimic();
+    Optional<?> malformed() {
+        try {
+            String value = new String(new char[]{'x'});
+            java.lang.reflect.Field field = String.class.getDeclaredField("value");
+            field.setAccessible(true);
+            field.set(value, null);
+            malformedBackingCreated = true;
+            return Optional.of(value);
+        } catch (Exception unavailable) {
+            return Optional.of(new Payload());
+        }
+    }
+    public static void main(String[] args) {
+        OptionalValues row = new OptionalValues();
+        System.out.println("calls=" + calls); // BREAK
+    }
+}
+"#;
+    write(&source, fixture);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let version = jdk_version(&jdk);
+    let vm_args = if version >= 9 {
+        "--add-opens=java.base/java.lang=ALL-UNNAMED"
+    } else {
+        ""
+    };
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.OptionalValues", "projectRoot":dir, "classPaths":[out], "javaExec":java(&jdk), "vmArgs":vm_args}),
+    );
+    client.wait_event("initialized");
+    let line = fixture
+        .lines()
+        .position(|line| line.contains("// BREAK"))
+        .unwrap()
+        + 1;
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source},"breakpoints":[{"line":line}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    let locals = client.locals(frame);
+    let fields = client.variables(value_of(&locals, "row").2);
+    let raw_limit = format!("\"{}\"", "x".repeat(256));
+    let summary_limit = format!("present={raw_limit}");
+    for (field, expected, raw) in [
+        ("empty", "empty", Some("null")),
+        ("emptyString", r#"present="""#, Some(r#""""#)),
+        ("limit", summary_limit.as_str(), Some(raw_limit.as_str())),
+        ("overLimit", "present", None),
+        ("ascii", r#"present="a\"b\\c\n""#, Some(r#""a\"b\\c\n""#)),
+        ("latin1", r#"present="hé""#, Some(r#""hé""#)),
+        ("utf16", r#"present="A😀中""#, Some(r#""A😀中""#)),
+        ("integer", "present=-2147483648", Some("-2147483648")),
+        (
+            "longValue",
+            "present=9223372036854775807",
+            Some("9223372036854775807"),
+        ),
+        ("byteValue", "present=-128", Some("-128")),
+        ("shortValue", "present=-32768", Some("-32768")),
+        ("floatValue", "present=-0.0", Some("-0.0")),
+        ("doubleValue", "present=1.25", Some("1.25")),
+        ("boolValue", "present=true", Some("true")),
+        ("charValue", "present='\\n'", Some("'\\n'")),
+        ("object", "present", None),
+        ("nested", "present", None),
+        ("invalidUtf16", "present", None),
+        ("huge", "present", None),
+        ("nullBacking", "present", None),
+    ] {
+        let (_, label, reference) = value_of(&fields, field);
+        assert_eq!(after_id(label, "Optional"), expected, "{field}");
+        assert!(*reference > 0, "{field}");
+        if let Some(raw) = raw {
+            assert_eq!(
+                value_of(&client.variables(*reference), "value").1,
+                raw,
+                "{field}"
+            );
+        }
+        for context in ["watch", "hover"] {
+            let evaluated = client.request(
+                "evaluate",
+                json!({"expression":format!("row.{field}"),"frameId":frame,"context":context}),
+            );
+            assert_eq!(evaluated["result"], *label, "{field} {context}");
+            assert_ne!(evaluated["presentationHint"]["lazy"], true);
+            let reference = evaluated["variablesReference"].as_i64().unwrap();
+            assert!(reference > 0, "{field} {context}");
+            if let Some(raw) = raw {
+                assert_eq!(value_of(&client.variables(reference), "value").1, raw);
+            }
+        }
+    }
+    let (_, label, reference) = value_of(&fields, "mimic");
+    assert_eq!(after_id(label, "OptionalValues$Mimic"), "");
+    assert!(*reference > 0);
+    assert_eq!(value_of(&client.variables(*reference), "value").1, "42");
+    assert_eq!(value_of(&fields, "absent").1, "null");
+    // The real JDK 21 oracle can create a malformed String for the negative
+    // layout test. Other VMs may forbid reflective writes to final fields.
+    if version == 21 {
+        assert_eq!(value_of(&fields, "malformedBackingCreated").1, "true");
+    }
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_event("terminated");
+    assert!(client.output.contains("calls=0"), "{}", client.output);
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn evaluate_long_float_promotion_without_double_rounding() {
     let jdk = require_jdk!();
