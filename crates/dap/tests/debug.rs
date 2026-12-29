@@ -6579,6 +6579,159 @@ public class OptionalValues {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Builder summaries read live content, not backing capacity or StringBuffer's
+/// cache. Values remain raw-field expandable without invoking anything in Java.
+#[test]
+fn text_builders_have_passive_bounded_live_content_summaries() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("text-builders");
+    let source = dir.join("src/demo/Builders.java");
+    let fixture = r#"package demo;
+public class Builders {
+    static int calls;
+    static class Mimic {
+        byte[] value = {65, 66};
+        int count = 2;
+        byte coder = 0;
+        @Override public String toString() { calls++; return "wrong"; }
+    }
+    StringBuilder builder = new StringBuilder(65536).append("hé");
+    StringBuffer buffer = new StringBuffer(65536).append("A😀中");
+    StringBuilder empty = new StringBuilder(65536);
+    StringBuffer emptyBuffer = new StringBuffer(65536);
+    StringBuilder escaped = new StringBuilder("a\"b\\c\n");
+    StringBuffer escapedBuffer = new StringBuffer("a\"b\\c\n");
+    StringBuilder limit = new StringBuilder(new String(new char[256]).replace('\0', 'x'));
+    StringBuffer overLimit = new StringBuffer(new String(new char[257]).replace('\0', 'x'));
+    StringBuilder huge = new StringBuilder(new String(new char[65536]).replace('\0', 'x'));
+    StringBuilder malformedSurrogate = new StringBuilder().append('\uD800');
+    StringBuffer malformedLow = new StringBuffer().append('\uDC00');
+    int malformedCreated;
+    StringBuilder negativeCount = corrupt("count", -1);
+    StringBuilder pastCapacity = corrupt("count", 100_000);
+    StringBuilder nullBacking = corrupt("value", null);
+    StringBuilder badCoder = corrupt("coder", (byte)7);
+    StringBuilder absent = null;
+    Mimic mimic = new Mimic();
+    StringBuilder corrupt(String name, Object value) {
+        try {
+            StringBuilder result = new StringBuilder("bad");
+            java.lang.reflect.Field field = StringBuilder.class.getSuperclass().getDeclaredField(name);
+            field.setAccessible(true);
+            field.set(result, value);
+            malformedCreated++;
+            return result;
+        } catch (Exception unavailable) {
+            // Vendors without the layout or reflective access leave the
+            // negative control oversized, which must also use the generic label.
+            return new StringBuilder(new String(new char[257]));
+        }
+    }
+    public static void main(String[] args) {
+        Builders row = new Builders();
+        row.buffer.toString(); // populate its optional cached representation
+        System.out.println(row.builder + "|" + row.buffer); // BREAK
+        row.builder.setLength(0);
+        row.builder.append("A😀中");
+        row.buffer.setLength(0);
+        row.buffer.append("hé");
+        System.out.println(row.builder + "|" + row.buffer); // BREAK
+        System.out.println("calls=" + calls);
+    }
+}
+"#;
+    write(&source, fixture);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let version = jdk_version(&jdk);
+    let vm_args = if version >= 9 {
+        "--add-opens=java.base/java.lang=ALL-UNNAMED"
+    } else {
+        ""
+    };
+    let breakpoints: Vec<_> = fixture
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.contains("// BREAK"))
+        .map(|(i, _)| json!({"line": i + 1}))
+        .collect();
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Builders","projectRoot":dir,"classPaths":[out],"javaExec":java(&jdk),"vmArgs":vm_args}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source},"breakpoints":breakpoints}),
+    );
+    client.request("configurationDone", json!({}));
+    let limit = format!("\"{}\"", "x".repeat(256));
+    for ((builder, builder_count), (buffer, buffer_count), oracle) in [
+        ((r#""hé""#, "2"), (r#""A😀中""#, "4"), "hé|A😀中"),
+        ((r#""A😀中""#, "4"), (r#""hé""#, "2"), "A😀中|hé"),
+    ] {
+        let thread = client.wait_stopped("breakpoint");
+        let (frame, _, _, _) = client.top_frame(thread);
+        let locals = client.locals(frame);
+        let fields = client.variables(value_of(&locals, "row").2);
+        for (field, class, expected, count) in [
+            ("builder", "StringBuilder", builder, Some(builder_count)),
+            ("buffer", "StringBuffer", buffer, Some(buffer_count)),
+            ("empty", "StringBuilder", r#""""#, Some("0")),
+            ("emptyBuffer", "StringBuffer", r#""""#, Some("0")),
+            ("escaped", "StringBuilder", r#""a\"b\\c\n""#, Some("6")),
+            ("escapedBuffer", "StringBuffer", r#""a\"b\\c\n""#, Some("6")),
+            ("limit", "StringBuilder", limit.as_str(), Some("256")),
+            ("overLimit", "StringBuffer", "", Some("257")),
+            ("huge", "StringBuilder", "", Some("65536")),
+            ("malformedSurrogate", "StringBuilder", "", Some("1")),
+            ("malformedLow", "StringBuffer", "", Some("1")),
+            ("negativeCount", "StringBuilder", "", None),
+            ("pastCapacity", "StringBuilder", "", None),
+            ("nullBacking", "StringBuilder", "", None),
+            ("badCoder", "StringBuilder", "", None),
+        ] {
+            let (_, label, reference) = value_of(&fields, field);
+            assert_eq!(after_id(label, class), expected, "{field}");
+            assert!(*reference > 0, "{field}");
+            if let Some(count) = count {
+                let raw = client.variables(*reference);
+                assert_eq!(value_of(&raw, "count").1, count, "{field}");
+                assert!(value_of(&raw, "value").2 > 0, "{field}");
+            }
+            for context in ["watch", "hover"] {
+                let evaluated = client.request(
+                    "evaluate",
+                    json!({"expression":format!("row.{field}"),"frameId":frame,"context":context}),
+                );
+                assert_eq!(evaluated["result"], *label, "{field} {context}");
+                assert_ne!(evaluated["presentationHint"]["lazy"], true);
+                let reference = evaluated["variablesReference"].as_i64().unwrap();
+                assert!(reference > 0, "{field} {context}");
+                if let Some(count) = count {
+                    let raw = client.variables(reference);
+                    assert_eq!(value_of(&raw, "count").1, count);
+                    assert!(value_of(&raw, "value").2 > 0);
+                }
+            }
+        }
+        let (_, label, reference) = value_of(&fields, "mimic");
+        assert_eq!(after_id(label, "Builders$Mimic"), "");
+        assert!(*reference > 0);
+        assert_eq!(value_of(&fields, "absent").1, "null");
+        if version == 21 {
+            assert_eq!(value_of(&fields, "malformedCreated").1, "4");
+        }
+        client.request("continue", json!({"threadId":thread}));
+        client.wait_output(oracle);
+    }
+    client.wait_event("terminated");
+    assert!(client.output.contains("calls=0"), "{}", client.output);
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn evaluate_long_float_promotion_without_double_rounding() {
     let jdk = require_jdk!();
