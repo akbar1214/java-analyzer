@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use base_db::{workspace, Db};
-use hir::{ClassId, ClassKind, FieldId, MethodId, Ty};
+use hir::{ClassId, ClassKind, FieldId, MethodId, Modifiers, Ty};
 use rustc_hash::FxHashMap;
 use syntax::{
     ast::{self, AstNode},
@@ -722,6 +722,193 @@ fn collect_class(
     stack.pop();
 }
 
+/// A directly bindable scalar member of a source collection element. It is
+/// contextual, not a global metadata key; callers supply the concrete index
+/// or map key. Unknown members of the collection remain open-ended.
+#[derive(Debug)]
+pub struct CollectionElementProperty {
+    pub name: String,
+    pub ty: String,
+}
+
+fn setter_name(method: &hir::MethodData) -> Option<String> {
+    let rest = method.name.strip_prefix("set")?;
+    if method.is_constructor
+        || method.flags.is_static()
+        || !method.flags.contains(Modifiers::PUBLIC)
+        || method.flags.contains(Modifiers::SYNTHETIC)
+        || method.params.len() != 1
+        || !method.type_params.is_empty()
+        || !rest.starts_with(|c: char| c.is_uppercase())
+    {
+        return None;
+    }
+    let name = to_dashed(rest);
+    valid_property_segment(&name).then_some(name)
+}
+
+fn valid_property_segment(name: &str) -> bool {
+    name.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn plain_bean_constructor(data: &hir::ClassData, require_public: bool) -> bool {
+    let mut constructors = data.methods.iter().filter(|method| method.is_constructor);
+    constructors.next().is_some_and(|method| {
+        method.params.is_empty() && (!require_public || method.flags.contains(Modifiers::PUBLIC))
+    }) && constructors.next().is_none()
+}
+
+/// A conservative subset of JavaBean binding: explicitly declared, public,
+/// non-static, non-generic, unambiguous void setters. Don't infer writable
+/// properties from private fields, read-only getters, or overloaded setters.
+fn bean_properties(db: &dyn Db, class: ClassId, data: &hir::ClassData) -> Vec<(String, Ty)> {
+    let mut overloads = FxHashMap::<&str, usize>::default();
+    for method in &data.methods {
+        if !method.is_constructor
+            && !method.flags.is_static()
+            && method.flags.contains(Modifiers::PUBLIC)
+            && method.params.len() == 1
+        {
+            *overloads.entry(method.name.as_str()).or_default() += 1;
+        }
+    }
+    let mut candidates = FxHashMap::<String, Option<Ty>>::default();
+    for (idx, method) in data.methods.iter().enumerate() {
+        let Some(name) = setter_name(method) else {
+            continue;
+        };
+        if overloads.get(method.name.as_str()) != Some(&1) {
+            continue;
+        }
+        let sig = hir::method_sig(
+            db,
+            MethodId {
+                class,
+                idx: idx as u32,
+            },
+        );
+        if sig.ret != Ty::Void {
+            continue;
+        }
+        let Some(ty) = sig.params.first() else {
+            continue;
+        };
+        candidates
+            .entry(name)
+            .and_modify(|ty| *ty = None)
+            .or_insert_with(|| Some(ty.clone()));
+    }
+    candidates
+        .into_iter()
+        .filter_map(|(name, ty)| Some((name, ty?)))
+        .collect()
+}
+
+fn plain_record_properties(
+    db: &dyn Db,
+    class: ClassId,
+    data: &hir::ClassData,
+) -> Vec<(String, Ty)> {
+    // A plain record has the canonical constructor. Explicit/alternate
+    // constructors may use different binding names or strategies.
+    if data
+        .methods
+        .iter()
+        .any(|m| m.is_constructor && !m.flags.contains(Modifiers::SYNTHETIC))
+    {
+        return Vec::new();
+    }
+    let Some(file) = hir::class_source_file(db, class) else {
+        return Vec::new();
+    };
+    data.fields
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, field)| {
+            if field.flags.is_static() {
+                return None;
+            }
+            let node = decl_node(db, file, field.decl)?;
+            // `@Name` may explicitly change the Binder key.
+            if ast::Param::cast(node.clone()).is_none() || annotation_named(&node, "Name").is_some()
+            {
+                return None;
+            }
+            let name = to_dashed(&field.name);
+            if !valid_property_segment(&name) {
+                return None;
+            }
+            Some((
+                name,
+                hir::field_ty(
+                    db,
+                    FieldId {
+                        class,
+                        idx: idx as u32,
+                    },
+                ),
+            ))
+        })
+        .collect()
+}
+
+fn writable_collection_type(db: &dyn Db, property: &PropertyMeta) -> Option<Ty> {
+    let decl = property.decl?;
+    let (owner, name, ty) = match decl {
+        PropertyDecl::Field(field) => {
+            let data = hir::class_data(db, field.class)?;
+            let name = to_dashed(&data.fields.get(field.idx as usize)?.name);
+            (field.class, name, hir::field_ty(db, field))
+        }
+        PropertyDecl::Setter(method) => {
+            let data = hir::class_data(db, method.class)?;
+            let name = setter_name(data.methods.get(method.idx as usize)?)?;
+            let sig = hir::method_sig(db, method);
+            (method.class, name, sig.params.first()?.clone())
+        }
+    };
+    let data = hir::class_data(db, owner)?;
+    if !data.is_source {
+        return None;
+    }
+    let candidates = match data.kind {
+        ClassKind::Record => plain_record_properties(db, owner, &data),
+        ClassKind::Class if plain_bean_constructor(&data, false) => {
+            bean_properties(db, owner, &data)
+        }
+        _ => return None,
+    };
+    candidates
+        .into_iter()
+        .any(|(n, candidate)| n == name && candidate == ty)
+        .then_some(ty)
+}
+
+fn scalar_element_property(db: &dyn Db, ty: &Ty) -> bool {
+    match ty {
+        Ty::Primitive(_) => true,
+        Ty::Class(class, args) if args.is_empty() => {
+            let name = class.binary_name(db);
+            matches!(
+                name.as_str(),
+                "java/lang/String"
+                    | "java/lang/Boolean"
+                    | "java/lang/Byte"
+                    | "java/lang/Short"
+                    | "java/lang/Integer"
+                    | "java/lang/Long"
+                    | "java/lang/Float"
+                    | "java/lang/Double"
+                    | "java/lang/Character"
+            ) || hir::class_data(db, *class).is_some_and(|d| d.kind == ClassKind::Enum)
+        }
+        _ => false,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 合并的视图
 // ---------------------------------------------------------------------------
@@ -806,6 +993,88 @@ impl MetadataSet {
         res
     }
 
+    /// Complete only concrete, direct source-backed `List<Pojo>` and
+    /// `Map<String, Pojo>` element paths. No global wildcard metadata or
+    /// diagnostics are generated; uncertain binding remains open-ended.
+    pub fn collection_element_properties(
+        &self,
+        db: &dyn Db,
+        parent: &str,
+    ) -> Vec<CollectionElementProperty> {
+        let Some((base, selector, bracketed)) = collection_element_parent(parent) else {
+            return Vec::new();
+        };
+        // Dynamic completion relies on source declarations only. Keep the
+        // common non-collection completion path to one source-layer lookup.
+        let Some(property) = self.layers[0].property(base) else {
+            return Vec::new();
+        };
+        // Explicit metadata for a concrete group/key always takes priority.
+        if !matches!(property.shape, Shape::List | Shape::Map)
+            || property.decl.is_none()
+            || self.property(parent).is_some()
+            || self.group(parent).is_some()
+        {
+            return Vec::new();
+        }
+        let Some(Ty::Class(collection, args)) = writable_collection_type(db, property) else {
+            return Vec::new();
+        };
+        let collection_name = collection.binary_name(db);
+        let element = match (collection_name.as_str(), args.as_ref()) {
+            ("java/util/List", [element])
+                if bracketed
+                    && selector.bytes().all(|b| b.is_ascii_digit())
+                    && selector.parse::<usize>().is_ok() =>
+            {
+                element
+            }
+            ("java/util/Map", [Ty::Class(key, key_args), element])
+                if key_args.is_empty() && key.binary_name(db).as_str() == "java/lang/String" =>
+            {
+                element
+            }
+            _ => return Vec::new(),
+        };
+        let Ty::Class(class, args) = element else {
+            return Vec::new();
+        };
+        if !args.is_empty() {
+            return Vec::new();
+        }
+        let Some(data) = hir::class_data(db, *class) else {
+            return Vec::new();
+        };
+        if !data.is_source
+            || !data.type_params.is_empty()
+            || !data.flags.contains(Modifiers::PUBLIC)
+            || data.flags.contains(Modifiers::ABSTRACT)
+        {
+            return Vec::new();
+        }
+        let candidates = match data.kind {
+            ClassKind::Record => plain_record_properties(db, *class, &data),
+            ClassKind::Class if data.outer.is_none() || data.flags.is_static() => {
+                // A public no-argument constructor provides JavaBean binding;
+                // avoid choosing a constructor-binding strategy speculatively.
+                if !plain_bean_constructor(&data, true) {
+                    return Vec::new();
+                }
+                bean_properties(db, *class, &data)
+            }
+            _ => return Vec::new(),
+        };
+        candidates
+            .into_iter()
+            .filter_map(|(name, ty)| {
+                scalar_element_property(db, &ty).then(|| CollectionElementProperty {
+                    name,
+                    ty: ty.display(db),
+                })
+            })
+            .collect()
+    }
+
     /// 配置文件里的一个完整键（可以带 `[0]` 下标）对应什么。
     pub fn resolve(&self, key: &str) -> KeyMatch<'_> {
         if !key.contains('[') {
@@ -857,6 +1126,29 @@ impl MetadataSet {
         }
         None
     }
+}
+
+/// The final selector of a concrete direct element: `items[0]`,
+/// `sites.tenant`, or `sites[example.com]`. Do not guess a dotted map key
+/// without brackets, or traverse a nested/unresolved collection.
+fn collection_element_parent(parent: &str) -> Option<(&str, &str, bool)> {
+    let (base, selector, bracketed) = if let Some(path) = parent.strip_suffix(']') {
+        let (base, selector) = path.rsplit_once('[')?;
+        (base, selector, true)
+    } else {
+        let (base, selector) = parent.rsplit_once('.')?;
+        (base, selector, false)
+    };
+    if base.is_empty()
+        || base.contains(['[', ']'])
+        || selector.is_empty()
+        || !selector.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_') || bracketed && b == b'.'
+        })
+    {
+        return None;
+    }
+    Some((base, selector, bracketed))
 }
 
 /// 配置项可以取的值：提示里列出的、布尔、枚举常量（kebab-case 小写）。

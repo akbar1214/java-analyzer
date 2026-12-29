@@ -228,7 +228,7 @@ pub(super) fn convert_to_record(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some(class) = ctx.sema.class_of_decl(ctx.file, &decl) else {
         return;
     };
-    if !hir::source_subclasses(ctx.db, class).is_empty() {
+    if !hir::source_subclasses(ctx.db, ctx.window, class).is_empty() {
         return;
     }
     let (Some(name), Some(class_kw)) = (

@@ -36,8 +36,8 @@ use syntax::{
 };
 
 use crate::{
-    blank_final::MaybeAssigned, flow::DefiniteAssignment, hierarchy_is_resolved, view::View,
-    Diagnostic, DiagnosticCode, Severity,
+    blank_final::MaybeAssigned, hierarchy_is_resolved, view::View, Diagnostic, DiagnosticCode,
+    Severity,
 };
 use ide_db::overrides::{
     erase_if, is_raw, overridden_methods, overridden_methods_of, raw_inherited_from_ty, same_ty,
@@ -525,7 +525,7 @@ fn in_type_position(name: &SyntaxNode) -> bool {
 
 /// 字段带 Lombok 的 `@Getter(lazy = true)`：初值被挪进 getter，不再是字段初始化。拿不准就算：字段上
 /// 任何注解的文本里有 `lazy` 或 Unicode 转义。
-fn lazy_getter(declarator: &SyntaxNode) -> bool {
+pub(crate) fn lazy_getter(declarator: &SyntaxNode) -> bool {
     declarator.kind() == SyntaxKind::VARIABLE_DECLARATOR
         && declarator.parent().is_some_and(|field_decl| {
             field_decl
@@ -9220,6 +9220,12 @@ fn compact_source_member_checks(
     if !hir::is_compact_source(&cu) {
         return;
     }
+    // The top-level type declarations of a compact source file are member
+    // types of the implicit class, not top-level types in the package.
+    // This syntactic rule does not require the implicit class to lower.
+    if crate::language_level::language_level(db, file).is_none_or(|level| level >= 25) {
+        duplicate_member_types(node, Some(file.name(db).as_str()), out);
+    }
     let Some(class) = sema.implicit_class(file) else {
         return;
     };
@@ -10100,7 +10106,7 @@ fn duplicate_declarations(
     out: &mut Vec<Diagnostic>,
 ) {
     duplicate_fields(body, out);
-    duplicate_member_types(body, out);
+    duplicate_member_types(body, None, out);
     duplicate_enum_constants(body, out);
     duplicate_methods(db, sema, file, body, out);
     duplicate_constructors(db, sema, file, body, out);
@@ -10193,18 +10199,27 @@ fn duplicate_fields(body: &SyntaxNode, out: &mut Vec<Diagnostic>) {
 }
 
 /// 同一个类体里同名的成员类型（JLS 8.5）。字段、方法和类型在不同的名字空间里。
-fn duplicate_member_types(body: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+fn duplicate_member_types(
+    body: &SyntaxNode,
+    implicit_owner: Option<&str>,
+    out: &mut Vec<Diagnostic>,
+) {
     let mut seen = rustc_hash::FxHashSet::default();
     let owner = body.parent().and_then(ast::TypeDecl::cast);
     let owner_kind = owner
         .as_ref()
         .map(type_decl_kind_label)
         .unwrap_or(base_db::trs!("类", "class"));
-    let owner_name = owner.as_ref().and_then(|decl| decl.name());
+    let owner_name = owner
+        .as_ref()
+        .and_then(|decl| decl.name())
+        .map(|name| name.text());
+    let owner = implicit_owner
+        .or(owner_name.as_ref().map(|name| name.as_str()))
+        .unwrap_or_default();
     for decl in body.children().filter_map(ast::TypeDecl::cast) {
         let Some(name) = decl.name() else { continue };
         if !seen.insert(name.text()) {
-            let owner = owner_name.as_ref().map(|n| n.text()).unwrap_or_default();
             out.push(error(
                 name.syntax().text_range(),
                 DiagnosticCode::DuplicateVariable,
@@ -11986,104 +12001,6 @@ fn record_declaration_checks(
             ),
         ));
     }
-}
-
-/// 显式规范构造器必须在每条正常结束的路径上都给每个组件赋值（JLS 8.10.4.1、§16.9）。
-///
-/// 只看形参和组件完全对上的显式构造器；紧凑构造器、非规范构造器由别的检查负责。
-/// 构造器体不能正常结束（只有 `throw`）时不需要赋值，javac 也接受。
-pub(crate) fn record_constructor_initialization(view: &View<'_>, out: &mut Vec<Diagnostic>) {
-    let (db, sema, file) = (view.db, &view.sema, view.file);
-    for record in view.root.descendants().filter_map(ast::RecordDecl::cast) {
-        // 局部记录由 [`crate::assignment`] 随所在的体一起检查
-        let decl = ast::TypeDecl::RecordDecl(record.clone());
-        if sema.class_of_decl(file, &decl).is_none() {
-            continue;
-        }
-        let components = record_components(sema, file, &record);
-        let Some(body) = decl.body() else {
-            continue;
-        };
-        for ctor in body.members().filter_map(|member| match member {
-            ast::Member::ConstructorDecl(ctor) => Some(ctor),
-            _ => None,
-        }) {
-            // 紧凑构造器自己隐式给组件赋值
-            if ctor.param_list().is_none() {
-                continue;
-            }
-            if canonical_constructor_shape(db, sema, file, &components, &ctor)
-                != CanonicalShape::Canonical
-                || canonical_declaration_problem(db, sema, file, &record, &components, &ctor)
-                    .is_some()
-            {
-                continue;
-            }
-            let Some(block) = ctor.body() else {
-                continue;
-            };
-            let end = block
-                .r_curly_token()
-                .map(|token| token.text_range())
-                .unwrap_or_else(|| block.syntax().text_range());
-            for component in &components {
-                let refs = component_assignment_refs(block.syntax(), &component.name);
-                let mut analysis = DefiniteAssignment {
-                    refs: &refs,
-                    view,
-                    assigned: false,
-                    reportable: None,
-                    bad_reads: Vec::new(),
-                    returns: Vec::new(),
-                    labeled_breaks: Vec::new(),
-                    jumps: Vec::new(),
-                };
-                analysis.expr(block.syntax());
-                let unassigned_return = analysis
-                    .returns
-                    .iter()
-                    .find(|(_, assigned)| !assigned)
-                    .map(|(range, _)| *range);
-                if unassigned_return.is_none() && analysis.assigned {
-                    continue;
-                }
-                out.push(error(
-                    unassigned_return.unwrap_or(end),
-                    DiagnosticCode::UninitializedFinalField,
-                    base_db::tr!(
-                        "变量 `{}` 可能尚未初始化",
-                        "Variable `{}` might not have been initialized",
-                        component.name
-                    ),
-                ));
-                // javac 只报第一个没有一定赋值的组件
-                break;
-            }
-        }
-    }
-}
-
-/// 构造器体里给 `this.<name>` 做普通赋值的名字引用范围。
-fn component_assignment_refs(body: &SyntaxNode, name: &str) -> FxHashSet<TextRange> {
-    body.descendants()
-        .filter_map(ast::AssignExpr::cast)
-        .filter(|assign| {
-            assign
-                .op_token()
-                .is_some_and(|token| token.kind() == SyntaxKind::EQ)
-        })
-        .filter_map(|assign| assign.lhs())
-        .filter_map(|lhs| match lhs {
-            ast::Expr::FieldAccess(access)
-                if matches!(access.receiver(), Some(ast::Expr::ThisExpr(_))) =>
-            {
-                access.name_ref()
-            }
-            _ => None,
-        })
-        .filter(|name_ref| name_ref.text() == name)
-        .map(|name_ref| name_ref.syntax().text_range())
-        .collect()
 }
 
 /// 逐个体的检查。
