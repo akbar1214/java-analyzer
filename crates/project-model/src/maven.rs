@@ -10,10 +10,13 @@
 //! 没有实现的部分（遇到时依赖会缺失，由调用方决定是否回退到 `mvn` 命令行）：
 //! 版本区间的完整语义、`settings.xml` 自己定义的 profile、改变源码目录的插件。
 
+mod range_graph;
+
 use std::{
     borrow::Cow,
     cmp::Ordering,
     collections::VecDeque,
+    ffi::OsString,
     path::{Component, Path, PathBuf},
     process::Command,
     sync::{Arc, LazyLock, Mutex},
@@ -27,16 +30,18 @@ use base_db::{
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
+    inputs::{self, Inputs, Probe},
     jdk::parse_feature_version,
     maven_output::reported_error,
     maven_settings::{
-        maven_command, maven_wrapper, resolved_setup, run_maven, run_maven_for_output,
-        run_maven_for_reason, settings_profiles, ResolvedSetup, SettingsProfiles,
+        maven_cancelled, maven_command, maven_in_background, maven_wrapper, resolved_setup,
+        run_maven, run_maven_for_output, run_maven_for_reason, settings_profiles, MavenCancel,
+        ResolvedSetup, SettingsProfiles,
     },
     xml::{self, XmlNode},
 };
 
-#[derive(Default)]
+#[derive(Default, Clone, Debug)]
 pub struct MavenImport {
     pub modules: Vec<ModuleData>,
     pub libraries: Vec<LibraryData>,
@@ -52,7 +57,7 @@ pub struct MavenImport {
 }
 
 /// 缺的构件和失败的 Maven 运行：同一次导入的所有工程合起来各提示一条。
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct MavenNotes {
     /// 本地仓库里没有的构件
     missing: Vec<String>,
@@ -135,7 +140,7 @@ fn shortened(items: &[String], limit: usize, separator: &str) -> String {
 }
 
 /// 判断一个工程能不能和别的工程合并运行 `dependency:list` 要用的事实（见 [`can_share_run`]）。
-#[derive(Default)]
+#[derive(Default, Clone, Debug)]
 struct CombineFacts {
     /// 有缺件的模块
     incomplete_modules: Vec<IncompleteModule>,
@@ -149,6 +154,7 @@ struct CombineFacts {
     other_parents: FxHashSet<MissingArtifact>,
 }
 
+#[derive(Clone, Debug)]
 struct IncompleteModule {
     dir: PathBuf,
     /// `group:artifact`
@@ -227,13 +233,21 @@ struct RawRelocation {
     version: Option<String>,
 }
 
-/// build-helper-maven-plugin 的一个 execution，或者插件级的配置（`id` 为 `None`，对全部 execution
-/// 生效）。
+/// build-helper-maven-plugin 的一个 execution。
 #[derive(Clone, Debug)]
 struct AddedSources {
-    id: Option<String>,
+    id: String,
     /// 编译 main、test 之前一定会加进去的目录（未插值）；写法不能确定时为 `None`
     dirs: Option<[Vec<String>; 2]>,
+}
+
+/// A plugin declaration, kept separate from its executions so that a
+/// plugin-level configuration cannot accidentally be applied across POMs.
+#[derive(Clone, Debug)]
+struct AddedSourcePlugin {
+    has_config: bool,
+    simple_config: bool,
+    executions: Vec<AddedSources>,
 }
 
 /// maven-compiler-plugin 编译源码目录里的哪些文件。
@@ -243,6 +257,9 @@ enum CompileFilter {
     All,
     /// 未插值
     Matching(PathFilter),
+    /// A standard lifecycle execution with known filters (or no filters).
+    /// Requires exactly one compiler declaration in the effective model.
+    DefaultExecution(Option<PathFilter>),
     /// 有多处配置要合并，或者写法不能确定
     Unclear,
 }
@@ -279,9 +296,11 @@ struct RawPom {
     extra_sources: Vec<String>,
     extra_test_sources: Vec<String>,
     /// 上面两项里能确定生效的，见 [`added_sources`]
-    added_sources: Vec<AddedSources>,
+    added_sources: Vec<AddedSourcePlugin>,
     /// main 和 test 各编译哪些文件
     compile_filters: [CompileFilter; 2],
+    compiler_declarations: usize,
+    compiler_lifecycle_unclear: bool,
     /// `<build>` 里的 `directory`、`outputDirectory`、`testOutputDirectory`
     build_dir: Option<String>,
     output_dir: Option<String>,
@@ -384,6 +403,7 @@ fn read_common(node: &XmlNode, pom: &mut RawPom) {
         );
     }
     if let Some(build) = node.child("build") {
+        pom.compiler_lifecycle_unclear |= build.child("extensions").is_some();
         if let Some(dir) = text(build, "sourceDirectory") {
             pom.source_dir = Some(dir);
         }
@@ -418,8 +438,12 @@ fn read_common(node: &XmlNode, pom: &mut RawPom) {
         ];
         for (plugins, managed) in plugin_lists {
             for plugin in plugins.into_iter().flat_map(|p| p.children_named("plugin")) {
+                pom.compiler_lifecycle_unclear |= plugin
+                    .child("extensions")
+                    .is_some_and(|node| node.text != "false");
                 match plugin.child_text("artifactId") {
                     Some("maven-compiler-plugin") => {
+                        pom.compiler_declarations = pom.compiler_declarations.saturating_add(1);
                         for (all, own) in
                             pom.compile_filters.iter_mut().zip(compile_filters(plugin))
                         {
@@ -437,7 +461,7 @@ fn read_common(node: &XmlNode, pom: &mut RawPom) {
                         let (extra, extra_test) = build_helper_sources(plugin);
                         pom.extra_sources.extend(extra);
                         pom.extra_test_sources.extend(extra_test);
-                        pom.added_sources.extend(added_sources(plugin, managed));
+                        pom.added_sources.push(added_sources(plugin, managed));
                         continue;
                     }
                     _ => continue,
@@ -524,7 +548,7 @@ fn build_helper_sources(plugin: &XmlNode) -> (Vec<String>, Vec<String>) {
 
 /// 和 [`build_helper_sources`] 读的是同一个插件，但只认一定在编译之前生效的写法；`managed`：写在
 /// `<pluginManagement>` 里，不一定运行。
-fn added_sources(plugin: &XmlNode, managed: bool) -> Vec<AddedSources> {
+fn added_sources(plugin: &XmlNode, managed: bool) -> AddedSourcePlugin {
     const BEFORE_COMPILE: &[&str] = &[
         "validate",
         "initialize",
@@ -542,8 +566,37 @@ fn added_sources(plugin: &XmlNode, managed: bool) -> Vec<AddedSources> {
         "process-test-resources",
     ];
     let inherited = |node: &XmlNode| !node.child("inherited").is_some_and(|n| n.text != "true");
+    let plugin_config = plugin.child("configuration");
+    let executions = || {
+        plugin
+            .child("executions")
+            .into_iter()
+            .flat_map(|e| e.children_named("execution"))
+    };
+    // Only the real plugin's sources-only configuration, applied as-is to
+    // each execution. Leave configuration merging and custom plugin behavior
+    // to Maven; in particular do not combine plugin and execution configs.
+    let simple_config = plugin.child_text("groupId") == Some("org.codehaus.mojo")
+        && plugin.child("dependencies").is_none()
+        && plugin.child("extensions").is_none()
+        && plugin_config.is_some_and(simple_plugin_sources)
+        && executions().all(|e| {
+            e.child("configuration").is_none()
+                && e.child("goals").is_some_and(|goals| {
+                    goals
+                        .children_named("goal")
+                        .all(|goal| matches!(goal.text.as_str(), "add-source" | "add-test-source"))
+                })
+        });
     let read = |execution: &XmlNode| {
-        let config = execution.child("configuration")?;
+        let config = if plugin_config.is_some() {
+            if !simple_config {
+                return None;
+            }
+            plugin_config?
+        } else {
+            execution.child("configuration")?
+        };
         let only_sources = config.children.iter().all(|c| c.name == "sources");
         if managed || !inherited(plugin) || !inherited(execution) || !only_sources {
             return None;
@@ -568,19 +621,42 @@ fn added_sources(plugin: &XmlNode, managed: bool) -> Vec<AddedSources> {
             dirs("add-test-source", &[BEFORE_COMPILE, BEFORE_TEST_COMPILE])?,
         ])
     };
-    let config = plugin.child("configuration").map(|_| AddedSources {
-        id: None,
-        dirs: None,
-    });
-    let executions = plugin.child("executions").into_iter();
-    let executions = executions.flat_map(|e| e.children_named("execution"));
-    config
-        .into_iter()
-        .chain(executions.map(|execution| AddedSources {
-            id: Some(text(execution, "id").unwrap_or_else(|| "default".to_owned())),
-            dirs: read(execution),
-        }))
-        .collect()
+    AddedSourcePlugin {
+        has_config: plugin_config.is_some(),
+        simple_config,
+        executions: executions()
+            .map(|execution| AddedSources {
+                id: text(execution, "id").unwrap_or_else(|| "default".to_owned()),
+                dirs: read(execution),
+            })
+            .collect(),
+    }
+}
+
+/// A plugin-level configuration can be treated as an execution configuration
+/// only when it is exactly a sources list, without merge attributes, other
+/// parameters or nested expressions that need a Maven model builder.
+fn simple_plugin_sources(config: &XmlNode) -> bool {
+    if !config.attrs.is_empty()
+        || !config.text.is_empty()
+        || config.odd_space
+        || config.children.len() != 1
+    {
+        return false;
+    }
+    let Some(sources) = config.child("sources") else {
+        return false;
+    };
+    sources.attrs.is_empty()
+        && sources.text.is_empty()
+        && !sources.odd_space
+        && sources.children.iter().all(|source| {
+            source.name == "source"
+                && source.attrs.is_empty()
+                && source.children.is_empty()
+                && !source.odd_space
+                && !source.text.is_empty()
+        })
 }
 
 /// maven-compiler-plugin 插件级的和 `default-compile` 的 `<compilerArgs>`、`<compilerArgument>`。
@@ -617,7 +693,8 @@ fn compile_filters(plugin: &XmlNode) -> [CompileFilter; 2] {
     });
     let config = plugin.child("configuration");
     if unclear || config.is_some_and(|config| configures(config, "compileSourceRoots")) {
-        return [CompileFilter::Unclear, CompileFilter::Unclear];
+        return default_execution_filters(plugin)
+            .unwrap_or([CompileFilter::Unclear, CompileFilter::Unclear]);
     }
     names.map(|[includes, excludes]| {
         let patterns = |name: &str| -> Option<Vec<String>> {
@@ -637,6 +714,158 @@ fn compile_filters(plugin: &XmlNode) -> [CompileFilter; 2] {
             _ => CompileFilter::Unclear,
         }
     })
+}
+
+/// One declaration of the real compiler plugin may configure the standard
+/// lifecycle executions. The default IDs will be populated by Maven even if
+/// their phases or goals are omitted. Do not combine execution configuration
+/// from distinct declarations, arbitrary executions, or plugin-level filters.
+fn default_execution_filters(plugin: &XmlNode) -> Option<[CompileFilter; 2]> {
+    fn plain(node: &XmlNode) -> bool {
+        node.attrs.is_empty() && !node.odd_space
+    }
+    fn scalar(node: &XmlNode) -> bool {
+        plain(node) && node.children.is_empty() && !node.text.is_empty()
+    }
+    fn container(node: &XmlNode) -> bool {
+        plain(node) && node.text.is_empty()
+    }
+    fn unique_children(node: &XmlNode, allowed: &[&str]) -> bool {
+        let mut seen = FxHashSet::default();
+        container(node)
+            && node.children.iter().all(|child| {
+                allowed.contains(&child.name.as_str()) && seen.insert(child.name.as_str())
+            })
+    }
+    const SCALARS: &[&str] = &[
+        "source",
+        "target",
+        "release",
+        "encoding",
+        "testSource",
+        "testTarget",
+        "testRelease",
+    ];
+    let valid_scalar = |node: &XmlNode| SCALARS.contains(&node.name.as_str()) && scalar(node);
+    if !unique_children(
+        plugin,
+        &[
+            "groupId",
+            "artifactId",
+            "version",
+            "inherited",
+            "configuration",
+            "executions",
+        ],
+    ) || plugin
+        .child("groupId")
+        .is_some_and(|node| !scalar(node) || node.text != "org.apache.maven.plugins")
+        || plugin
+            .child("inherited")
+            .is_some_and(|node| !scalar(node) || node.text != "true")
+        || plugin.child("version").is_some_and(|node| {
+            !scalar(node)
+                || !node.text.starts_with("3.")
+                || !node
+                    .text
+                    .split('.')
+                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        })
+    {
+        return None;
+    }
+    if let Some(config) = plugin.child("configuration") {
+        if !unique_children(config, SCALARS) || !config.children.iter().all(valid_scalar) {
+            return None;
+        }
+    }
+
+    let executions = plugin.child("executions")?;
+    if !container(executions) {
+        return None;
+    }
+    let mut filters: [Option<PathFilter>; 2] = [None, None];
+    let mut seen = [false; 2];
+    for execution in &executions.children {
+        if execution.name != "execution"
+            || !unique_children(
+                execution,
+                &["id", "phase", "goals", "configuration", "inherited"],
+            )
+            || execution
+                .child("inherited")
+                .is_some_and(|node| !scalar(node) || node.text != "true")
+        {
+            return None;
+        }
+        let id = execution.child("id").filter(|node| scalar(node))?;
+        let (set, phase, goal, includes, excludes, include, exclude) = match id.text.as_str() {
+            "default-compile" => (
+                0, "compile", "compile", "includes", "excludes", "include", "exclude",
+            ),
+            "default-testCompile" => (
+                1,
+                "test-compile",
+                "testCompile",
+                "testIncludes",
+                "testExcludes",
+                "testInclude",
+                "testExclude",
+            ),
+            _ => return None,
+        };
+        if std::mem::replace(&mut seen[set], true)
+            || execution
+                .child("phase")
+                .is_some_and(|node| !scalar(node) || node.text != phase)
+        {
+            return None;
+        }
+        if let Some(goals) = execution.child("goals") {
+            if !container(goals)
+                || !matches!(goals.children.as_slice(), [one] if one.name == "goal" && scalar(one) && one.text == goal)
+            {
+                return None;
+            }
+        }
+        let Some(config) = execution.child("configuration") else {
+            continue;
+        };
+        let mut allowed = SCALARS.to_vec();
+        allowed.extend([includes, excludes]);
+        if !unique_children(config, &allowed) {
+            return None;
+        }
+        let patterns = |name: &str, element: &str| -> Option<Vec<String>> {
+            let Some(list) = config.child(name) else {
+                return Some(Vec::new());
+            };
+            if !container(list) || list.children.is_empty() {
+                return None;
+            }
+            list.children
+                .iter()
+                .map(|node| (node.name == element && scalar(node)).then(|| node.text.clone()))
+                .collect()
+        };
+        let includes = patterns(includes, include)?;
+        let excludes = patterns(excludes, exclude)?;
+        if !config
+            .children
+            .iter()
+            .filter(|node| SCALARS.contains(&node.name.as_str()))
+            .all(valid_scalar)
+        {
+            return None;
+        }
+        if !includes.is_empty() || !excludes.is_empty() {
+            filters[set] = Some(PathFilter { includes, excludes });
+        }
+    }
+    filters
+        .iter()
+        .any(Option::is_some)
+        .then(|| filters.map(CompileFilter::DefaultExecution))
 }
 
 /// maven-toolchains-plugin 配置里的 JDK 版本：插件级的 `<configuration>` 或某个 execution 的。
@@ -732,11 +961,11 @@ fn sibling_dirs(root: &Path) -> Vec<PathBuf> {
     let Some(dir) = root.parent() else {
         return Vec::new();
     };
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Ok(entries) = inputs::read_dir(dir) else {
         return Vec::new();
     };
     let mut dirs: Vec<PathBuf> = entries
-        .flatten()
+        .into_iter()
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
         .map(|entry| entry.path())
         .filter(|path| path != root)
@@ -757,7 +986,7 @@ fn aggregated_module_roots(root: &Path, pom: &RawPom) -> Option<Vec<PathBuf>> {
         return None;
     }
     let mut parent_pom = root.join(relative);
-    if parent_pom.is_dir() {
+    if parent_pom.probe_dir() {
         parent_pom = parent_pom.join("pom.xml");
     }
     let found = read_raw_pom(&parent_pom)
@@ -838,13 +1067,13 @@ fn modules_besides(
         .map(|module| {
             let path = normalize(&dir.join(module));
             // `<module>` 也可以直接写 pom 文件
-            if path.is_file() {
+            if path.probe_file() {
                 path.parent().map(Path::to_path_buf).unwrap_or(path)
             } else {
                 path
             }
         })
-        .filter(|path| path.join("pom.xml").is_file())
+        .filter(|path| path.join("pom.xml").probe_file())
         .collect();
     if !modules.contains(&root) {
         return None;
@@ -888,7 +1117,7 @@ fn infer_parent(pom_path: &Path, parent: &mut RawParent, depth: u32) {
     let key = normalize(&target);
     let memo = LOCAL_PARENTS.with(|m| m.borrow().as_ref().and_then(|m| m.get(&key).cloned()));
     let coordinates = memo.unwrap_or_else(|| {
-        let local = if target.is_dir() {
+        let local = if target.probe_dir() {
             key.join("pom.xml")
         } else {
             key.clone()
@@ -933,6 +1162,10 @@ thread_local! {
     /// 导入结束后清掉，下次导入读到改过的 POM
     static LOCAL_PARENTS: std::cell::RefCell<Option<FxHashMap<PathBuf, Option<Coordinates>>>> =
         const { std::cell::RefCell::new(None) };
+}
+
+fn forget_local_parents() {
+    LOCAL_PARENTS.with_borrow_mut(|memo| memo.iter_mut().for_each(FxHashMap::clear));
 }
 
 /// 在它活着的时候记住 [`LOCAL_PARENTS`]；嵌套时由最外层的那个清掉。
@@ -1314,7 +1547,7 @@ impl ExplicitProfiles {
 /// 这里两种写法都按空白拆分。
 fn maven_config_args(root_pom: &Path) -> Vec<String> {
     let Some(config) = maven_config_dir(root_pom)
-        .and_then(|dir| std::fs::read_to_string(dir.join(".mvn/maven.config")).ok())
+        .and_then(|dir| inputs::read_to_string(dir.join(".mvn/maven.config")).ok())
     else {
         return Vec::new();
     };
@@ -1332,7 +1565,7 @@ fn maven_config_dir(root_pom: &Path) -> Option<&Path> {
     root_pom
         .parent()?
         .ancestors()
-        .find(|dir| dir.join(".mvn").is_dir())
+        .find(|dir| dir.join(".mvn").probe_dir())
 }
 
 /// `args` 里选项 `short` / `long` 的值：`-Xv`、`-X v`、`--long v`、`--long=v` 几种写法。
@@ -1490,7 +1723,7 @@ impl FileCondition {
             let path = path
                 .replace("${project.basedir}", &dir_text)
                 .replace("${basedir}", &dir_text);
-            dir.join(path).exists()
+            dir.join(path).probe().is_ok()
         };
         // 两个都写时和 Maven 3.9 一样只看 `<exists>`
         match &self.exists {
@@ -1543,7 +1776,7 @@ fn os_matches(os: &XmlNode, os_name: &str, os_arch: &str) -> bool {
 }
 
 /// 一个 JDK 的 `java.version`，区间要比较的数字先拆好。
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct JavaVersion {
     text: String,
     numbers: Vec<Option<i32>>,
@@ -1741,8 +1974,10 @@ struct Effective {
     /// build-helper-maven-plugin 额外加的源码目录（未插值，和 build 目录一样先继承再按模块插值）
     extra_sources: Vec<String>,
     extra_test_sources: Vec<String>,
-    added_sources: Vec<AddedSources>,
+    added_sources: Vec<AddedSourcePlugin>,
     compile_filters: [CompileFilter; 2],
+    compiler_declarations: usize,
+    compiler_lifecycle_unclear: bool,
     /// 继承链上各处写的都算，和 `preview` 一样；子模块整份换掉父 POM 的参数时会多算
     main_compiler_args: Vec<String>,
     /// 模块自己的 `<packaging>`，不继承
@@ -2357,9 +2592,8 @@ impl Resolver<'_> {
         };
         let release = spec == "RELEASE";
         let dir = self.repo.join(group.replace('.', "/")).join(artifact);
-        let recorded: Vec<String> = std::fs::read_dir(&dir)
+        let recorded: Vec<String> = inputs::read_dir(&dir)
             .into_iter()
-            .flatten()
             .flatten()
             .filter(|entry| {
                 entry.file_name().to_str().is_some_and(|name| {
@@ -2367,7 +2601,7 @@ impl Resolver<'_> {
                 })
             })
             .filter_map(|entry| {
-                let root = xml::parse(&std::fs::read_to_string(entry.path()).ok()?)?;
+                let root = xml::parse(&inputs::read_to_string(entry.path()).ok()?)?;
                 let versioning = root.child("versioning")?;
                 let version = if release {
                     versioning.child_text("release")
@@ -2383,7 +2617,7 @@ impl Resolver<'_> {
         let has_file = |v: &String| {
             self.artifact_dir(group, artifact, v)
                 .join(format!("{artifact}-{v}{suffix}"))
-                .is_file()
+                .probe_file()
                 || self.reactor_pom(&coord, v).is_some()
         };
         if let Some(version) = recorded
@@ -2411,11 +2645,10 @@ impl Resolver<'_> {
     /// 本地仓库里一个构件的各个版本目录的名字。
     fn local_versions(&self, group: &str, artifact: &str) -> Vec<String> {
         let dir = self.repo.join(group.replace('.', "/")).join(artifact);
-        std::fs::read_dir(&dir)
+        inputs::read_dir(&dir)
             .into_iter()
             .flatten()
-            .flatten()
-            .filter(|entry| entry.path().is_dir())
+            .filter(|entry| entry.path().probe_dir())
             .filter_map(|entry| entry.file_name().into_string().ok())
             .collect()
     }
@@ -2434,7 +2667,7 @@ impl Resolver<'_> {
                 .filter(|v| {
                     self.artifact_dir(group, artifact, v)
                         .join(format!("{artifact}-{v}{ext}"))
-                        .is_file()
+                        .probe_file()
                 })
                 // `1.0` 和 `1.0.0` 相等时按字符串定下来，不受目录顺序影响
                 .max_by(|a, b| compare_versions(a, b).then_with(|| a.cmp(b)))
@@ -2765,7 +2998,7 @@ impl Resolver<'_> {
         let mut next = Some(pom_path.to_path_buf());
         while let Some(path) = next.take() {
             // 只解析目录：POM 文件本身是符号链接时，`..` 和 `<file>` 看的是链接所在的目录
-            let real_path = match (crate::canonicalize(pom_dir(&path)), path.file_name()) {
+            let real_path = match (inputs::canonicalize(pom_dir(&path)), path.file_name()) {
                 (Ok(dir), Some(name)) => dir.join(name),
                 _ => path.clone(),
             };
@@ -2812,13 +3045,13 @@ impl Resolver<'_> {
     fn parent_pom(&mut self, pom_path: &Path, parent: &RawParent) -> (PathBuf, bool) {
         let relative = parent.relative_path.as_deref().unwrap_or("../pom.xml");
         let mut local = pom_dir(pom_path).join(relative);
-        if local.is_dir() {
+        if local.probe_dir() {
             local = local.join("pom.xml");
         }
         // Like Maven, a POM from the repository takes its parent from the repository too
         let local_matches = !pom_path.starts_with(&self.repo)
             && !relative.is_empty()
-            && local.is_file()
+            && local.probe_file()
             && self
                 .read_raw_pom_as(&local, PomRole::Project)
                 .is_some_and(|candidate| local_parent_matches(parent, &candidate));
@@ -2864,7 +3097,7 @@ impl Resolver<'_> {
                     && !parent.version.contains("${")
                     && !self
                         .repo_pom(&parent.group, &parent.artifact, &parent.version)
-                        .is_file()
+                        .probe_file()
             })
             .and_then(|find| find(&(coord, parent.version.clone())));
         if other.is_some() {
@@ -2884,7 +3117,7 @@ impl Resolver<'_> {
         let dir = pom_dir(pom_path).to_path_buf();
         if let (Some(p), None) = (&raw.parent, &parent) {
             let (path, local) = self.parent_pom(pom_path, p);
-            if !local && !path.is_file() {
+            if !local && !path.probe_file() {
                 self.missing.insert(missing_parent(p));
             }
             let message = base_db::tr!(
@@ -2923,6 +3156,8 @@ impl Resolver<'_> {
             eff.extra_test_sources = parent.extra_test_sources.clone();
             eff.added_sources = parent.added_sources.clone();
             eff.compile_filters = parent.compile_filters.clone();
+            eff.compiler_declarations = parent.compiler_declarations;
+            eff.compiler_lifecycle_unclear = parent.compiler_lifecycle_unclear;
             eff.main_compiler_args = parent.main_compiler_args.clone();
             eff.build_dir = parent.build_dir.clone();
             eff.output_dir = parent.output_dir.clone();
@@ -3099,6 +3334,10 @@ impl Resolver<'_> {
         for (all, own) in eff.compile_filters.iter_mut().zip(&raw.compile_filters) {
             all.merge(own);
         }
+        eff.compiler_declarations = eff
+            .compiler_declarations
+            .saturating_add(raw.compiler_declarations);
+        eff.compiler_lifecycle_unclear |= raw.compiler_lifecycle_unclear;
         eff.main_compiler_args
             .extend(raw.main_compiler_args.iter().cloned());
         let mut seen = FxHashSet::default();
@@ -3209,6 +3448,21 @@ impl Resolver<'_> {
         }
     }
 
+    /// The streaming resolver can usually keep the nearest concrete version.
+    /// Retain a hard requirement just long enough to detect when a later edge
+    /// disproves that choice; then re-collect rather than patching its result.
+    fn pending_version(
+        &self,
+        group: &str,
+        artifact: &str,
+        spec: String,
+        suffix: &str,
+    ) -> (String, Option<String>) {
+        let version = self.resolve_version(group, artifact, &spec, suffix);
+        let hard = spec.trim_start().starts_with(['[', '(']).then_some(spec);
+        (version, hard)
+    }
+
     /// 把 `coord` 的传递依赖按 `pending` 的 scope 和排除项放进队列。
     fn enqueue_transitives(
         &mut self,
@@ -3269,10 +3523,15 @@ impl Resolver<'_> {
                 .map(|v| {
                     let v = interpolate(&v, &dep_pom.properties);
                     let suffix = artifact_suffix(transitive);
-                    self.resolve_version(&transitive.group, &transitive.artifact, &v, &suffix)
+                    self.pending_version(&transitive.group, &transitive.artifact, v, &suffix)
                 })
-                .or_else(|| self.reactor_pom(&t_coord, "").map(|_| String::new()));
-            let Some(version) = version else { continue };
+                .or_else(|| {
+                    self.reactor_pom(&t_coord, "")
+                        .map(|_| (String::new(), None))
+                });
+            let Some((version, hard_requirement)) = version else {
+                continue;
+            };
 
             let mut exclusions = (*pending.exclusions).clone();
             exclusions.extend(transitive.exclusions.iter().cloned());
@@ -3295,6 +3554,7 @@ impl Resolver<'_> {
             queue.push_back(Pending {
                 dep: transitive.clone(),
                 version,
+                hard_requirement,
                 scope,
                 exclusions: Arc::new(exclusions),
                 direct: false,
@@ -3310,21 +3570,30 @@ impl Resolver<'_> {
         let mut result: Vec<ResolvedDep> = Vec::new();
         let mut seen: FxHashMap<_, Seen> = FxHashMap::default();
         let mut queue: VecDeque<Pending> = VecDeque::new();
+        let mut hard_conflict = false;
+        let missing_before = self.missing_hits;
+        // Jar/POM coordinate facts from the streaming result are committed only
+        // after deciding whether that graph is valid. A successful graph plan
+        // replaces them with the facts for its selected occurrences.
+        let mut repository_modules = FxHashSet::default();
 
         for (position, dep) in root.deps.iter().enumerate() {
             let key = dep.managed_key();
             let managed = root.managed.get(&key);
-            let Some(version) = dep
+            let Some((version, hard_requirement)) = dep
                 .version
                 .clone()
                 .or_else(|| managed.and_then(|m| m.version.clone()))
                 .map(|v| {
                     let v = interpolate(&v, &root.properties);
                     let suffix = artifact_suffix(dep);
-                    self.resolve_version(&dep.group, &dep.artifact, &v, &suffix)
+                    self.pending_version(&dep.group, &dep.artifact, v, &suffix)
                 })
                 // reactor 里的模块用不上版本号：管理它版本的 BOM 没算全时也照样依赖这个模块
-                .or_else(|| self.reactor_pom(&dep.coord(), "").map(|_| String::new()))
+                .or_else(|| {
+                    self.reactor_pom(&dep.coord(), "")
+                        .map(|_| (String::new(), None))
+                })
             else {
                 self.messages.push(base_db::tr!(
                     "{}:{} 没有版本号（{}）",
@@ -3353,6 +3622,7 @@ impl Resolver<'_> {
             queue.push_back(Pending {
                 dep: dep.clone(),
                 version,
+                hard_requirement,
                 scope,
                 exclusions: Arc::new(exclusions),
                 direct: true,
@@ -3391,6 +3661,16 @@ impl Resolver<'_> {
             // 变宽时它的传递依赖也要按新的 scope 再走一遍，和 Maven 一样沿用胜出那条路径上的
             // 排除项：变宽的那条路径排除掉的依赖照样跟着变宽
             if let Some(seen) = seen.get_mut(&key) {
+                if pending
+                    .hard_requirement
+                    .as_deref()
+                    .and_then(parse_range)
+                    .is_some_and(|ranges| {
+                        !ranges.iter().any(|range| in_range(&seen.version, range))
+                    })
+                {
+                    hard_conflict = true;
+                }
                 if seen.direct || maven_scope_rank(pending.scope) <= maven_scope_rank(seen.scope) {
                     continue;
                 }
@@ -3411,7 +3691,7 @@ impl Resolver<'_> {
 
             if let Some(jar) = &pending.system_path {
                 // `system` 依赖直接用磁盘上的 jar，不去本地仓库找，也不展开它的依赖
-                if jar.is_file() {
+                if jar.probe_file() {
                     result.push(ResolvedDep::Library {
                         name: format!("{}:{}:{}", coord.group, coord.artifact, pending.version),
                         jar: jar.clone(),
@@ -3453,15 +3733,14 @@ impl Resolver<'_> {
                 let stem = format!("{}-{}", coord.artifact, version);
                 let suffix = artifact_suffix(&pending.dep);
                 let file = dir.join(format!("{stem}{suffix}"));
-                if file.is_file() {
-                    self.repository_modules
-                        .extend([pending.dep.coord(), coord.clone()]);
+                if file.probe_file() {
+                    repository_modules.extend([pending.dep.coord(), coord.clone()]);
                     if suffix.ends_with(".jar") {
                         let sources = dir.join(format!("{stem}-sources.jar"));
                         result.push(ResolvedDep::Library {
                             name: format!("{}:{}:{}", coord.group, coord.artifact, version),
                             jar: file,
-                            sources: sources.is_file().then_some(sources),
+                            sources: sources.probe_file().then_some(sources),
                             scope: pending.scope,
                         });
                     }
@@ -3485,7 +3764,7 @@ impl Resolver<'_> {
                 }
             } else if !self
                 .repo_pom(&coord.group, &coord.artifact, &version)
-                .is_file()
+                .probe_file()
             {
                 // `<type>pom</type>` 的依赖只用来带进它的依赖：POM 不在时那些依赖全都缺，要报出来
                 self.note_missing(MissingArtifact {
@@ -3496,8 +3775,7 @@ impl Resolver<'_> {
                     classifier: None,
                 });
             } else {
-                self.repository_modules
-                    .extend([pending.dep.coord(), coord.clone()]);
+                repository_modules.extend([pending.dep.coord(), coord.clone()]);
             }
 
             seen.insert(
@@ -3514,6 +3792,43 @@ impl Resolver<'_> {
             self.enqueue_transitives(root, &coord, &version, &pending, &mut queue);
         }
 
+        // Do not replay speculative constraints into the old queue: the
+        // chosen version can have an entirely different dependency tree. The
+        // graph collector has isolated state and either produces a complete
+        // ordered result or leaves this streaming result intact. Missing
+        // descriptor/artifact side effects from an incomplete streaming walk
+        // are not eligible for replacement.
+        if hard_conflict && self.missing_hits == missing_before && !root.incomplete && !root.invalid
+        {
+            match range_graph::collect_and_select(self, root) {
+                Ok(plan) => {
+                    self.repository_modules.extend(plan.repository_modules);
+                    return plan.dependencies;
+                }
+                Err(range_graph::GraphError::Selection(range_graph::SelectError::Conflict {
+                    key,
+                    requirements,
+                })) => {
+                    self.messages.push(base_db::tr!(
+                            "Maven 依赖 {}:{} 没有满足全部版本区间（{}）的本地版本；使用近似类路径",
+                            "No local version of Maven dependency {}:{} satisfies all version ranges ({}); using an approximate classpath",
+                            key.coord.group, key.coord.artifact, requirements.join(", ")
+                        ));
+                }
+                Err(error) => {
+                    tracing::info!(
+                        "Cannot fully mediate Maven hard ranges for {}: {error:?}",
+                        root.artifact
+                    );
+                    self.messages.push(base_db::tr!(
+                        "不能完整仲裁 {} 的 Maven 版本区间；使用近似类路径",
+                        "Could not fully mediate Maven hard version ranges for {}; using an approximate classpath",
+                        root.artifact
+                    ));
+                }
+            }
+        }
+        self.repository_modules.extend(repository_modules);
         let mut tree_paths = vec![Vec::new(); result.len()];
         for seen in seen.into_values() {
             if let Some(index) = seen.index {
@@ -3562,6 +3877,8 @@ fn artifact_suffix(dep: &RawDep) -> String {
 struct Pending {
     dep: RawDep,
     version: String,
+    /// Original interpolated hard version specification, if any.
+    hard_requirement: Option<String>,
     scope: Scope,
     exclusions: Arc<Vec<Coord>>,
     /// 模块自己声明的依赖（不是传递来的）
@@ -3657,12 +3974,12 @@ fn maven_scope_rank(scope: Scope) -> u8 {
 
 /// 根 POM 的 reactor 里（含嵌套模块）各个模块的目录。
 ///
-/// 工作区根目录自己是个 Maven 聚合器时，只有这里列出来的目录会跟着根工程一起导入；
+/// 一个工程的根是 Maven 聚合器时，只有这里列出来的目录会跟着根工程一起导入；
 /// 没列进来的子目录要当成独立的工程去导入（见 `discover_build_roots`）。
 pub(crate) fn reactor_module_dirs(root: &Path) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = reactor_modules(root)
         .into_iter()
-        .map(|dir| crate::canonicalize(&dir).unwrap_or(dir))
+        .map(|dir| inputs::canonicalize(&dir).unwrap_or(dir))
         .collect();
     dirs.sort();
     dirs.dedup();
@@ -3702,10 +4019,10 @@ fn visit_reactor(pom_path: &Path, out: &mut Vec<PathBuf>, visit: &mut dyn FnMut(
     let dir = pom_path.parent().unwrap_or(Path::new("."));
     for module in &raw.modules {
         let mut path = dir.join(module);
-        if path.is_dir() {
+        if path.probe_dir() {
             path = path.join("pom.xml");
         }
-        if path.is_file() {
+        if path.probe_file() {
             visit_reactor(&path, out, visit);
         }
     }
@@ -3718,7 +4035,7 @@ fn source_path(eff: &Effective, dir: &str) -> PathBuf {
 
 fn without_parent_dirs(path: PathBuf) -> PathBuf {
     if path.components().any(|part| part == Component::ParentDir) {
-        crate::canonicalize(&path).unwrap_or(path)
+        inputs::canonicalize(&path).unwrap_or(path)
     } else {
         path
     }
@@ -3730,7 +4047,7 @@ fn source_roots(eff: &Effective) -> Vec<SourceRoot> {
     let mut add = |path: PathBuf, kind, configured| {
         let path = without_parent_dirs(path);
         // 显式配置的目录可能稍后才创建。
-        let keep = match path.metadata() {
+        let keep = match path.probe() {
             Ok(metadata) => metadata.is_dir(),
             Err(err) => configured && err.kind() == std::io::ErrorKind::NotFound,
         };
@@ -3760,10 +4077,16 @@ fn source_roots(eff: &Effective) -> Vec<SourceRoot> {
         add(eff.dir.join("src/test/groovy"), SourceRootKind::Test, false);
     }
     // 注解处理器等生成的源码
-    for generated in ["target/generated-sources", "target/generated-test-sources"] {
-        if let Ok(entries) = std::fs::read_dir(eff.dir.join(generated)) {
-            for entry in entries.flatten() {
-                add(entry.path(), SourceRootKind::Generated, false);
+    for (generated, kind) in [
+        ("target/generated-sources", SourceRootKind::Generated),
+        (
+            "target/generated-test-sources",
+            SourceRootKind::GeneratedTest,
+        ),
+    ] {
+        if let Ok(entries) = inputs::read_dir(eff.dir.join(generated)) {
+            for entry in entries {
+                add(entry.path(), kind, false);
             }
         }
     }
@@ -3783,19 +4106,25 @@ fn compilations(eff: &Effective) -> [Compilation; 2] {
     }
     // `skipAddSource` / `skipAddTestSource` 也可以用属性设置
     let mut properties = eff.properties.keys();
-    let added_unclear = eff.added_sources.iter().any(|added| added.id.is_none())
+    let has_plugin_config = eff.added_sources.iter().any(|plugin| plugin.has_config);
+    // A sources-only plugin configuration is understood only when exactly one
+    // declaration is inherited from the active POM model. Another declaration
+    // (even without its own execution) can change the effective configuration.
+    let simple_plugin_config =
+        matches!(eff.added_sources.as_slice(), [plugin] if plugin.simple_config);
+    let added_unclear = (has_plugin_config && !simple_plugin_config)
         || properties.any(|name| name.starts_with("buildhelper."));
+    let executions = || {
+        eff.added_sources
+            .iter()
+            .flat_map(|plugin| &plugin.executions)
+    };
     // 同一个 id 的 execution 写了几处时 Maven 会合并
     let written_once = |added: &&AddedSources| {
-        let mut others = eff
-            .added_sources
-            .iter()
-            .filter(|other| other.id == added.id);
+        let mut others = executions().filter(|other| other.id == added.id);
         others.nth(1).is_none()
     };
-    let added: Vec<&[Vec<String>; 2]> = eff
-        .added_sources
-        .iter()
+    let added: Vec<&[Vec<String>; 2]> = executions()
         .filter(|_| !added_unclear)
         .filter(written_once)
         .filter_map(|added| added.dirs.as_ref())
@@ -3805,9 +4134,32 @@ fn compilations(eff: &Effective) -> [Compilation; 2] {
         eff.test_source_dir.as_deref().unwrap_or("src/test/java"),
     ];
     [0, 1].map(|set| {
-        let filters = match &eff.compile_filters[set] {
-            CompileFilter::All => Vec::new(),
-            CompileFilter::Matching(filter) => {
+        let filter = match &eff.compile_filters[set] {
+            CompileFilter::All => None,
+            CompileFilter::Matching(filter) => Some(filter),
+            CompileFilter::DefaultExecution(filter)
+                if eff.compiler_declarations == 1
+                    && !eff.compiler_lifecycle_unclear
+                    && !eff.groovy_sources
+                    && eff.packaging.as_deref() != Some("bundle")
+                    && ![
+                        "maven.main.skip",
+                        "maven.test.skip",
+                        "maven.compiler.skip",
+                        "maven.compiler.skipMain",
+                    ]
+                    .iter()
+                    .any(|name| eff.properties.contains_key(*name)) =>
+            {
+                filter.as_ref()
+            }
+            CompileFilter::DefaultExecution(_) | CompileFilter::Unclear => {
+                return Compilation::default()
+            }
+        };
+        let filters = match filter {
+            None => Vec::new(),
+            Some(filter) => {
                 let patterns = |list: &[String]| -> Vec<String> {
                     list.iter()
                         .map(|p| interpolate(p, &eff.properties))
@@ -3824,7 +4176,6 @@ fn compilations(eff: &Effective) -> [Compilation; 2] {
                 }
                 vec![Arc::new(PathFilter { includes, excludes })]
             }
-            CompileFilter::Unclear => return Compilation::default(),
         };
         let added = added.iter().flat_map(|dirs| &dirs[set]).map(String::as_str);
         Compilation {
@@ -4011,7 +4362,7 @@ fn order_dependency_list(listed: &mut [ListedDependency], classpath: &str) {
     if paths.len() != listed.len() {
         return;
     }
-    let normalize = |path: &Path| crate::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let normalize = |path: &Path| inputs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mut ranks = FxHashMap::default();
     for (index, path) in paths.iter().enumerate() {
         if ranks.insert(normalize(path), index).is_some() {
@@ -4041,9 +4392,9 @@ fn read_dependency_lists(module_dirs: &[PathBuf]) -> DependencyLists {
     for dir in module_dirs {
         let file = dir.join(DEPENDENCY_LIST_FILE);
         let classpath_file = dir.join(DEPENDENCY_CLASSPATH_FILE);
-        let classpath = std::fs::read_to_string(&classpath_file).ok();
+        let classpath = inputs::read_to_string(&classpath_file).ok();
         let _ = std::fs::remove_file(&classpath_file);
-        let Ok(content) = std::fs::read_to_string(&file) else {
+        let Ok(content) = inputs::read_to_string(&file) else {
             continue;
         };
         let _ = std::fs::remove_file(&file);
@@ -4099,7 +4450,113 @@ pub fn import(roots: &[MavenRoot]) -> Vec<Option<MavenImport>> {
     import_with(roots, &resolved_setup())
 }
 
+/// 和 [`import`] 一样，但是不运行 Maven：要运行它才能确定的工程先用静态解析的结果，由返回的
+/// [`DeferredMaven`] 在后台运行。它的结果留在本进程的缓存里，下次导入直接用。
+pub(crate) fn import_deferring(
+    roots: Vec<MavenRoot>,
+) -> (Vec<Option<MavenImport>>, Option<DeferredMaven>) {
+    import_deferring_with(roots, resolved_setup())
+}
+
+fn import_deferring_with(
+    roots: Vec<MavenRoot>,
+    setup: ResolvedSetup,
+) -> (Vec<Option<MavenImport>>, Option<DeferredMaven>) {
+    let (mut imports, module_dirs) = import_in(&roots, &setup, true);
+    if module_dirs.is_empty() {
+        return (imports, None);
+    }
+    let before = imports.iter().map(|i| i.as_ref().map(Resolution::of));
+    let before = before.collect();
+    for import in imports.iter_mut().flatten() {
+        // Maven 可能会补上它们：运行完再提示
+        import.messages.clear();
+        import.notes = MavenNotes::default();
+    }
+    let deferred = DeferredMaven {
+        roots,
+        setup,
+        before,
+        module_dirs,
+    };
+    (imports, Some(deferred))
+}
+
+/// 导入先用了静态解析的结果，还没有运行的 Maven。
+#[derive(Debug)]
+pub struct DeferredMaven {
+    roots: Vec<MavenRoot>,
+    setup: ResolvedSetup,
+    before: Vec<Option<Resolution>>,
+    module_dirs: Vec<PathBuf>,
+}
+
+/// [`DeferredMaven::run`] 的结果。
+#[derive(Debug)]
+pub struct MavenOutcome {
+    /// 和静态解析的结果不同，要重新导入
+    pub changed: bool,
+    /// 要告诉用户的问题：仍然缺的依赖、失败的运行
+    pub messages: Vec<String>,
+}
+
+/// 后台运行一次只有一个：被取代的那个可能还在收尾，两个会写同一个输出文件。
+static BACKGROUND_RUN: Mutex<()> = Mutex::new(());
+
+impl DeferredMaven {
+    /// 等 Maven 结果的那些工程的模块目录。
+    pub fn module_dirs(&self) -> &[PathBuf] {
+        &self.module_dirs
+    }
+
+    /// 运行 Maven，直到结束或者 `cancel` 取消；取消了时返回 `None`，不留下任何结果。
+    pub fn run(self, cancel: &MavenCancel) -> Option<MavenOutcome> {
+        let _one = BACKGROUND_RUN.lock().unwrap_or_else(|e| e.into_inner());
+        let _scope = cancel.enter();
+        let (imports, _) = import_in(&self.roots, &self.setup, false);
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let after = imports.iter().map(|i| i.as_ref().map(Resolution::of));
+        let changed = !after.eq(self.before);
+        let mut messages = Vec::new();
+        let mut notes = MavenNotes::default();
+        for import in imports.into_iter().flatten() {
+            messages.extend(import.messages);
+            notes.merge(import.notes);
+        }
+        messages.extend(notes.into_messages());
+        Some(MavenOutcome {
+            changed,
+            messages: distinct(messages),
+        })
+    }
+}
+
+/// 导入结果里影响工程模型的部分。
+#[derive(Debug, PartialEq)]
+struct Resolution {
+    modules: Vec<ModuleData>,
+    libraries: Vec<LibraryData>,
+    unresolved: Vec<crate::UnresolvedDep>,
+    toolchain_jdk: Option<u32>,
+    versions: FxHashMap<PathBuf, String>,
+}
+
+impl Resolution {
+    fn of(import: &MavenImport) -> Resolution {
+        Resolution {
+            modules: import.modules.clone(),
+            libraries: import.libraries.clone(),
+            unresolved: import.unresolved.clone(),
+            toolchain_jdk: import.toolchain_jdk,
+            versions: import.versions.clone(),
+        }
+    }
+}
+
 /// 要导入的一个 Maven 工程。
+#[derive(Debug)]
 pub struct MavenRoot {
     pub pom: PathBuf,
     pub jdk_version: Option<String>,
@@ -4115,6 +4572,7 @@ type OtherParent<'a> = dyn Fn(&(Coord, String)) -> Option<PathBuf> + 'a;
 
 /// What reading the POMs of a project needs besides the files: found once per project, as it looks
 /// for `mvn` and reads its settings.
+#[derive(PartialEq)]
 struct PomSettings {
     jdk: Option<JavaVersion>,
     user_properties: FxHashMap<String, String>,
@@ -4242,6 +4700,15 @@ fn other_parent(
 }
 
 fn import_with(roots: &[MavenRoot], setup: &ResolvedSetup) -> Vec<Option<MavenImport>> {
+    import_in(roots, setup, false).0
+}
+
+/// `defer` 时不运行 Maven，还返回要运行它才能确定的工程的模块目录。
+fn import_in(
+    roots: &[MavenRoot],
+    setup: &ResolvedSetup,
+    defer: bool,
+) -> (Vec<Option<MavenImport>>, Vec<PathBuf>) {
     let mut parents = ParentPoms::default();
     let mut coordinates: Vec<ModuleNames> = Vec::new();
     let mut reactors = Vec::new();
@@ -4254,10 +4721,19 @@ fn import_with(roots: &[MavenRoot], setup: &ResolvedSetup) -> Vec<Option<MavenIm
     let find_for = |index| move |key: &(Coord, String)| other_parent(index, roots, parents, key);
     let mut imports: Vec<Option<MavenImport>> = Vec::new();
     let mut waiting: Vec<(usize, ResolvedRoot)> = Vec::new();
+    let mut deferred = Vec::new();
     for ((i, root), (settings, poms)) in roots.iter().enumerate().zip(reactors) {
         let find_parent = find_for(i);
-        let resolved = resolve_root(root, settings, poms, setup, &find_parent);
+        let resolved = resolve_root(root, settings, poms, setup, &find_parent, defer);
         imports.push(match resolved {
+            Some(resolved) if defer => {
+                let dirs = module_dirs(&resolved.poms);
+                let (import, complete) = resolved.finish_static(setup, &find_parent);
+                if !complete {
+                    deferred.extend(dirs);
+                }
+                Some(import)
+            }
             Some(resolved)
                 if roots.len() > 1 && can_share_run(i, &resolved, setup, &coordinates) =>
             {
@@ -4273,7 +4749,8 @@ fn import_with(roots: &[MavenRoot], setup: &ResolvedSetup) -> Vec<Option<MavenIm
     for (i, resolved) in waiting {
         imports[i] = Some(resolved.finish(setup, &find_for(i)));
     }
-    imports
+    with_remembered(|all| all.retain(|(pom, _), _| roots.iter().any(|root| root.pom == *pom)));
+    (imports, deferred)
 }
 
 /// 静态解析、下载过缺件的工程。
@@ -4285,6 +4762,8 @@ struct ResolvedRoot<'a> {
     elapsed: Duration,
     /// 还缺构件，要用 Maven 解析出的依赖
     listing: Option<Listing>,
+    /// 有还没让 Maven 下载过的缺件，留到后台
+    fetch_deferred: bool,
 }
 
 struct Listing {
@@ -4307,6 +4786,10 @@ fn covers(confirmed: &[PathBuf], import: &MavenImport) -> bool {
 
 impl Listing {
     fn set(&mut self, lists: DependencyLists, confirmed: Vec<PathBuf>) {
+        // 中途取消的运行没有列完
+        if maven_cancelled() {
+            return;
+        }
         if let Ok(mut cache) = DEPENDENCY_LIST_CACHE.lock() {
             let entry = (self.snapshot.clone(), lists.clone(), confirmed.clone());
             cache.insert(self.cache_key.clone(), entry);
@@ -4317,6 +4800,37 @@ impl Listing {
 }
 
 impl ResolvedRoot<'_> {
+    fn import_listed(
+        &self,
+        lists: &DependencyLists,
+        setup: &ResolvedSetup,
+        other_parent: &OtherParent,
+    ) -> MavenImport {
+        self.settings.apply();
+        let _memo = LocalParentsMemo::start();
+        import_once(&self.poms, &setup.repo, Some(lists), Some(other_parent)).0
+    }
+
+    /// 不运行 Maven 能得到的结果，和它是不是已经完整（不缺构件，或者上次运行的结果还能用）。
+    fn finish_static(
+        self,
+        setup: &ResolvedSetup,
+        other_parent: &OtherParent,
+    ) -> (MavenImport, bool) {
+        if self.fetch_deferred {
+            return (self.import, false);
+        }
+        let Some(listing) = &self.listing else {
+            return (self.import, true);
+        };
+        let Some(lists) = &listing.lists else {
+            return (self.import, false);
+        };
+        let import = self.import_listed(lists, setup, other_parent);
+        let complete = covers(&listing.confirmed, &import);
+        (import, complete)
+    }
+
     /// 没有 Maven 的结果时在这个工程上运行一次，再用它重新解析。
     fn finish(mut self, setup: &ResolvedSetup, other_parent: &OtherParent) -> MavenImport {
         let start = Instant::now();
@@ -4360,13 +4874,14 @@ fn module_dirs(poms: &[PathBuf]) -> Vec<PathBuf> {
     poms.iter().map(dir).collect()
 }
 
-/// 静态解析 `root`，本地仓库里缺的构件让 Maven 下载。
+/// 静态解析 `root`，本地仓库里缺的构件让 Maven 下载；`defer` 时只记下要下载。
 fn resolve_root<'a>(
     root: &'a MavenRoot,
     settings: PomSettings,
     poms: Vec<PathBuf>,
     setup: &ResolvedSetup,
     other_parent: &OtherParent,
+    defer: bool,
 ) -> Option<ResolvedRoot<'a>> {
     let root_pom = root.pom.as_path();
     let start = Instant::now();
@@ -4385,7 +4900,7 @@ fn resolve_root<'a>(
         start.elapsed().as_millis(),
         missing.len()
     );
-    let done = |poms, import, listing| {
+    let done = |poms, import, listing, fetch_deferred| {
         Some(ResolvedRoot {
             root,
             settings,
@@ -4393,14 +4908,15 @@ fn resolve_root<'a>(
             import,
             elapsed: start.elapsed(),
             listing,
+            fetch_deferred,
         })
     };
     if missing.is_empty() {
-        return done(poms, import, None);
+        return done(poms, import, None, false);
     }
     if !root.use_cli {
         tracing::info!("maven.useCli 已关闭，不运行 Maven 下载缺件");
-        return done(poms, import, None);
+        return done(poms, import, None, false);
     }
     // 不能直接在模块目录里让 Maven 解析依赖：兄弟模块没有 install 到本地仓库时整个解析都会失败。
     // 这里的解析结果已经是 Maven 会选的那些版本，把缺的构件逐个交给 Maven 下载就行
@@ -4425,6 +4941,13 @@ fn resolve_root<'a>(
         if batch.is_empty() {
             break;
         }
+        if defer {
+            tracing::info!(
+                "先用静态解析的结果，{} 个缺件在后台让 Maven 下载",
+                batch.len()
+            );
+            return done(poms, import, None, true);
+        }
         batch.sort_by(|a, b| {
             (&a.group, &a.artifact, &a.version).cmp(&(&b.group, &b.artifact, &b.version))
         });
@@ -4436,11 +4959,15 @@ fn resolve_root<'a>(
             batch[0].version
         );
         fetch_artifacts(root_pom, &batch, &repositories, setup);
+        if maven_cancelled() {
+            // 没有下载完，不能记成下载不到
+            return done(poms, import, None, false);
+        }
         fetched_any = true;
         requested.extend(batch);
         (import, missing) = import_once(&poms, repo, None, Some(other_parent));
         if missing.is_empty() {
-            return done(poms, import, None);
+            return done(poms, import, None, false);
         }
     }
     if let Ok(mut set) = FAILED_FETCHES.lock() {
@@ -4497,7 +5024,7 @@ fn resolve_root<'a>(
         confirmed: confirmed.unwrap_or_default(),
         failure: None,
     };
-    done(poms, import, Some(listing))
+    done(poms, import, Some(listing), false)
 }
 
 /// 一个工程各模块的 (groupId, artifactId)。
@@ -4548,7 +5075,7 @@ const RUN_ALONE: [&str; 7] = [
 
 /// [`fetch_artifacts`] 的临时 POM 读不到 `.mvn`：里面的设置肯定不影响 Maven 能下载到什么、运行哪些模块。
 fn same_downloads(mvn_dir: &Path) -> bool {
-    let read = |name: &str| std::fs::read_to_string(mvn_dir.join(name)).unwrap_or_default();
+    let read = |name: &str| inputs::read_to_string(mvn_dir.join(name)).unwrap_or_default();
     let (maven, jvm) = (read("maven.config"), read("jvm.config"));
     let harmless = |arg: &str| {
         let thread_count = arg
@@ -4560,7 +5087,7 @@ fn same_downloads(mvn_dir: &Path) -> bool {
     };
     let network = ["http", "proxy", "ssl", "repo"];
     let both = format!("{maven}{jvm}").to_lowercase();
-    !mvn_dir.join("extensions.xml").exists()
+    !mvn_dir.join("extensions.xml").probe().is_ok()
         && maven.split_whitespace().all(harmless)
         && !network.iter().any(|word| both.contains(word))
 }
@@ -4601,7 +5128,7 @@ fn can_share_run(
             .iter()
             .any(|module| of_another_root(index, coordinates, &module.group, &module.artifact))
         && !facts.files.iter().any(|file| {
-            let text = std::fs::read(file).unwrap_or_default();
+            let text = inputs::read(file).unwrap_or_default();
             let text = String::from_utf8_lossy(&text);
             RUN_ALONE.iter().any(|word| text.contains(word))
         })
@@ -4690,7 +5217,7 @@ fn combined_run(
     let created = temporary_dir("list");
     std::fs::create_dir(&created).ok()?;
     // Maven 把 `<module>` 当成相对路径，按字面化简其中的 `..`
-    let dir = crate::canonicalize(&created).unwrap_or_else(|_| created.clone());
+    let dir = inputs::canonicalize(&created).unwrap_or_else(|_| created.clone());
     let modules: Option<String> = poms
         .iter()
         .map(|pom| {
@@ -4931,9 +5458,122 @@ pub(crate) fn temporary_dir(purpose: &str) -> PathBuf {
     ))
 }
 
+/// Everything [`resolve_once`] gets besides the file system and `other_parent`. The environment
+/// (`${env.X}`) does not change while the process runs.
+#[derive(PartialEq)]
+struct ImportKey {
+    /// As text: two spellings of a path can be equal, but the result has them as given
+    poms: Vec<OsString>,
+    repo: OsString,
+    cli_lists: Option<DependencyLists>,
+    settings: PomSettings,
+    /// Of the messages
+    lang: base_db::Lang,
+}
+
+struct Remembered {
+    key: ImportKey,
+    other_parents: FxHashMap<(Coord, String), Option<OsString>>,
+    inputs: Inputs,
+    result: (MavenImport, FxHashSet<MissingArtifact>),
+}
+
+/// The last import of each root POM, without and with the lists of Maven.
+type RememberedImports = FxHashMap<(PathBuf, bool), Remembered>;
+
+/// A run of Maven in the background neither uses nor changes them: a newer import can replace it at any
+/// moment, and must not find what it left.
+fn with_remembered<T: Default>(f: impl FnOnce(&mut RememberedImports) -> T) -> T {
+    let f = |all: &mut RememberedImports| {
+        if maven_in_background() {
+            T::default()
+        } else {
+            f(all)
+        }
+    };
+    #[cfg(not(test))]
+    {
+        static ALL: LazyLock<Mutex<RememberedImports>> = LazyLock::new(Mutex::default);
+        f(&mut ALL.lock().unwrap_or_else(|err| err.into_inner()))
+    }
+    // Tests run side by side in one process, and each import forgets the projects it does not have
+    #[cfg(test)]
+    {
+        thread_local!(static ALL: std::cell::RefCell<RememberedImports> = std::cell::RefCell::default());
+        ALL.with_borrow_mut(f)
+    }
+}
+
+/// [`resolve_once`], or its last result when nothing it depends on has changed. A project is always
+/// resolved as a whole.
+fn import_once(
+    poms: &[PathBuf],
+    repo: &Path,
+    cli_lists: Option<&DependencyLists>,
+    other_parent: Option<&OtherParent>,
+) -> (MavenImport, FxHashSet<MissingArtifact>) {
+    let key = ImportKey {
+        poms: poms.iter().map(|pom| pom.clone().into()).collect(),
+        repo: repo.into(),
+        cli_lists: cli_lists.cloned(),
+        settings: PomSettings::current(),
+        lang: base_db::lang(),
+    };
+    let find_parent = |key: &(Coord, String)| other_parent.and_then(|find| find(key));
+    let slot = (
+        poms.first().cloned().unwrap_or_default(),
+        cli_lists.is_some(),
+    );
+    // Taken out, so that the lock is not held while files are read
+    if let Some(last) = with_remembered(|all| all.remove(&slot)) {
+        if last.key == key
+            && last
+                .other_parents
+                .iter()
+                .all(|(key, was)| find_parent(key).map(OsString::from) == *was)
+            && last.inputs.unchanged()
+        {
+            let result = last.result.clone();
+            #[cfg(test)]
+            {
+                forget_local_parents();
+                let again = resolve_once(poms, repo, cli_lists, other_parent);
+                tests::assert_same_import(&result, &again);
+            }
+            with_remembered(|all| all.insert(slot, last));
+            return result;
+        }
+    }
+    #[cfg(test)]
+    tests::RESOLVED.with(|count| count.set(count.get() + 1));
+    // What another project has read is not recorded for this one
+    forget_local_parents();
+    let other_parents = std::cell::RefCell::new(FxHashMap::default());
+    let ask = |key: &(Coord, String)| {
+        let answer = find_parent(key);
+        let new = answer.clone().map(OsString::from);
+        let old = other_parents.borrow_mut().insert(key.clone(), new.clone());
+        if old.is_some_and(|old| old != new) {
+            inputs::unsettle();
+        }
+        answer
+    };
+    let (result, inputs) = inputs::record(|| resolve_once(poms, repo, cli_lists, Some(&ask)));
+    if let Some(inputs) = inputs {
+        let last = Remembered {
+            key,
+            other_parents: other_parents.into_inner(),
+            inputs,
+            result: result.clone(),
+        };
+        with_remembered(|all| all.insert(slot, last));
+    }
+    result
+}
+
 /// 静态解析一遍：本地仓库里有什么就用什么。`cli_lists` 是 Maven 解析出的各模块依赖
 /// （模块目录 → 依赖列表），有缺件的模块改用它。
-fn import_once(
+fn resolve_once(
     poms: &[PathBuf],
     repo: &Path,
     cli_lists: Option<&DependencyLists>,
@@ -5006,6 +5646,7 @@ fn import_once(
                 encoding: None,
                 replaced_jars: Vec::new(),
                 repackaged_jars: Vec::new(),
+                spring_active_profiles: None,
                 transitive_dependencies: false,
             });
             continue;
@@ -5056,7 +5697,7 @@ fn import_once(
                     if artifact_extension(&dep.kind) != "jar" {
                         continue;
                     }
-                    let Some(jar) = dep.file.clone().filter(|f| f.is_file()) else {
+                    let Some(jar) = dep.file.clone().filter(|f| f.probe_file()) else {
                         continue;
                     };
                     let sources =
@@ -5066,7 +5707,7 @@ fn import_once(
                         &mut import,
                         name,
                         jar,
-                        sources.is_file().then_some(sources),
+                        sources.probe_file().then_some(sources),
                     ))
                 };
                 match dependencies
@@ -5203,6 +5844,7 @@ fn import_once(
             encoding: eff.encoding.clone(),
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
+            spring_active_profiles: None,
             transitive_dependencies: true,
         });
     }
@@ -5221,6 +5863,337 @@ fn import_once(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// How often a project was resolved instead of reused.
+        pub(super) static RESOLVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Every import that is reused in a test is also resolved again and compared.
+    pub(super) fn assert_same_import(
+        reused: &(MavenImport, FxHashSet<MissingArtifact>),
+        fresh: &(MavenImport, FxHashSet<MissingArtifact>),
+    ) {
+        fn sorted<T: std::fmt::Debug>(items: impl IntoIterator<Item = T>) -> Vec<String> {
+            let mut items: Vec<String> = items.into_iter().map(|i| format!("{i:?}")).collect();
+            items.sort();
+            items
+        }
+        let all = |(import, missing): &(MavenImport, FxHashSet<MissingArtifact>)| {
+            // Every field: a new one has to be compared too
+            let MavenImport {
+                modules,
+                libraries,
+                messages,
+                unresolved,
+                toolchain_jdk,
+                versions,
+                notes,
+                facts,
+            } = import;
+            let CombineFacts {
+                incomplete_modules,
+                repository_modules,
+                unreadable,
+                files,
+                other_parents,
+            } = facts;
+            [
+                format!(
+                    "{modules:#?} {libraries:#?} {messages:#?} {unresolved:#?} {toolchain_jdk:?}"
+                ),
+                format!("{notes:#?} {incomplete_modules:#?} {unreadable:?}"),
+                sorted(versions).join("\n"),
+                sorted(repository_modules).join("\n"),
+                sorted(files).join("\n"),
+                sorted(other_parents).join("\n"),
+                sorted(missing).join("\n"),
+            ]
+        };
+        assert_eq!(all(reused), all(fresh));
+    }
+
+    /// What is read past `inputs` is not compared, and an import would be reused although it changed.
+    #[test]
+    fn files_are_only_read_through_inputs() {
+        let sources = [
+            include_str!("maven.rs"),
+            include_str!("maven/range_graph.rs"),
+            include_str!("maven/range_graph.rs"),
+            include_str!("eclipse.rs"),
+            include_str!("xml.rs"),
+        ];
+        for source in sources {
+            for direct in [
+                "fs::read",
+                "fs::metadata",
+                "fs::symlink_metadata",
+                "fs::exists",
+                "fs::canonicalize",
+                "File::open",
+                "crate::canonicalize",
+                ".is_file()",
+                ".exists()",
+                ".try_exists()",
+                ".metadata()",
+                ".symlink_metadata()",
+                ".is_dir()",
+                ".is_symlink()",
+                ".canonicalize()",
+                ".read_dir()",
+                ".read_link()",
+            ] {
+                let mut code = source.lines().take_while(|line| *line != "mod tests {");
+                // Asks what was read already
+                let known = |line: &str| {
+                    line.contains("metadata.is_dir()") || line.contains("kind.is_dir()")
+                };
+                let found = code.find(|line| line.contains(direct) && !known(line));
+                assert_eq!(found, None, "{direct}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_project_is_resolved_again_when_something_it_read_changes() {
+        let dir = temp_dir("reuse-import");
+        let repo = dir.join("repo");
+        let project = |artifact: &str, version: &str, body: &str| {
+            format!(
+                "<project><groupId>g</groupId><artifactId>{artifact}</artifactId><version>{version}</version>{body}</project>"
+            )
+        };
+        let file = |artifact: &str, version: &str, ext: &str| {
+            repo.join(format!("g/{artifact}/{version}/{artifact}-{version}{ext}"))
+        };
+        let install = |artifact: &str, version: &str, body: &str| {
+            let pom = project(artifact, version, body);
+            write(&file(artifact, version, ".pom"), &pom);
+            write(&file(artifact, version, ".jar"), "");
+        };
+        let managed = |version: &str| {
+            format!(
+                "<packaging>pom</packaging><dependencyManagement><dependencies><dependency>\
+                 <groupId>g</groupId><artifactId>managed</artifactId><version>{version}</version>\
+                 </dependency></dependencies></dependencyManagement>"
+            )
+        };
+        install("lib", "1", "");
+        let lib = |ext: &str| file("lib", "1", ext);
+        install("managed", "1", "");
+        install("managed", "2", "");
+        install("ranged", "1.0", "");
+        install("bom", "1", &managed("1"));
+        let parent = dir.join("work/pom.xml");
+        let parent_text = |value: &str| {
+            project(
+                "parent",
+                "1",
+                &format!("<packaging>pom</packaging><properties><p>{value}</p></properties>"),
+            )
+        };
+        write(&parent, &parent_text("a"));
+        let app = dir.join("work/app/pom.xml");
+        let app_text = |lib_version: &str| {
+            format!(
+                "<project><parent><groupId>g</groupId><artifactId>parent</artifactId><version>1</version></parent>\
+                 <artifactId>app</artifactId>\
+                 <dependencyManagement><dependencies><dependency><groupId>g</groupId><artifactId>bom</artifactId>\
+                 <version>1</version><type>pom</type><scope>import</scope></dependency></dependencies></dependencyManagement>\
+                 <dependencies>\
+                 <dependency><groupId>g</groupId><artifactId>lib</artifactId><version>{lib_version}</version></dependency>\
+                 <dependency><groupId>g</groupId><artifactId>managed</artifactId></dependency>\
+                 <dependency><groupId>g</groupId><artifactId>ranged</artifactId><version>[1,9)</version></dependency>\
+                 <dependency><groupId>g</groupId><artifactId>snap</artifactId><version>1-SNAPSHOT</version></dependency>\
+                 </dependencies>\
+                 <profiles><profile><id>f</id><activation><file><exists>marker</exists></file></activation>\
+                 <dependencies><dependency><groupId>g</groupId><artifactId>gone</artifactId><version>1</version></dependency></dependencies>\
+                 </profile></profiles></project>"
+            )
+        };
+        write(&app, &app_text("1"));
+        let base = dir.join("work/app");
+        write(&base.join("src/main/java/A.java"), "class A {}");
+        let other = std::cell::RefCell::new(None);
+        // Whether the import was reused; that it is the right one is checked by `import_once`
+        let reused = |what: &str| {
+            let before = RESOLVED.get();
+            let find = |_: &(Coord, String)| other.borrow().clone();
+            super::import_once(std::slice::from_ref(&app), &repo, None, Some(&find));
+            let first = RESOLVED.get() == before;
+            super::import_once(std::slice::from_ref(&app), &repo, None, Some(&find));
+            assert_eq!(
+                RESOLVED.get(),
+                before + usize::from(!first),
+                "{what}: twice"
+            );
+            first
+        };
+        assert!(!reused("the first import"));
+        // The same file, but the result has the path as it was given
+        let respelled = base.join("./pom.xml");
+        let import =
+            |pom: &PathBuf| super::import_once(std::slice::from_ref(pom), &repo, None, None).0;
+        assert_eq!(respelled, app);
+        for pom in [&app, &respelled] {
+            assert_eq!(
+                import(pom).modules[0].root.as_os_str(),
+                pom.parent().unwrap().as_os_str()
+            );
+        }
+        assert!(!reused("the first path"));
+        // Not read by the import: the class path compares the archives
+        write(&lib(".jar"), "another jar");
+        write(&base.join("src/main/java/B.java"), "class B {}");
+        write(&dir.join("work/other/pom.xml"), &project("other", "1", ""));
+        assert!(reused("nothing it reads"));
+
+        let changes: [(&str, &dyn Fn()); 17] = [
+            // As long as before, and maybe at the same time for the file system
+            ("its POM", &|| write(&app, &app_text("2"))),
+            ("its POM back", &|| write(&app, &app_text("1"))),
+            ("the parent", &|| write(&parent, &parent_text("b"))),
+            ("the BOM", &|| install("bom", "1", &managed("2"))),
+            ("sources appear", &|| write(&lib("-sources.jar"), "")),
+            ("a jar is removed", &|| {
+                std::fs::remove_file(lib(".jar")).unwrap()
+            }),
+            ("a jar comes back", &|| write(&lib(".jar"), "")),
+            ("a newer version", &|| install("ranged", "1.1", "")),
+            ("a snapshot is installed", &|| {
+                install("snap", "1-SNAPSHOT", "")
+            }),
+            ("the POM of the snapshot", &|| {
+                let body = dep("managed", "");
+                let body = format!("<dependencies>{body}</dependencies>");
+                write(
+                    &file("snap", "1-SNAPSHOT", ".pom"),
+                    &project("snap", "1-SNAPSHOT", &body),
+                )
+            }),
+            ("the file of a profile", &|| write(&base.join("marker"), "")),
+            ("generated sources", &|| {
+                write(&base.join("target/generated-sources/gen/B.java"), "")
+            }),
+            ("Eclipse source folders", &|| {
+                write(
+                    &base.join(".classpath"),
+                    "<classpath><classpathentry kind=\"src\" path=\"extra\"/></classpath>",
+                )
+            }),
+            ("the Eclipse source folder appears", &|| {
+                write(&base.join("extra/C.java"), "")
+            }),
+            ("a user property", &|| {
+                let properties = [("p".to_owned(), "c".to_owned())];
+                USER_PROPERTIES.set(properties.into_iter().collect())
+            }),
+            ("the language", &|| {
+                let other = match base_db::lang() {
+                    base_db::Lang::Zh => base_db::Lang::En,
+                    base_db::Lang::En => base_db::Lang::Zh,
+                };
+                base_db::set_lang(other)
+            }),
+            ("the parent is gone", &|| {
+                std::fs::remove_file(&parent).unwrap()
+            }),
+        ];
+        for (what, change) in changes {
+            change();
+            assert!(!reused(what), "{what}");
+        }
+        // The parent in another project of the window
+        let elsewhere = dir.join("elsewhere/pom.xml");
+        write(&elsewhere, &parent_text("a"));
+        other.replace(Some(elsewhere.clone()));
+        assert!(!reused("another project has the parent"));
+        write(&elsewhere, &parent_text("d"));
+        assert!(!reused("the parent in another project"));
+        // Found for one module and not for the other: neither answer stands for the import
+        let second = dir.join("work/second/pom.xml");
+        write(
+            &second,
+            &app_text("1").replace("<artifactId>app<", "<artifactId>second<"),
+        );
+        let poms = [app.clone(), second];
+        let asked = std::cell::Cell::new(0);
+        let find = |_: &(Coord, String)| {
+            asked.set(asked.get() + 1);
+            (asked.get() > 1).then(|| elsewhere.clone())
+        };
+        let before = RESOLVED.get();
+        for _ in 0..2 {
+            super::import_once(&poms, &repo, None, Some(&find));
+        }
+        assert!(asked.get() > 1);
+        assert_eq!(RESOLVED.get(), before + 2, "two answers for one parent");
+        USER_PROPERTIES.set(FxHashMap::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_the_changed_project_is_resolved_again() {
+        let dir = temp_dir("reuse-projects");
+        let repo = dir.join("repo");
+        install_relocated_to_own_version(&repo);
+        install_version(&repo, "new", "2", "");
+        install_version(&repo, "lib", "1", "");
+        let setup = ResolvedSetup {
+            repo: repo.clone(),
+            settings: None,
+            profiles: Vec::new(),
+        };
+        let pom = |project: &str, dependency: &str| {
+            let text = format!(
+                "<project><groupId>g</groupId><artifactId>{project}</artifactId><version>1</version>                 <dependencies>{}</dependencies></project>",
+                with_version(dep(dependency, ""), "1")
+            );
+            write(&dir.join(project).join("pom.xml"), &text);
+        };
+        pom("app", "old");
+        pom("other", "old");
+        // How many projects were resolved, and the jars of the first one
+        let import = |projects: &[&str]| {
+            let roots: Vec<_> = projects
+                .iter()
+                .map(|project| MavenRoot {
+                    pom: dir.join(project).join("pom.xml"),
+                    jdk_version: None,
+                    use_cli: false,
+                    windows: vec![(0, dir.clone())],
+                })
+                .collect();
+            let before = RESOLVED.get();
+            let imports = super::import_with(&roots, &setup);
+            let first = imports.into_iter().next().unwrap().unwrap();
+            let jars = first.libraries.iter().map(|lib| {
+                let name = lib.jar.file_name().unwrap();
+                name.to_str().unwrap().to_owned()
+            });
+            (RESOLVED.get() - before, jars.collect::<Vec<_>>().join(" "))
+        };
+        let both = ["app", "other"];
+        assert_eq!(import(&both), (2, "new-1.jar".to_owned()));
+        assert_eq!(import(&both), (0, "new-1.jar".to_owned()));
+        pom("app", "lib");
+        assert_eq!(import(&both), (1, "lib-1.jar".to_owned()));
+        // Only the project that is relocated by the changed POM
+        let old = repo.join("g/old/1/old-1.pom");
+        let text = std::fs::read_to_string(&old).unwrap();
+        write(
+            &old,
+            &text.replace(
+                "<version>1</version></parent>",
+                "<version>2</version></parent>",
+            ),
+        );
+        assert_eq!(import(&["other", "app"]), (1, "new-2.jar".to_owned()));
+        // A project that is not open anymore is forgotten
+        assert_eq!(import(&["app"]).0, 0);
+        assert_eq!(import(&both).0, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Maven keeps such a dependency off the main class path too, so it must not become `compile`
     #[test]
@@ -7890,6 +8863,59 @@ mod tests {
         assert_eq!(import("", "", skip, &borrow_main), [main, test]);
         assert_eq!(import("", "", "<packaging>pom</packaging>", ""), ["", ""]);
 
+        // A plugin-level sources-only configuration is shared by executions
+        // which have no configuration of their own. Maven applies it in the
+        // declaring module and in an inheriting module, before the appropriate
+        // compilation phase.
+        let plugin_config = |config: &str, executions: &str| {
+            format!("<plugin><groupId>org.codehaus.mojo</groupId><artifactId>build-helper-maven-plugin</artifactId>\
+                     {config}<executions>{executions}</executions></plugin>")
+        };
+        let sources = "<configuration><sources><source>${project.basedir}/../shared/java</source></sources></configuration>";
+        let goal = |name: &str, head: &str| {
+            format!(
+                "<execution><id>{name}</id>{head}<goals><goal>{name}</goal></goals></execution>"
+            )
+        };
+        let plugin_main = plugin_config(sources, &goal("add-source", ""));
+        let plugin_test = plugin_config(sources, &goal("add-test-source", ""));
+        assert_eq!(import("", "", "", &plugin_main), [&*borrowed, test]);
+        assert_eq!(import(&plugin_main, "", "", ""), [&*borrowed, test]);
+        assert_eq!(import("", "", "", &plugin_test), [main, &*test_borrowed]);
+        assert_eq!(import(&plugin_test, "", "", ""), [main, &*test_borrowed]);
+        let both = plugin_config(
+            sources,
+            &(goal("add-source", "") + &goal("add-test-source", "")),
+        );
+        assert_eq!(import("", "", "", &both), [&*borrowed, &*test_borrowed]);
+
+        // Do not guess configuration merging, skip properties, late lifecycle
+        // phases or the activation of a managed-only plugin.
+        for plugins in [
+            plugin_config(
+                &sources.replace(
+                    "</configuration>",
+                    "<skipAddSource>true</skipAddSource></configuration>",
+                ),
+                &goal("add-source", ""),
+            ),
+            plugin_config(
+                &sources.replace("<sources>", "<sources combine.children=\"append\">"),
+                &goal("add-source", ""),
+            ),
+            plugin_config(sources, &execution("add-source", "", "add-source", "")),
+            plugin_config(sources, &goal("add-source", &phase("process-classes"))),
+            plugin_config(sources, &goal("add-source", &phase("none"))),
+            plugin_config(sources, &goal("add-source", "<inherited>false</inherited>")),
+            plugin_main.replace("org.codehaus.mojo", "other.group"),
+        ] {
+            assert_eq!(import("", "", "", &plugins), [main, test], "{plugins}");
+        }
+        assert_eq!(import("", &plugin_main, "", ""), [main, test]);
+        assert_eq!(import(&plugin_main, "", "", &helper("")), [main, test]);
+        assert_eq!(import(&plugin_main, "", "", &borrow_main), [main, test]);
+        assert_eq!(import("", "", skip, &plugin_main), [main, test]);
+
         // 编译其中的哪些文件
         let head = "<properties><skipped>demo/skip/**</skipped></properties>";
         let excludes = config("<excludes><exclude>${skipped}</exclude></excludes>");
@@ -7910,15 +8936,144 @@ mod tests {
                 "{exclude}"
             );
         }
-        for execution in [
-            "<phase>none</phase>",
-            "<phase/>",
-            "<configuration><excludes><exclude>demo/**</exclude></excludes></configuration>",
-        ] {
+        for execution in ["<phase>none</phase>", "<phase/>"] {
             let execution = format!("<execution><id>default-compile</id>{execution}</execution>");
             let plugins = compiler(&format!("<executions>{execution}</executions>"));
             assert_eq!(import("", "", "", &plugins), ["", ""], "{plugins}");
         }
+        let execution_excludes = compiler("<executions><execution><id>default-compile</id><configuration><excludes><exclude>demo/**</exclude></excludes></configuration></execution></executions>");
+        assert_eq!(
+            import("", "", "", &execution_excludes),
+            [format!("{main} +[] -[\"demo/**\"]").as_str(), test],
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Maven's embedded lifecycle bindings populate the standard compiler
+    /// execution IDs even when the POM omits their goals and phases.
+    #[test]
+    fn compilations_use_unambiguous_default_compiler_execution_filters() {
+        let dir = temp_dir("default-compiler-execution-filters");
+        let shared = dir.join("shared/src/main/java");
+        std::fs::create_dir_all(&shared).unwrap();
+        let dir = crate::canonicalize(&dir).unwrap();
+        let shared = dir.join("shared/src/main/java");
+        let parent = |build: &str| {
+            format!("<project><groupId>g</groupId><artifactId>parent</artifactId><version>1</version><packaging>pom</packaging>{build}</project>")
+        };
+        let child = |build: &str| {
+            format!("<project><parent><groupId>g</groupId><artifactId>parent</artifactId><version>1</version></parent><artifactId>app</artifactId>{build}</project>")
+        };
+        let main = "<execution><id>default-compile</id><configuration><includes><include>demo/**</include></includes><excludes><exclude>demo/bad/**</exclude></excludes></configuration></execution>";
+        let test = "<execution><id>default-testCompile</id><configuration><testIncludes><testInclude>**/*Test.java</testInclude></testIncludes><testExcludes><testExclude>demo/bad/**</testExclude></testExcludes></configuration></execution>";
+        let compiler = |head: &str, executions: &str| {
+            format!("<plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-compiler-plugin</artifactId>{head}<executions>{executions}</executions></plugin>")
+        };
+        let normal_build = |plugin: &str| format!("<build><plugins>{plugin}</plugins></build>");
+        let managed_build = |plugin: &str| {
+            format!(
+                "<build><pluginManagement><plugins>{plugin}</plugins></pluginManagement></build>"
+            )
+        };
+        let borrowed = "<plugin><groupId>org.codehaus.mojo</groupId><artifactId>build-helper-maven-plugin</artifactId><executions><execution><id>borrow</id><goals><goal>add-source</goal><goal>add-test-source</goal></goals><configuration><sources><source>../shared/src/main/java</source></sources></configuration></execution></executions></plugin>";
+        let import = |parent_build: &str, child_plugins: &str| {
+            write(&dir.join("pom.xml"), &parent(parent_build));
+            write(
+                &dir.join("app/pom.xml"),
+                &child(&normal_build(&format!("{borrowed}{child_plugins}"))),
+            );
+            let mut resolver = resolver(dir.join("repo"));
+            let eff = resolver.effective(&dir.join("app/pom.xml"), 0).unwrap();
+            compilations(&eff)
+        };
+        let assert_filters =
+            |result: [Compilation; 2], main_expected: bool, test_expected: bool| {
+                for (set, expected) in [main_expected, test_expected].into_iter().enumerate() {
+                    let sources = &result[set].sources;
+                    assert_eq!(sources.len(), 2, "set {set}: {sources:?}");
+                    assert_eq!(sources[1].path, shared);
+                    let filter = if expected {
+                        vec![Arc::new(PathFilter {
+                            includes: vec![
+                                if set == 0 { "demo/**" } else { "**/*Test.java" }.to_owned()
+                            ],
+                            excludes: vec!["demo/bad/**".to_owned()],
+                        })]
+                    } else {
+                        Vec::new()
+                    };
+                    assert_eq!(sources[0].filters, filter);
+                    assert_eq!(sources[1].filters, filter);
+                    let dir = shared.join("demo").to_string_lossy().replace('\\', "/");
+                    let bad_dir = shared.join("demo/bad").to_string_lossy().replace('\\', "/");
+                    assert!(sources[1].compiled_as(&dir, "AllowedTest.java").is_some());
+                    assert_eq!(
+                        sources[1].compiled_as(&dir, "Allowed.java").is_some(),
+                        !expected || set == 0
+                    );
+                    assert_eq!(
+                        sources[1].compiled_as(&bad_dir, "BadTest.java").is_some(),
+                        !expected
+                    );
+                }
+            };
+        let main_plugin = compiler("", main);
+        let test_plugin = compiler("", test);
+        let both_plugin = compiler("", &format!("{main}{test}"));
+        assert_filters(import("", &main_plugin), true, false);
+        assert_filters(import("", &test_plugin), false, true);
+        assert_filters(import("", &both_plugin), true, true);
+        assert_filters(import(&normal_build(&both_plugin), ""), true, true);
+        assert_filters(import(&managed_build(&both_plugin), ""), true, true);
+        let explicit = main.replace(
+            "<configuration>",
+            "<phase>compile</phase><goals><goal>compile</goal></goals><configuration>",
+        );
+        assert_filters(
+            import(
+                "",
+                &compiler(
+                    "<configuration><release>21</release></configuration>",
+                    &explicit,
+                ),
+            ),
+            true,
+            false,
+        );
+
+        // Do not guess effective execution behavior, other configurations, or
+        // the result of merging multiple plugin declarations.
+        for bad in [
+            main_plugin.replace("default-compile", "custom"),
+            main_plugin.replace("<configuration>", "<phase>package</phase><configuration>"),
+            main_plugin.replace("<configuration>", "<goals><goal>testCompile</goal></goals><configuration>"),
+            main_plugin.replace("<configuration>", "<inherited>false</inherited><configuration>"),
+            main_plugin.replace("<includes>", "<includes combine.children=\"append\">"),
+            main_plugin.replace("<includes>", "<compileSourceRoots><compileSourceRoot>other</compileSourceRoot></compileSourceRoots><includes>"),
+            compiler("<configuration><excludes><exclude>other/**</exclude></excludes></configuration>", main),
+            compiler("<inherited>false</inherited>", main),
+            compiler("", &format!("{main}<execution><id>extra</id><goals><goal>compile</goal></goals></execution>")),
+            compiler("", &format!("{main}{main}")),
+        ] {
+            let result = import("", &bad);
+            assert!(result.iter().all(|set| set.sources.is_empty()), "{bad}");
+        }
+        let override_plugin = compiler("", "");
+        let result = import(&normal_build(&main_plugin), &override_plugin);
+        assert!(result.iter().all(|set| set.sources.is_empty()));
+        let result = import(&managed_build(&main_plugin), &override_plugin);
+        assert!(result.iter().all(|set| set.sources.is_empty()));
+        let custom_extensions = "<build><extensions><extension><groupId>custom</groupId><artifactId>lifecycle-extension</artifactId><version>1</version></extension></extensions></build>";
+        let result = import(custom_extensions, &main_plugin);
+        assert!(result.iter().all(|set| set.sources.is_empty()));
+        let extension_plugin = "<plugin><groupId>custom</groupId><artifactId>other-extension</artifactId><version>1</version><extensions>true</extensions></plugin>";
+        let result = import("", &format!("{main_plugin}{extension_plugin}"));
+        assert!(result.iter().all(|set| set.sources.is_empty()));
+        let result = import(
+            "<properties><maven.main.skip>true</maven.main.skip></properties>",
+            &main_plugin,
+        );
+        assert!(result.iter().all(|set| set.sources.is_empty()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -7987,7 +9142,7 @@ mod tests {
     fn source_ownership_and_encoding_agree_on_overlapping_roots() {
         use base_db::{
             ModuleId, ProjectGraph,
-            SourceRootKind::{Generated, Main, Test},
+            SourceRootKind::{Generated, GeneratedTest, Main, Test},
         };
 
         let module = |dir: &str, encoding: &str, roots: &[(&str, SourceRootKind)]| {
@@ -8021,6 +9176,9 @@ mod tests {
                         ("/workspace/app/src/test", Test),
                         ("/workspace/app/src/generated", Generated),
                         ("/workspace/app/src/generated", Test),
+                        ("/workspace/app/src/generated/tests", GeneratedTest),
+                        ("/workspace/app/src/explicit", Main),
+                        ("/workspace/app/src/explicit", GeneratedTest),
                     ],
                 ),
                 module(
@@ -8037,6 +9195,7 @@ mod tests {
             ..ProjectGraph::default()
         };
         let encodings = vfs::SourceEncodings::new(graph.source_root_encodings());
+        let index = graph.source_root_index();
         for (path, owner, kind) in [
             (
                 "/workspace/app/src/example/client/Item.java",
@@ -8048,6 +9207,16 @@ mod tests {
                 "/workspace/app/src/generated/Generated.java",
                 ModuleId(1),
                 Generated,
+            ),
+            (
+                "/workspace/app/src/generated/tests/TestGenerated.java",
+                ModuleId(1),
+                GeneratedTest,
+            ),
+            (
+                "/workspace/app/src/explicit/ExplicitMain.java",
+                ModuleId(1),
+                Main,
             ),
             (
                 "/workspace/app/src/nested/java/Nested.java",
@@ -8064,6 +9233,7 @@ mod tests {
             let path = Path::new(path);
             let (module, root) = graph.source_root_of(path).unwrap();
             assert_eq!((module, root.kind), (owner, kind), "{}", path.display());
+            assert_eq!(index.get(path), Some(&(owner, kind)), "{}", path.display());
             assert_eq!(
                 encodings.for_path(path),
                 graph
@@ -10401,6 +11571,219 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn import_deferring(
+        root_pom: &Path,
+        setup: &ResolvedSetup,
+    ) -> (MavenImport, Option<DeferredMaven>) {
+        let root = MavenRoot {
+            pom: root_pom.to_path_buf(),
+            jdk_version: None,
+            use_cli: true,
+            windows: Vec::new(),
+        };
+        let (mut imports, deferred) = super::import_deferring_with(vec![root], setup.clone());
+        (imports.pop().unwrap().unwrap(), deferred)
+    }
+
+    #[test]
+    fn deferred_maven_runs_after_the_static_import() {
+        let dir = temp_dir("deferred");
+        let repo = dir.join("repo");
+        install(&repo, "lib", "");
+        let root = reactor(
+            &dir,
+            &(dep("lib", "") + &dep("late", "") + &dep("absent", "")),
+        );
+        let setup = ResolvedSetup {
+            repo: repo.clone(),
+            settings: None,
+            profiles: Vec::new(),
+        };
+        let stub = move |command: &std::process::Command| {
+            if command.get_args().any(|arg| arg == "dependency:resolve") {
+                install(&repo, "late", "");
+            }
+            String::new()
+        };
+        crate::maven_settings::MAVEN_STUB.with(|s| *s.borrow_mut() = Some(Box::new(stub)));
+        let names = |import: &MavenImport| -> Vec<String> {
+            import.libraries.iter().map(|l| l.name.clone()).collect()
+        };
+
+        let before = maven_runs();
+        let (import, deferred) = import_deferring(&root, &setup);
+        assert_eq!(maven_runs(), before);
+        assert_eq!(names(&import), ["g:lib:1"]);
+        assert!(import.notes.into_messages().is_empty());
+        let deferred = deferred.unwrap();
+        assert!(deferred.module_dirs().contains(&dir.join("app")));
+
+        // 取消了的运行什么都不留下
+        let cancel = MavenCancel::default();
+        cancel.cancel();
+        assert!(deferred.run(&cancel).is_none());
+        assert_eq!(maven_runs(), before);
+
+        let (_, deferred) = import_deferring(&root, &setup);
+        let outcome = deferred.unwrap().run(&MavenCancel::default()).unwrap();
+        assert_eq!(maven_runs(), before + 2);
+        assert!(outcome.changed);
+        assert!(outcome.messages[0].contains("g:absent:1"));
+
+        // 下次导入直接用它的结果
+        let (import, deferred) = import_deferring(&root, &setup);
+        assert_eq!(maven_runs(), before + 2);
+        assert!(deferred.is_none());
+        assert_eq!(names(&import), ["g:lib:1", "g:late:1"]);
+        crate::maven_settings::MAVEN_STUB.with(|s| *s.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Projects of one module with one dependency each, resolved as one window.
+    fn deferring_roots(dir: &Path, projects: &[&str]) -> Vec<MavenRoot> {
+        let root = |project: &&str| MavenRoot {
+            pom: dir.join(project).join("pom.xml"),
+            jdk_version: None,
+            use_cli: true,
+            windows: vec![(0, dir.to_path_buf())],
+        };
+        projects.iter().map(root).collect()
+    }
+
+    #[test]
+    fn a_reused_project_still_waits_for_maven() {
+        let dir = temp_dir("deferred-reused");
+        let repo = dir.join("repo");
+        install(&repo, "lib", "");
+        let write_pom = |project: &str, deps: &str| {
+            write(&dir.join(project).join("pom.xml"), &pom("g", project, deps));
+        };
+        write_pom("one", &dep("lib", ""));
+        write_pom("two", &dep("late", ""));
+        let setup = ResolvedSetup {
+            repo: repo.clone(),
+            settings: None,
+            profiles: Vec::new(),
+        };
+        let stub = move |command: &std::process::Command| {
+            if command.get_args().any(|arg| arg == "dependency:resolve") {
+                install(&repo, "late", "");
+            }
+            String::new()
+        };
+        crate::maven_settings::MAVEN_STUB.with(|s| *s.borrow_mut() = Some(Box::new(stub)));
+        // How many projects were resolved, the libraries, and where Maven is still awaited
+        let import = || {
+            let before = RESOLVED.get();
+            let (imports, deferred) =
+                super::import_deferring_with(deferring_roots(&dir, &["one", "two"]), setup.clone());
+            let names = imports.iter().flatten().flat_map(|i| &i.libraries);
+            let names: Vec<_> = names.map(|lib| lib.name.clone()).collect();
+            assert!(imports.iter().flatten().all(
+                |i| deferred.is_none() || (i.messages.is_empty() && i.notes.missing.is_empty())
+            ));
+            (RESOLVED.get() - before, names.join(" "), deferred)
+        };
+        let two = [dir.join("two")];
+
+        let (resolved, names, deferred) = import();
+        assert_eq!((resolved, names.as_str()), (2, "g:lib:1"));
+        assert_eq!(deferred.unwrap().module_dirs(), two);
+        // The other project changes before Maven has finished
+        write_pom("one", &(dep("lib", "") + "<!-- -->"));
+        let (resolved, names, deferred) = import();
+        assert_eq!((resolved, names.as_str()), (1, "g:lib:1"));
+        let deferred = deferred.unwrap();
+        assert_eq!(deferred.module_dirs(), two);
+
+        let outcome = deferred.run(&MavenCancel::default()).unwrap();
+        assert!(outcome.changed);
+        // What was resolved before the download is not used any more
+        let (_, names, deferred) = import();
+        assert_eq!(names, "g:lib:1 g:late:1");
+        assert!(deferred.is_none());
+        let (resolved, names, _) = import();
+        assert_eq!((resolved, names.as_str()), (0, "g:lib:1 g:late:1"));
+        crate::maven_settings::MAVEN_STUB.with(|s| *s.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// It may be replaced by a newer import at any moment, which would use what it left.
+    #[test]
+    fn a_background_run_leaves_remembered_imports_alone() {
+        let dir = temp_dir("deferred-remembered");
+        let projects = ["first", "second", "newer"];
+        for (project, dependency) in projects.into_iter().zip(["late", "absent", "absent"]) {
+            write(
+                &dir.join(project).join("pom.xml"),
+                &pom("g", project, &dep(dependency, "")),
+            );
+        }
+        let remembered = || {
+            let mut imports: Vec<_> = with_remembered(|all| {
+                let missing = |last: &Remembered| last.result.1.len();
+                all.iter()
+                    .map(|(key, last)| (key.clone(), missing(last)))
+                    .collect()
+            });
+            imports.sort();
+            imports
+        };
+        for cancelled in [true, false] {
+            let repo = dir.join(format!("repo-{cancelled}"));
+            let setup = ResolvedSetup {
+                repo: repo.clone(),
+                settings: None,
+                profiles: Vec::new(),
+            };
+            let (_, deferred) =
+                super::import_deferring_with(deferring_roots(&dir, &projects[..2]), setup.clone());
+            // The import that replaces it has one more project
+            super::import_deferring_with(deferring_roots(&dir, &projects), setup);
+            let before = remembered();
+            assert_eq!(before.len(), 3);
+
+            // Cancelled while it downloads for the second project
+            let cancel = MavenCancel::default();
+            let (stop, mut downloads) = (cancel.clone(), 0);
+            let stub = move |command: &std::process::Command| {
+                if command.get_args().any(|arg| arg == "dependency:resolve") {
+                    downloads += 1;
+                    install(&repo, "late", "");
+                    if cancelled && downloads == 2 {
+                        stop.cancel();
+                    }
+                }
+                String::new()
+            };
+            crate::maven_settings::MAVEN_STUB.with(|s| *s.borrow_mut() = Some(Box::new(stub)));
+            let outcome = deferred.unwrap().run(&cancel);
+            crate::maven_settings::MAVEN_STUB.with(|s| *s.borrow_mut() = None);
+            assert_eq!(outcome.is_none(), cancelled);
+            assert_eq!(remembered(), before);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_deferred_run_changes_nothing() {
+        let dir = temp_dir("deferred-failed");
+        let repo = dir.join("repo");
+        let root = reactor(&dir, &dep("absent", ""));
+        let setup = ResolvedSetup {
+            repo,
+            settings: None,
+            profiles: Vec::new(),
+        };
+        let (_, deferred) = import_deferring(&root, &setup);
+        let outcome = deferred.unwrap().run(&MavenCancel::default()).unwrap();
+        assert!(!outcome.changed);
+        assert_eq!(outcome.messages.len(), 2, "{:?}", outcome.messages);
+        let (_, deferred) = import_deferring(&root, &setup);
+        assert!(deferred.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // Maven's WAR/EAR/RAR handlers include dependencies in the artifact itself.
     #[test]
     fn bundled_artifacts_do_not_expose_reactor_classes_or_transitives() {
@@ -11037,6 +12420,623 @@ The following files have been resolved:\n\
         // 硬性的单个版本和软性版本都不看仓库里有没有更高的
         assert_eq!(libs("[1.0]"), ["g:lib:1.0"]);
         assert_eq!(libs("1.0"), ["g:lib:1.0"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Local Maven 3.9.9 / Resolver 1.9.22 hard-range oracle. A hard constraint
+    /// can replace a nearer soft version, move the winning dependency path,
+    /// and choose a lower candidate that satisfies every active hard range.
+    /// The whole selected graph (jar, classifier, scope and DFS order) is checked.
+    #[test]
+    fn hard_version_range_arbitration_matches_maven_graph() {
+        hard_range_arbitration_matrix(false);
+    }
+
+    #[test]
+    fn hard_range_collector_matches_maven_graph() {
+        hard_range_arbitration_matrix(true);
+    }
+
+    fn hard_range_arbitration_matrix(use_graph: bool) {
+        let dir = temp_dir(if use_graph {
+            "hard-range-collector"
+        } else {
+            "hard-range-arbitration"
+        });
+        let repo = dir.join("repo");
+        for version in ["1.0", "1.1", "1.2", "1.3", "2.0"] {
+            install_version(&repo, "leaf", version, "");
+            install_version(&repo, "other", version, "");
+            install_version(&repo, "lib", version, &format!("<dependencies><dependency><groupId>g</groupId><artifactId>leaf</artifactId><version>{version}</version></dependency></dependencies>"));
+            write(
+                &repo.join(format!("g/lib/{version}/lib-{version}-tests.jar")),
+                "",
+            );
+        }
+        install_version(
+            &repo,
+            "chain",
+            "1.0",
+            r#"<dependencies><dependency><groupId>g</groupId><artifactId>other</artifactId><version>[1.0,1.1]</version></dependency><dependency><groupId>g</groupId><artifactId>leaf</artifactId><version>1.0</version></dependency></dependencies>"#,
+        );
+        install_version(
+            &repo,
+            "chain",
+            "1.1",
+            r#"<dependencies><dependency><groupId>g</groupId><artifactId>leaf</artifactId><version>1.1</version></dependency></dependencies>"#,
+        );
+        install_version(
+            &repo,
+            "chain",
+            "1.2",
+            r#"<dependencies><dependency><groupId>g</groupId><artifactId>leaf</artifactId><version>1.2</version></dependency></dependencies>"#,
+        );
+        install_version(
+            &repo,
+            "chain",
+            "1.3",
+            r#"<dependencies><dependency><groupId>g</groupId><artifactId>other</artifactId><version>[1.2,2.0)</version></dependency><dependency><groupId>g</groupId><artifactId>leaf</artifactId><version>1.3</version></dependency></dependencies>"#,
+        );
+        install_version(
+            &repo,
+            "chain",
+            "2.0",
+            r#"<dependencies><dependency><groupId>g</groupId><artifactId>leaf</artifactId><version>2.0</version></dependency></dependencies>"#,
+        );
+        install_version(
+            &repo,
+            "chain_range",
+            "1",
+            r#"<dependencies><dependency><groupId>g</groupId><artifactId>chain</artifactId><version>[1.1,2.0)</version></dependency></dependencies>"#,
+        );
+        install_version(
+            &repo,
+            "choice",
+            "1",
+            r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version></dependency></dependencies>"#,
+        );
+        install_version(
+            &repo,
+            "choice",
+            "2",
+            r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>[1.1,2.0)</version></dependency></dependencies>"#,
+        );
+        install_version(
+            &repo,
+            "choice_wrapper",
+            "1",
+            r#"<dependencies><dependency><groupId>g</groupId><artifactId>choice</artifactId><version>2</version></dependency></dependencies>"#,
+        );
+        install_version(&repo, "marker", "1", r#""#);
+        install_version(
+            &repo,
+            "range_child_runtime",
+            "1",
+            r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>[1.1,2.0)</version><scope>runtime</scope></dependency></dependencies>"#,
+        );
+        install_version(
+            &repo,
+            "range_child_test",
+            "1",
+            r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>[1.1,2.0)</version><scope>test</scope></dependency></dependencies>"#,
+        );
+        install_version(
+            &repo,
+            "range_disjoint",
+            "1",
+            r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>[1.0,1.1]</version></dependency></dependencies>"#,
+        );
+        install_version(
+            &repo,
+            "range_exact",
+            "1",
+            r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>[1.2]</version></dependency></dependencies>"#,
+        );
+        install_version(
+            &repo,
+            "range_excluded_leaf",
+            "1",
+            r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>[1.1,2.0)</version><exclusions><exclusion><groupId>g</groupId><artifactId>leaf</artifactId></exclusion></exclusions></dependency></dependencies>"#,
+        );
+        install_version(
+            &repo,
+            "range_hi",
+            "1",
+            r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>[1.1,2.0)</version></dependency></dependencies>"#,
+        );
+        install_version(
+            &repo,
+            "range_low",
+            "1",
+            r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>[1.0,1.2]</version></dependency></dependencies>"#,
+        );
+        install_version(
+            &repo,
+            "range_mid",
+            "1",
+            r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>[1.1,1.3]</version></dependency></dependencies>"#,
+        );
+        install_version(
+            &repo,
+            "range_optional",
+            "1",
+            r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>[1.1,2.0)</version><optional>true</optional></dependency></dependencies>"#,
+        );
+        install_version(
+            &repo,
+            "range_soft",
+            "1",
+            r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.1</version></dependency></dependencies>"#,
+        );
+        install_version(
+            &repo,
+            "range_top",
+            "1",
+            r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>[1.2,2.0)</version></dependency></dependencies>"#,
+        );
+        install_version(
+            &repo,
+            "range_union",
+            "1",
+            r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>[1.0,1.2],[2.0,2.0]</version></dependency></dependencies>"#,
+        );
+        install_version(
+            &repo,
+            "test_range",
+            "1",
+            r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>[1.1,2.0)</version><classifier>tests</classifier></dependency></dependencies>"#,
+        );
+        type OracleCase = (&'static str, &'static str, &'static [(&'static str, Scope)]);
+        let cases: &[OracleCase] = &[
+            (
+                "direct_soft_range",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version></dependency><dependency><groupId>g</groupId><artifactId>range_hi</artifactId><version>1</version></dependency></dependencies>"#,
+                &[
+                    ("g/range_hi/1/range_hi-1.jar", Scope::Compile),
+                    ("g/lib/1.3/lib-1.3.jar", Scope::Compile),
+                    ("g/leaf/1.3/leaf-1.3.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "direct_soft_range_reverse",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>range_hi</artifactId><version>1</version></dependency><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version></dependency></dependencies>"#,
+                &[
+                    ("g/range_hi/1/range_hi-1.jar", Scope::Compile),
+                    ("g/lib/1.3/lib-1.3.jar", Scope::Compile),
+                    ("g/leaf/1.3/leaf-1.3.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "direct_soft_satisfies",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.2</version></dependency><dependency><groupId>g</groupId><artifactId>range_hi</artifactId><version>1</version></dependency></dependencies>"#,
+                &[
+                    ("g/lib/1.2/lib-1.2.jar", Scope::Compile),
+                    ("g/leaf/1.2/leaf-1.2.jar", Scope::Compile),
+                    ("g/range_hi/1/range_hi-1.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "direct_soft_satisfies_reverse",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>range_hi</artifactId><version>1</version></dependency><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.2</version></dependency></dependencies>"#,
+                &[
+                    ("g/range_hi/1/range_hi-1.jar", Scope::Compile),
+                    ("g/lib/1.2/lib-1.2.jar", Scope::Compile),
+                    ("g/leaf/1.2/leaf-1.2.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "intersect_low_high",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>range_low</artifactId><version>1</version></dependency><dependency><groupId>g</groupId><artifactId>range_hi</artifactId><version>1</version></dependency></dependencies>"#,
+                &[
+                    ("g/range_low/1/range_low-1.jar", Scope::Compile),
+                    ("g/lib/1.2/lib-1.2.jar", Scope::Compile),
+                    ("g/leaf/1.2/leaf-1.2.jar", Scope::Compile),
+                    ("g/range_hi/1/range_hi-1.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "intersect_high_low",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>range_hi</artifactId><version>1</version></dependency><dependency><groupId>g</groupId><artifactId>range_low</artifactId><version>1</version></dependency></dependencies>"#,
+                &[
+                    ("g/range_hi/1/range_hi-1.jar", Scope::Compile),
+                    ("g/lib/1.2/lib-1.2.jar", Scope::Compile),
+                    ("g/leaf/1.2/leaf-1.2.jar", Scope::Compile),
+                    ("g/range_low/1/range_low-1.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "union_intersection_nonmax",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>range_union</artifactId><version>1</version></dependency><dependency><groupId>g</groupId><artifactId>range_mid</artifactId><version>1</version></dependency></dependencies>"#,
+                &[
+                    ("g/range_union/1/range_union-1.jar", Scope::Compile),
+                    ("g/lib/1.2/lib-1.2.jar", Scope::Compile),
+                    ("g/leaf/1.2/leaf-1.2.jar", Scope::Compile),
+                    ("g/range_mid/1/range_mid-1.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "union_intersection_nonmax_reverse",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>range_mid</artifactId><version>1</version></dependency><dependency><groupId>g</groupId><artifactId>range_union</artifactId><version>1</version></dependency></dependencies>"#,
+                &[
+                    ("g/range_mid/1/range_mid-1.jar", Scope::Compile),
+                    ("g/lib/1.2/lib-1.2.jar", Scope::Compile),
+                    ("g/leaf/1.2/leaf-1.2.jar", Scope::Compile),
+                    ("g/range_union/1/range_union-1.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "exact_range_constraint",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version></dependency><dependency><groupId>g</groupId><artifactId>range_exact</artifactId><version>1</version></dependency></dependencies>"#,
+                &[
+                    ("g/range_exact/1/range_exact-1.jar", Scope::Compile),
+                    ("g/lib/1.2/lib-1.2.jar", Scope::Compile),
+                    ("g/leaf/1.2/leaf-1.2.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "managed_soft_overrides_transitive_range",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version></dependency><dependency><groupId>g</groupId><artifactId>range_hi</artifactId><version>1</version></dependency></dependencies><dependencyManagement><dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version></dependency></dependencies></dependencyManagement>"#,
+                &[
+                    ("g/lib/1.0/lib-1.0.jar", Scope::Compile),
+                    ("g/leaf/1.0/leaf-1.0.jar", Scope::Compile),
+                    ("g/range_hi/1/range_hi-1.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "managed_hard_applies_transitive",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version></dependency><dependency><groupId>g</groupId><artifactId>range_soft</artifactId><version>1</version></dependency></dependencies><dependencyManagement><dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>[1.1,2.0)</version></dependency></dependencies></dependencyManagement>"#,
+                &[
+                    ("g/range_soft/1/range_soft-1.jar", Scope::Compile),
+                    ("g/lib/1.3/lib-1.3.jar", Scope::Compile),
+                    ("g/leaf/1.3/leaf-1.3.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "exclude_hard_constraint",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version></dependency><dependency><groupId>g</groupId><artifactId>range_hi</artifactId><version>1</version><exclusions><exclusion><groupId>g</groupId><artifactId>lib</artifactId></exclusion></exclusions></dependency></dependencies>"#,
+                &[
+                    ("g/lib/1.0/lib-1.0.jar", Scope::Compile),
+                    ("g/leaf/1.0/leaf-1.0.jar", Scope::Compile),
+                    ("g/range_hi/1/range_hi-1.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "exclude_leaf_on_nearest",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version><exclusions><exclusion><groupId>g</groupId><artifactId>leaf</artifactId></exclusion></exclusions></dependency><dependency><groupId>g</groupId><artifactId>range_hi</artifactId><version>1</version></dependency></dependencies>"#,
+                &[
+                    ("g/range_hi/1/range_hi-1.jar", Scope::Compile),
+                    ("g/lib/1.3/lib-1.3.jar", Scope::Compile),
+                    ("g/leaf/1.3/leaf-1.3.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "exclude_leaf_on_range_winner",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version></dependency><dependency><groupId>g</groupId><artifactId>range_excluded_leaf</artifactId><version>1</version></dependency></dependencies>"#,
+                &[
+                    (
+                        "g/range_excluded_leaf/1/range_excluded_leaf-1.jar",
+                        Scope::Compile,
+                    ),
+                    ("g/lib/1.3/lib-1.3.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "direct_runtime_transitive_compile",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version><scope>runtime</scope></dependency><dependency><groupId>g</groupId><artifactId>range_hi</artifactId><version>1</version></dependency></dependencies>"#,
+                &[
+                    ("g/range_hi/1/range_hi-1.jar", Scope::Compile),
+                    ("g/lib/1.3/lib-1.3.jar", Scope::Runtime),
+                    ("g/leaf/1.3/leaf-1.3.jar", Scope::Runtime),
+                ],
+            ),
+            (
+                "direct_compile_transitive_runtime",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version></dependency><dependency><groupId>g</groupId><artifactId>range_child_runtime</artifactId><version>1</version></dependency></dependencies>"#,
+                &[
+                    (
+                        "g/range_child_runtime/1/range_child_runtime-1.jar",
+                        Scope::Compile,
+                    ),
+                    ("g/lib/1.3/lib-1.3.jar", Scope::Compile),
+                    ("g/leaf/1.3/leaf-1.3.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "direct_compile_transitive_test",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version></dependency><dependency><groupId>g</groupId><artifactId>range_child_test</artifactId><version>1</version></dependency></dependencies>"#,
+                &[
+                    ("g/lib/1.0/lib-1.0.jar", Scope::Compile),
+                    ("g/leaf/1.0/leaf-1.0.jar", Scope::Compile),
+                    (
+                        "g/range_child_test/1/range_child_test-1.jar",
+                        Scope::Compile,
+                    ),
+                ],
+            ),
+            (
+                "direct_compile_test_parent",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version></dependency><dependency><groupId>g</groupId><artifactId>range_hi</artifactId><version>1</version><scope>test</scope></dependency></dependencies>"#,
+                &[
+                    ("g/range_hi/1/range_hi-1.jar", Scope::Test),
+                    ("g/lib/1.3/lib-1.3.jar", Scope::Compile),
+                    ("g/leaf/1.3/leaf-1.3.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "direct_compile_optional",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version></dependency><dependency><groupId>g</groupId><artifactId>range_optional</artifactId><version>1</version></dependency></dependencies>"#,
+                &[
+                    ("g/lib/1.0/lib-1.0.jar", Scope::Compile),
+                    ("g/leaf/1.0/leaf-1.0.jar", Scope::Compile),
+                    ("g/range_optional/1/range_optional-1.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "classifier_distinct",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version></dependency><dependency><groupId>g</groupId><artifactId>test_range</artifactId><version>1</version></dependency></dependencies>"#,
+                &[
+                    ("g/lib/1.0/lib-1.0.jar", Scope::Compile),
+                    ("g/leaf/1.0/leaf-1.0.jar", Scope::Compile),
+                    ("g/test_range/1/test_range-1.jar", Scope::Compile),
+                    ("g/lib/1.3/lib-1.3-tests.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "classifier_same",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version><type>test-jar</type></dependency><dependency><groupId>g</groupId><artifactId>test_range</artifactId><version>1</version></dependency></dependencies>"#,
+                &[
+                    ("g/test_range/1/test_range-1.jar", Scope::Compile),
+                    ("g/lib/1.3/lib-1.3-tests.jar", Scope::Compile),
+                    ("g/leaf/1.3/leaf-1.3.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "loser_parent_range",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>choice</artifactId><version>1</version></dependency><dependency><groupId>g</groupId><artifactId>choice_wrapper</artifactId><version>1</version></dependency></dependencies>"#,
+                &[
+                    ("g/choice/1/choice-1.jar", Scope::Compile),
+                    ("g/lib/1.0/lib-1.0.jar", Scope::Compile),
+                    ("g/leaf/1.0/leaf-1.0.jar", Scope::Compile),
+                    ("g/choice_wrapper/1/choice_wrapper-1.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "loser_parent_range_reverse",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>choice_wrapper</artifactId><version>1</version></dependency><dependency><groupId>g</groupId><artifactId>choice</artifactId><version>1</version></dependency></dependencies>"#,
+                &[
+                    ("g/choice_wrapper/1/choice_wrapper-1.jar", Scope::Compile),
+                    ("g/choice/1/choice-1.jar", Scope::Compile),
+                    ("g/lib/1.0/lib-1.0.jar", Scope::Compile),
+                    ("g/leaf/1.0/leaf-1.0.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "stale_transitive_hard_constraints",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>chain</artifactId><version>1.0</version></dependency><dependency><groupId>g</groupId><artifactId>chain_range</artifactId><version>1</version></dependency><dependency><groupId>g</groupId><artifactId>other</artifactId><version>1.0</version></dependency></dependencies>"#,
+                &[
+                    ("g/chain_range/1/chain_range-1.jar", Scope::Compile),
+                    ("g/chain/1.3/chain-1.3.jar", Scope::Compile),
+                    ("g/other/1.3/other-1.3.jar", Scope::Compile),
+                    ("g/leaf/1.3/leaf-1.3.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "stale_transitive_hard_constraints_reverse",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>chain_range</artifactId><version>1</version></dependency><dependency><groupId>g</groupId><artifactId>chain</artifactId><version>1.0</version></dependency><dependency><groupId>g</groupId><artifactId>other</artifactId><version>1.0</version></dependency></dependencies>"#,
+                &[
+                    ("g/chain_range/1/chain_range-1.jar", Scope::Compile),
+                    ("g/chain/1.3/chain-1.3.jar", Scope::Compile),
+                    ("g/other/1.3/other-1.3.jar", Scope::Compile),
+                    ("g/leaf/1.3/leaf-1.3.jar", Scope::Compile),
+                ],
+            ),
+            (
+                "ordering_with_marker",
+                r#"<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version></dependency><dependency><groupId>g</groupId><artifactId>marker</artifactId><version>1</version></dependency><dependency><groupId>g</groupId><artifactId>range_hi</artifactId><version>1</version></dependency></dependencies>"#,
+                &[
+                    ("g/marker/1/marker-1.jar", Scope::Compile),
+                    ("g/range_hi/1/range_hi-1.jar", Scope::Compile),
+                    ("g/lib/1.3/lib-1.3.jar", Scope::Compile),
+                    ("g/leaf/1.3/leaf-1.3.jar", Scope::Compile),
+                ],
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (name, body, expected) in cases {
+            let root = dir.join(name).join("pom.xml");
+            write(&root, &format!("<project><groupId>g</groupId><artifactId>{name}</artifactId><version>1</version>{body}</project>"));
+            let mut resolver = resolver(repo.clone());
+            let effective = resolver.effective(&root, 0).unwrap();
+            let resolved = if use_graph {
+                match range_graph::collect_and_select(&resolver, &effective) {
+                    Ok(plan) => plan.dependencies,
+                    Err(error) => {
+                        wrong.push(format!("{name}: collector {error:?}"));
+                        continue;
+                    }
+                }
+            } else {
+                resolver.resolve_dependencies(&effective)
+            };
+            let actual: Vec<_> = resolved
+                .into_iter()
+                .filter_map(|dep| match dep {
+                    ResolvedDep::Library { jar, scope, .. } => Some((
+                        jar.strip_prefix(&repo)
+                            .unwrap()
+                            .to_string_lossy()
+                            .replace('\\', "/"),
+                        scope,
+                    )),
+                    _ => None,
+                })
+                .collect();
+            let actual: Vec<_> = actual
+                .iter()
+                .map(|(path, scope)| (path.as_str(), *scope))
+                .collect();
+            if actual != *expected || !resolver.missing.is_empty() {
+                wrong.push(format!(
+                    "{name}: {actual:?}, expected {expected:?}, missing {:?}",
+                    resolver.missing
+                ));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The actual reactor range winner is the module's classes, not the
+    /// conflicting direct dependency's installed jar or its transitive leaf.
+    #[test]
+    fn hard_range_can_select_a_reactor_module_over_a_nearer_repository_version() {
+        hard_range_reactor_matrix(false);
+    }
+
+    #[test]
+    fn hard_range_collector_can_select_reactor_module() {
+        hard_range_reactor_matrix(true);
+    }
+
+    fn hard_range_reactor_matrix(use_graph: bool) {
+        let dir = temp_dir(if use_graph {
+            "hard-range-collector-reactor"
+        } else {
+            "hard-range-reactor"
+        });
+        let repo = dir.join("repo");
+        for version in ["1.0", "1.2"] {
+            install_version(&repo, "leaf", version, "");
+            install_version(&repo, "lib", version, &format!("<dependencies><dependency><groupId>g</groupId><artifactId>leaf</artifactId><version>{version}</version></dependency></dependencies>"));
+        }
+        install_version(&repo, "range_exact", "1", &lib_dep("[1.2]"));
+        let lib = dir.join("lib/pom.xml");
+        write(&lib, "<project><groupId>g</groupId><artifactId>lib</artifactId><version>1.2</version><dependencies><dependency><groupId>g</groupId><artifactId>leaf</artifactId><version>1.2</version></dependency></dependencies></project>");
+        let app = dir.join("app/pom.xml");
+        write(&app, "<project><groupId>g</groupId><artifactId>app</artifactId><version>1</version><dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version></dependency><dependency><groupId>g</groupId><artifactId>range_exact</artifactId><version>1</version></dependency></dependencies></project>");
+        let mut resolver = resolver(repo);
+        resolver.index_reactor(&[lib.clone(), app.clone()]);
+        let effective = resolver.effective(&app, 0).unwrap();
+        let resolved = if use_graph {
+            range_graph::collect_and_select(&resolver, &effective)
+                .unwrap()
+                .dependencies
+        } else {
+            resolver.resolve_dependencies(&effective)
+        };
+        let actual: Vec<_> = resolved
+            .into_iter()
+            .map(|dep| match dep {
+                ResolvedDep::Library { name, .. } => name,
+                ResolvedDep::Module { pom, .. } if pom == lib => "reactor-lib:1.2".into(),
+                _ => "unexpected".into(),
+            })
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(actual, ["g:range_exact:1", "reactor-lib:1.2", "g:leaf:1.2"]);
+    }
+
+    #[test]
+    fn hard_range_collector_reports_disjoint_constraints_without_import_side_effects() {
+        let dir = temp_dir("hard-range-collector-disjoint");
+        let repo = dir.join("repo");
+        for version in ["1.0", "1.1", "1.2"] {
+            install_version(&repo, "lib", version, "");
+        }
+        install_version(&repo, "range", "1", &lib_dep("[1.1,2.0)"));
+        let root = dir.join("app/pom.xml");
+        write(&root, &pom("g", "app", "<dependency><groupId>g</groupId><artifactId>lib</artifactId><version>[1.0]</version></dependency><dependency><groupId>g</groupId><artifactId>range</artifactId><version>1</version></dependency>"));
+        let mut resolver = resolver(repo);
+        let effective = resolver.effective(&root, 0).unwrap();
+        assert!(matches!(
+            range_graph::collect_and_select(&resolver, &effective),
+            Err(range_graph::GraphError::Selection(
+                range_graph::SelectError::Conflict { .. }
+            ))
+        ));
+        assert!(resolver.missing.is_empty());
+        assert!(resolver.repository_modules.is_empty());
+        let result = resolver.resolve_dependencies(&effective);
+        assert!(
+            !result.is_empty(),
+            "retain a best-effort classpath for editing"
+        );
+        assert!(
+            resolver.missing.is_empty(),
+            "do not fabricate a missing artifact for a range conflict"
+        );
+        assert_eq!(resolver.messages.len(), 1, "{:?}", resolver.messages);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hard_range_collector_declines_incomplete_candidates_without_import_side_effects() {
+        let dir = temp_dir("hard-range-collector-incomplete");
+        let repo = dir.join("repo");
+        install_version(&repo, "lib", "1.0", "");
+        install_version(&repo, "lib", "1.1", "");
+        std::fs::remove_file(repo.join("g/lib/1.1/lib-1.1.jar")).unwrap();
+        let root = dir.join("app/pom.xml");
+        write(&root, &format!("<project><groupId>g</groupId><artifactId>app</artifactId><version>1</version>{}</project>", lib_dep("[1.0,2.0)")));
+        let mut resolver = resolver(repo);
+        let effective = resolver.effective(&root, 0).unwrap();
+        assert!(matches!(
+            range_graph::collect_and_select(&resolver, &effective),
+            Err(range_graph::GraphError::Incomplete)
+        ));
+        assert!(resolver.missing.is_empty());
+        assert!(resolver.repository_modules.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hard_range_mediation_commits_only_selected_repository_facts() {
+        let dir = temp_dir("hard-range-selected-facts");
+        let repo = dir.join("repo");
+        install_version(&repo, "old_child", "1", "");
+        install_version(&repo, "new_child", "1", "");
+        install_version(
+            &repo,
+            "lib",
+            "1.0",
+            &format!("<dependencies>{}</dependencies>", dep("old_child", "")),
+        );
+        install_version(
+            &repo,
+            "lib",
+            "1.1",
+            &format!("<dependencies>{}</dependencies>", dep("new_child", "")),
+        );
+        install_version(&repo, "range", "1", &lib_dep("[1.1,2.0)"));
+        let (libs, resolver) = resolve_root(&dir, repo, "<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version></dependency><dependency><groupId>g</groupId><artifactId>range</artifactId><version>1</version></dependency></dependencies>");
+        assert_eq!(libs, ["g:range:1", "g:lib:1.1", "g:new_child:1"]);
+        let mut facts: Vec<_> = resolver
+            .repository_modules
+            .iter()
+            .map(|coord| coord.artifact.as_str())
+            .collect();
+        facts.sort_unstable();
+        assert_eq!(facts, ["lib", "new_child", "range"]);
+        assert!(resolver.missing.is_empty());
+        assert!(resolver.messages.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incomplete_hard_range_conflict_preserves_warned_best_effort_graph() {
+        let dir = temp_dir("hard-range-incomplete-fallback");
+        let repo = dir.join("repo");
+        for version in ["1.0", "1.1", "1.2"] {
+            install_version(&repo, "lib", version, "");
+        }
+        // Existing local import can use 1.1, but Maven might select the 1.2
+        // descriptor. Do not claim a complete graph without its jar.
+        std::fs::remove_file(repo.join("g/lib/1.2/lib-1.2.jar")).unwrap();
+        install_version(&repo, "range", "1", &lib_dep("[1.1,2.0)"));
+        let (libs, resolver) = resolve_root(&dir, repo, "<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version></dependency><dependency><groupId>g</groupId><artifactId>range</artifactId><version>1</version></dependency></dependencies>");
+        assert_eq!(libs, ["g:lib:1.0", "g:range:1"]);
+        assert!(resolver.missing.is_empty());
+        assert_eq!(resolver.messages.len(), 1, "{:?}", resolver.messages);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
