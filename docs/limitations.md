@@ -268,8 +268,11 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   Lexical unqualified superclass field reads are supported for accessible class fields. Simple
   qualified `super` field reads in watches and hover also support a proven named enclosing
   instance chain, without invoking methods. Uncertain, local / anonymous or static-enclosing
-  instance chains, qualified reads in code fragments, private superclass fields and interface
-  field lookup through `super` remain unsupported. Simple assignments to unqualified accessible non-generic superclass fields are
+  instance chains, qualified reads in code fragments, and private superclass fields remain
+  unsupported. Inherited interface fields through `super` are readable only when the
+  declaration is unique, public static final and its interface is already initialized;
+  ambiguous declarations and competing ancestor-class fields remain unsupported, and
+  inspection never initializes an interface. Simple assignments to unqualified accessible non-generic superclass fields are
   supported in logpoint expressions; qualified, generic, compound and increment/decrement writes
   remain unsupported. Code fragments support partially sized arrays but assign only to their own
   declared variables (not array elements or fields).

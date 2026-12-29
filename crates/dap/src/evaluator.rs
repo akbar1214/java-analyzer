@@ -944,8 +944,10 @@ impl Session {
     }
 
     /// Resolve a super field strictly in the lexical
-    /// superclass chain. Interface candidates require a full Java member
-    /// lookup and can conflict with inherited class members; do not guess.
+    /// superclass chain and inherited interfaces. A nearer class declaration
+    /// hides interface fields; a more distant class declaration competing
+    /// with an interface candidate is uncertain. Only a unique, already
+    /// initialized interface field may be read without executing target code.
     /// Return the same lexical place for reads and explicit logpoint writes.
     fn super_field_place(
         &mut self,
@@ -970,11 +972,22 @@ impl Session {
             "The current class has no superclass"
         ))?;
         let chain = vm.class_chain(superclass)?;
+        let unsupported_interface = || {
+            trs!(
+                "不支持解析 super 的接口字段",
+                "Super field lookup with an interface candidate is not supported"
+            )
+        };
         let mut interfaces_seen = HashSet::new();
+        let mut interface_field: Option<(u64, FieldInfo)> = None;
         for (i, &class) in chain.iter().enumerate() {
             let fields = vm.fields(class)?;
             let mut matches = fields.iter().filter(|field| field.name == name);
             if let Some(field) = matches.next() {
+                // An interface inherited by a nearer superclass can compete
+                // with this more distant class declaration. Keep rejecting
+                // such cases instead of guessing a winner.
+                anyhow::ensure!(interface_field.is_none(), unsupported_interface());
                 anyhow::ensure!(
                     matches.next().is_none() && !field.is_synthetic(),
                     trs!("super 字段不明确", "Ambiguous super field")
@@ -1013,22 +1026,45 @@ impl Session {
                     object: this,
                 });
             }
-            // Before continuing to a more distant class, prove that no
-            // nearer interface can contribute a competing field.
+            // A declaration in an interface hides same-named declarations
+            // inherited by that interface. Deduplicate by loaded identity so
+            // a diamond reaching the same actual declaration is still unique.
+            // Distinct candidates across paths remain conservatively ambiguous.
             let mut interfaces = vm.interfaces(class)?.as_ref().clone();
             while let Some(interface) = interfaces.pop() {
                 if !interfaces_seen.insert(interface) {
                     continue;
                 }
-                anyhow::ensure!(
-                    !vm.fields(interface)?.iter().any(|field| field.name == name),
-                    trs!(
-                        "不支持解析 super 的接口字段",
-                        "Super field lookup with an interface candidate is not supported"
-                    )
-                );
-                interfaces.extend(vm.interfaces(interface)?.iter().copied());
+                let fields = vm.fields(interface)?;
+                let mut matches = fields.iter().filter(|field| field.name == name);
+                if let Some(field) = matches.next() {
+                    anyhow::ensure!(
+                        matches.next().is_none()
+                            && field.is_public()
+                            && field.is_static()
+                            && field.is_final()
+                            && !field.is_synthetic()
+                            && interface_field.is_none(),
+                        unsupported_interface()
+                    );
+                    interface_field = Some((interface, field.clone()));
+                } else {
+                    interfaces.extend(vm.interfaces(interface)?.iter().copied());
+                }
             }
+        }
+        if let Some((declaring, field)) = interface_field {
+            // Reading an uninitialized interface through JDWP may return a
+            // default value rather than its Java value. Do not initialize it
+            // just for inspection, even in a watch or logpoint.
+            anyhow::ensure!(vm.is_initialized(declaring)?, unsupported_interface());
+            // The existing final-field assignment guard still rejects writes
+            // before evaluating their RHS.
+            return Ok(Place::Field {
+                declaring,
+                field,
+                object: this,
+            });
         }
         bail!(tr!(
             "父类没有字段 `{name}`",

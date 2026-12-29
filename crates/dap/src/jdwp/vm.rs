@@ -174,6 +174,10 @@ pub struct FieldInfo {
 }
 
 impl FieldInfo {
+    pub fn is_public(&self) -> bool {
+        self.modifiers & ACC_PUBLIC != 0
+    }
+
     pub fn is_private(&self) -> bool {
         self.modifiers & ACC_PRIVATE != 0
     }
