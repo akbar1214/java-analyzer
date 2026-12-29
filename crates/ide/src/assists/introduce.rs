@@ -641,7 +641,7 @@ pub(super) fn introduce_parameter(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     };
     edits.push((ctx.file_id, decl_edit));
 
-    for reference in find_references(db, &Definition::Method(method)) {
+    for reference in find_references(db, ctx.window, &Definition::Method(method)) {
         if file_local && reference.file_id != ctx.file_id {
             return;
         }

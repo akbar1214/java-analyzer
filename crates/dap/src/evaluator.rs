@@ -228,6 +228,12 @@ enum Target {
     Static,
     /// 实例方法：对象；`nonvirtual` 时不按运行时类型分派
     Object { id: u64, nonvirtual: bool },
+    /// A lexical direct-superinterface invocation; it cannot dispatch virtually.
+    InterfaceSuper {
+        id: u64,
+        interface: u64,
+        lexical: u64,
+    },
     /// A null receiver with a reliably resolved declared type. Keep it
     /// until argument evaluation and method selection have finished.
     NullObject { expression: String },
@@ -832,10 +838,104 @@ impl Session {
     }
 
     fn eval_field_access(&mut self, cx: &mut Cx, access: &ast::FieldAccess) -> anyhow::Result<Val> {
+        if let Some(ast::Expr::SuperExpr(receiver)) = access.receiver() {
+            // Super field reads are lexical, unlike ordinary debugger
+            // field access which may fall back to the runtime class.
+            anyhow::ensure!(
+                receiver.qualifier().is_none(),
+                trs!(
+                    "不支持限定的 super 字段访问",
+                    "Qualified super field access is not supported"
+                )
+            );
+            let name = access.name_ref().context(incomplete())?.text();
+            return self.read_super_field(cx, &name);
+        }
         match self.field_access(cx, access, false)? {
             Access::Place(place) => self.read_place(cx, &place),
             Access::Val(val) => Ok(val),
         }
+    }
+
+    /// Resolve an unqualified super field strictly in the lexical
+    /// superclass chain. Interface candidates require a full Java member
+    /// lookup and can conflict with inherited class members; do not guess.
+    /// Keep this on the read path rather than enabling super-field writes.
+    fn read_super_field(&self, cx: &Cx, name: &str) -> anyhow::Result<Val> {
+        let vm = &cx.vm;
+        let this = vm
+            .this_object(cx.frame.thread, cx.frame.frame)?
+            .object_id()
+            .context(trs!(
+                "静态方法里没有 super",
+                "There is no super in a static method"
+            ))?;
+        let lexical = cx.frame.location.class;
+        let superclass = vm.superclass(lexical)?.context(trs!(
+            "当前类没有父类",
+            "The current class has no superclass"
+        ))?;
+        let chain = vm.class_chain(superclass)?;
+        let mut interfaces_seen = HashSet::new();
+        for (i, &class) in chain.iter().enumerate() {
+            let fields = vm.fields(class)?;
+            let mut matches = fields.iter().filter(|field| field.name == name);
+            if let Some(field) = matches.next() {
+                anyhow::ensure!(
+                    matches.next().is_none() && !field.is_synthetic(),
+                    trs!("super 字段不明确", "Ambiguous super field")
+                );
+                anyhow::ensure!(
+                    !field.is_private(),
+                    trs!(
+                        "不支持访问 private super 字段",
+                        "Private super field access is not supported"
+                    )
+                );
+                if field.is_package_private() {
+                    // Do not walk a package-private candidate through a
+                    // class outside its runtime package. Same binary
+                    // package names in different loaders are not enough.
+                    let lexical_signature = vm.class_signature(lexical)?;
+                    let lexical_package = lexical_signature.rsplit_once('/').map(|(pkg, _)| pkg);
+                    let lexical_loader = vm.class_loader(lexical)?;
+                    for &ancestor in &chain[..=i] {
+                        let signature = vm.class_signature(ancestor)?;
+                        anyhow::ensure!(
+                            signature.rsplit_once('/').map(|(pkg, _)| pkg) == lexical_package
+                                && vm.class_loader(ancestor)? == lexical_loader,
+                            trs!(
+                                "super 字段不在同一包中",
+                                "Package-private super field is not accessible"
+                            )
+                        );
+                    }
+                }
+                // The instance already exists. Reading the field through
+                // JDWP needs no method call or extra class initialization.
+                return field_value(vm, class, field.clone(), this);
+            }
+            // Before continuing to a more distant class, prove that no
+            // nearer interface can contribute a competing field.
+            let mut interfaces = vm.interfaces(class)?.as_ref().clone();
+            while let Some(interface) = interfaces.pop() {
+                if !interfaces_seen.insert(interface) {
+                    continue;
+                }
+                anyhow::ensure!(
+                    !vm.fields(interface)?.iter().any(|field| field.name == name),
+                    trs!(
+                        "不支持解析 super 的接口字段",
+                        "Super field lookup with an interface candidate is not supported"
+                    )
+                );
+                interfaces.extend(vm.interfaces(interface)?.iter().copied());
+            }
+        }
+        bail!(tr!(
+            "父类没有字段 `{name}`",
+            "Superclass has no field `{name}`"
+        ))
     }
 
     fn field_access(
@@ -1459,6 +1559,15 @@ impl Session {
         cx: &mut Cx,
         name: &str,
     ) -> anyhow::Result<Option<(u64, String)>> {
+        self.resolve_simple_type_in_scope(cx, name, true)
+    }
+
+    fn resolve_simple_type_in_scope(
+        &mut self,
+        cx: &mut Cx,
+        name: &str,
+        global_fallback: bool,
+    ) -> anyhow::Result<Option<(u64, String)>> {
         let vm = cx.vm.clone();
         let current = vm.class_name(cx.frame.location.class)?;
         let (package, binary) = match current.rfind('.') {
@@ -1510,7 +1619,7 @@ impl Session {
             }
         }
         // 最后在所有已加载的类里按简单名找（要列出全部类，只对像类名的名字做）
-        if !name.starts_with(char::is_uppercase) {
+        if !global_fallback || !name.starts_with(char::is_uppercase) {
             return Ok(None);
         }
         let suffixes = [format!("/{name};"), format!("${name};")];
@@ -1775,6 +1884,129 @@ impl Session {
         }
     }
 
+    /// Resolve the type-name syntax without executing its expression or
+    /// loading a class. A direct superinterface is necessarily already loaded.
+    fn resolve_superinterface(
+        &mut self,
+        cx: &mut Cx,
+        qualifier: &ast::Expr,
+    ) -> anyhow::Result<u64> {
+        fn name_path(expr: &ast::Expr, out: &mut Vec<String>) -> Option<()> {
+            match expr {
+                ast::Expr::NameExpr(name) => out.push(name.name_ref()?.text().to_string()),
+                ast::Expr::FieldAccess(field) => {
+                    name_path(&field.receiver()?, out)?;
+                    out.push(field.name_ref()?.text().to_string());
+                }
+                _ => return None,
+            }
+            Some(())
+        }
+        let unsupported = || {
+            trs!(
+                "只支持直接父接口的限定 super 调用",
+                "Qualified super calls require a direct superinterface"
+            )
+        };
+        let mut segments = Vec::new();
+        name_path(qualifier, &mut segments).with_context(unsupported)?;
+        let (first, rest) = segments.split_first().context(incomplete())?;
+        let vm = cx.vm.clone();
+        let lexical = cx.frame.location.class;
+        let previous = std::mem::replace(&mut cx.allow_invoke, false);
+        let resolved = self.resolve_simple_type_in_scope(cx, first, false);
+        cx.allow_invoke = previous;
+        let resolved = match resolved? {
+            Some(found) if rest.is_empty() => Some(found),
+            Some((_, signature)) => self.loaded_class_by_name(
+                &vm,
+                &format!("{}${}", signature_to_type_name(&signature), rest.join("$")),
+            )?,
+            None if !rest.is_empty() => self.loaded_class_by_name(&vm, &segments.join("."))?,
+            None => None,
+        };
+        let (interface, _) = resolved.context(unsupported())?;
+        let interfaces = vm.interfaces(lexical)?;
+        anyhow::ensure!(
+            interfaces.contains(&interface) && vm.is_interface(interface)?,
+            unsupported()
+        );
+        // A redundant superinterface qualifier cannot bypass a more specific
+        // direct supertype (JLS 15.12.1).
+        for other in interfaces
+            .iter()
+            .copied()
+            .filter(|id| *id != interface)
+            .chain(vm.superclass(lexical)?)
+        {
+            anyhow::ensure!(
+                !has_supertype_id(&vm, other, interface)?,
+                trs!(
+                    "限定父接口不是最具体的直接父类型",
+                    "The qualified superinterface is redundant"
+                )
+            );
+        }
+        Ok(interface)
+    }
+
+    /// Keep maximally specific public instance declarations, including abstract
+    /// declarations so a more applicable abstract method cannot be silently
+    /// replaced by another overload. Direct static/private declarations also
+    /// participate in selection conservatively, but cannot be invoked: dropping
+    /// them too early could select a broader default instead.
+    fn interface_super_methods(
+        &self,
+        vm: &Vm,
+        interface: u64,
+        name: &str,
+    ) -> anyhow::Result<Vec<(u64, MethodInfo)>> {
+        let types = supertype_ids(vm, interface)?;
+        let mut all = Vec::new();
+        for ty in types {
+            if !vm.is_interface(ty)? {
+                continue;
+            }
+            all.extend(
+                vm.methods(ty)?
+                    .iter()
+                    .filter(|m| {
+                        m.name == name && (ty == interface || (m.is_public() && !m.is_static()))
+                    })
+                    .cloned()
+                    .map(|method| (ty, method)),
+            );
+        }
+        let same_params = |a: &MethodInfo, b: &MethodInfo| {
+            a.signature.split_once(')').map(|(params, _)| params)
+                == b.signature.split_once(')').map(|(params, _)| params)
+        };
+        let mut visible = Vec::new();
+        'candidate: for (ty, method) in &all {
+            for (other, alternative) in &all {
+                if ty != other
+                    && same_params(method, alternative)
+                    && has_supertype_id(vm, *other, *ty)?
+                {
+                    continue 'candidate;
+                }
+            }
+            visible.push((*ty, method.clone()));
+        }
+        for (i, (ty, method)) in visible.iter().enumerate() {
+            anyhow::ensure!(
+                !visible[i + 1..]
+                    .iter()
+                    .any(|(other, candidate)| ty != other && same_params(method, candidate)),
+                trs!(
+                    "继承的父接口方法不明确",
+                    "Inherited superinterface methods are ambiguous"
+                )
+            );
+        }
+        Ok(visible)
+    }
+
     fn eval_call(&mut self, cx: &mut Cx, call: &ast::MethodCall) -> anyhow::Result<Val> {
         let name = call.name_ref().context(incomplete())?.text().to_string();
         anyhow::ensure!(
@@ -1786,23 +2018,35 @@ impl Session {
         let mut explicit_receiver = false;
         let receiver = match call.receiver() {
             None => None,
-            Some(ast::Expr::SuperExpr(_)) => {
+            Some(ast::Expr::SuperExpr(super_expr)) => {
                 let this = vm.this_object(cx.frame.thread, cx.frame.frame)?;
                 let this = this.object_id().context(trs!(
                     "静态方法里没有 super",
                     "There is no `super` in a static method"
                 ))?;
-                let superclass = vm.superclass(cx.frame.location.class)?.context(trs!(
-                    "当前类没有父类",
-                    "The current class has no superclass"
-                ))?;
-                Some((
-                    Target::Object {
-                        id: this,
-                        nonvirtual: true,
-                    },
-                    superclass,
-                ))
+                if let Some(qualifier) = super_expr.qualifier() {
+                    let interface = self.resolve_superinterface(cx, &qualifier)?;
+                    Some((
+                        Target::InterfaceSuper {
+                            id: this,
+                            interface,
+                            lexical: cx.frame.location.class,
+                        },
+                        interface,
+                    ))
+                } else {
+                    let superclass = vm.superclass(cx.frame.location.class)?.context(trs!(
+                        "当前类没有父类",
+                        "The current class has no superclass"
+                    ))?;
+                    Some((
+                        Target::Object {
+                            id: this,
+                            nonvirtual: true,
+                        },
+                        superclass,
+                    ))
+                }
             }
             Some(expr) => {
                 let receiver = self.eval(cx, &expr)?;
@@ -1870,7 +2114,11 @@ impl Session {
 
         let (target, candidates) = match receiver {
             Some((target, class)) => {
-                let mut candidates = self.methods_named(&vm, class, &name)?;
+                let mut candidates = if matches!(target, Target::InterfaceSuper { .. }) {
+                    self.interface_super_methods(&vm, class, &name)?
+                } else {
+                    self.methods_named(&vm, class, &name)?
+                };
                 if matches!(target, Target::Static) {
                     candidates.retain(|(_, m)| m.is_static());
                 } else if (explicit_receiver || matches!(target, Target::NullObject { .. }))
@@ -2051,8 +2299,13 @@ impl Session {
             .filter(|m| m.name == "<init>")
             .map(|m| (class, m.clone()))
             .collect();
-        let (method, values) =
-            self.prepare_call(cx, &signature_to_type_name(&signature), &constructors, args)?;
+        let (method, values) = self.prepare_call(
+            cx,
+            &signature_to_type_name(&signature),
+            &constructors,
+            args,
+            false,
+        )?;
         let value = self.invoke(
             cx,
             Invoke::New {
@@ -2371,7 +2624,8 @@ impl Session {
         candidates: &[(u64, MethodInfo)],
         args: Vec<Argument>,
     ) -> anyhow::Result<Val> {
-        let (method, values) = self.prepare_call(cx, name, candidates, args)?;
+        let strict_overload = matches!(target, Target::InterfaceSuper { .. });
+        let (method, values) = self.prepare_call(cx, name, candidates, args, strict_overload)?;
         let declaring = candidates
             .iter()
             .find(|(_, m)| m.id == method.id && m.signature == method.signature)
@@ -2386,6 +2640,50 @@ impl Session {
             // converting the arguments, and only for an instance call.
             Target::NullObject { expression } if !method.is_static() => {
                 bail!(null_pointer(expression));
+            }
+            Target::InterfaceSuper {
+                id,
+                interface,
+                lexical,
+            } => {
+                anyhow::ensure!(
+                    method.is_public()
+                        && !method.is_static()
+                        && !method.is_abstract()
+                        && !method.is_bridge(),
+                    trs!(
+                        "父接口方法不是可调用的默认方法",
+                        "The superinterface method is not a callable default method"
+                    )
+                );
+                // An inherited default might be overridden in another direct
+                // supertype; do not bypass that declaration when uncertain.
+                if declaring != interface {
+                    let vm = &cx.vm;
+                    for other in vm
+                        .interfaces(lexical)?
+                        .iter()
+                        .copied()
+                        .filter(|id| *id != interface)
+                        .chain(vm.superclass(lexical)?)
+                    {
+                        anyhow::ensure!(
+                            !has_supertype_id(vm, other, declaring)?,
+                            trs!(
+                                "另一个直接父类型也继承了该方法",
+                                "Another direct supertype also inherits this method"
+                            )
+                        );
+                    }
+                }
+                Invoke::Instance {
+                    object: id,
+                    class: declaring,
+                    thread,
+                    method: method.id,
+                    args: values,
+                    nonvirtual: true,
+                }
             }
             Target::Object { id, nonvirtual } if !method.is_static() => Invoke::Instance {
                 object: id,
@@ -2426,6 +2724,7 @@ impl Session {
         name: &str,
         candidates: &[(u64, MethodInfo)],
         args: Vec<Argument>,
+        strict_overload: bool,
     ) -> anyhow::Result<(MethodInfo, Vec<Value>)> {
         let mut types = Vec::with_capacity(args.len());
         for arg in &args {
@@ -2447,6 +2746,15 @@ impl Session {
             }
             if applicable.is_empty() {
                 continue;
+            }
+            // Erased bridge signatures cannot reliably identify the source
+            // default for a qualified super call; do not fall back to another
+            // unrelated overload when the bridge itself is applicable.
+            if strict_overload && applicable.iter().any(|&i| parsed[i].0.is_bridge()) {
+                bail!(trs!(
+                    "父接口桥接方法不支持",
+                    "Superinterface bridge methods are not supported"
+                ));
             }
             // 有普通方法可选时不用编译器生成的桥接方法
             if applicable.iter().any(|&i| !parsed[i].0.is_bridge()) {
@@ -2478,13 +2786,19 @@ impl Session {
                 } else {
                     chosen = Some(i);
                 }
-                if phase != 3 {
+                if phase != 3 && !strict_overload {
                     break;
                 }
             }
             // Variable-arity candidates must have a unique most-specific
             // parameter list. Do not invoke an arbitrary overload of an
             // ambiguous call (e.g. f(int...) vs f(int, int...)).
+            if strict_overload && (chosen.is_none() || ambiguous) {
+                bail!(tr!(
+                    "父接口方法 `{name}` 的重载不明确",
+                    "Superinterface overload of `{name}` is ambiguous"
+                ));
+            }
             if phase == 3 && (chosen.is_none() || ambiguous) {
                 bail!(tr!(
                     "`{name}` 的变长参数重载不明确",
@@ -3192,6 +3506,27 @@ fn binary_name_variants(name: &str) -> Vec<String> {
         variants.push(current.clone());
     }
     variants
+}
+
+/// Loaded reference-type identities, rather than textual signatures, so
+/// different class loaders cannot turn a different interface into this one.
+fn supertype_ids(vm: &Vm, class: u64) -> anyhow::Result<Vec<u64>> {
+    let mut types = vm.class_chain(class)?;
+    let mut seen: HashSet<u64> = types.iter().copied().collect();
+    let mut index = 0;
+    while index < types.len() {
+        for &interface in vm.interfaces(types[index])?.iter() {
+            if seen.insert(interface) {
+                types.push(interface);
+            }
+        }
+        index += 1;
+    }
+    Ok(types)
+}
+
+fn has_supertype_id(vm: &Vm, class: u64, target: u64) -> anyhow::Result<bool> {
+    Ok(supertype_ids(vm, class)?.contains(&target))
 }
 
 /// 类型是否是 `target` 的子类型（`class` 和 `signature` 是同一个类型）。

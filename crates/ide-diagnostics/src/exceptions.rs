@@ -1445,6 +1445,60 @@ pub(crate) fn exception_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) 
     }
 }
 
+/// Classify a resolved prospective throws-clause type. Unknown or invalid
+/// exception types are not proof that a refactoring is safe.
+pub fn checked_exception_type(db: &dyn Db, file: SourceFile, ty: &Ty) -> Option<bool> {
+    let Ty::Class(class, _) = ty else {
+        return None;
+    };
+    let platform = hir::Platform::of_file(db, file);
+    let throwable = Ty::class(lookup_class(db, platform, "java/lang/Throwable")?);
+    if ty.contains_unknown()
+        || !hierarchy_is_resolved(db, *class)
+        || !is_subtype(db, platform, ty, &throwable)
+    {
+        return None;
+    }
+    Some(
+        !["java/lang/RuntimeException", "java/lang/Error"]
+            .into_iter()
+            .filter_map(|name| lookup_class(db, platform, name))
+            .any(|class| is_subtype(db, platform, ty, &Ty::class(class))),
+    )
+}
+
+/// Whether a hypothetical checked exception at this existing usage is already
+/// caught or declared. Method references use only their functional interface's
+/// throws; implicit super invocations use only the constructor's throws.
+pub fn hypothetical_exception_is_handled(
+    db: &dyn Db,
+    file: SourceFile,
+    site: &SyntaxNode,
+    thrown: &Ty,
+    implicit_super: bool,
+) -> Option<bool> {
+    let view = View::file(db, file);
+    let checker = Checker::new(&view)?;
+    if implicit_super {
+        return checker.declared_covers(site, thrown);
+    }
+    let id = view.sema.body_of(file, site)?;
+    let body = view.bodies.iter().find(|body| body.id == id)?;
+    let site = &body
+        .node
+        .descendants()
+        .find(|node| node.kind() == site.kind() && node.text_range() == site.text_range())?;
+    let result = body.result(&view);
+    if site.kind() == SyntaxKind::METHOD_REF {
+        return checker.lambda_throws(site, &result).map(|throws| {
+            throws
+                .iter()
+                .any(|declared| is_subtype(db, view.platform, thrown, declared))
+        });
+    }
+    checker.is_handled(site, &body.node, &result, thrown)
+}
+
 pub fn unhandled_exceptions(db: &dyn Db, file: SourceFile) -> Vec<UnhandledException> {
     let mut out = Vec::new();
     let view = View::file(db, file);

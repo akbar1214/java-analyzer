@@ -181,6 +181,8 @@ pub struct Config {
     pub rename_file_ops: bool,
     /// 客户端支持在 `WorkspaceEdit` 里新建文件
     pub create_file_ops: bool,
+    /// Versioned document edits and deletion with defined stop-on-failure semantics.
+    pub delete_file_ops: bool,
     /// 客户端支持 `workspace/diagnostic/refresh`
     pub diagnostic_refresh: bool,
     /// 客户端支持 `workspace/semanticTokens/refresh`
@@ -288,6 +290,17 @@ impl Config {
             create_file_ops: document_changes
                 && resource_ops
                     .is_some_and(|ops| ops.contains(&lsp_types::ResourceOperationKind::Create)),
+            delete_file_ops: document_changes
+                && resource_ops
+                    .is_some_and(|ops| ops.contains(&lsp_types::ResourceOperationKind::Delete))
+                && matches!(
+                    workspace_edit.and_then(|edit| edit.failure_handling),
+                    Some(
+                        lsp_types::FailureHandlingKind::Abort
+                            | lsp_types::FailureHandlingKind::Transactional
+                            | lsp_types::FailureHandlingKind::TextOnlyTransactional
+                    )
+                ),
             diagnostic_refresh: diagnostic_refresh_support(raw_caps),
             semantic_tokens_refresh: caps
                 .workspace
@@ -437,6 +450,7 @@ impl Config {
         LoadOptions {
             jdk_home: self.user.jdk_home.clone(),
             maven_use_cli: self.user.maven.use_cli,
+            maven_in_background: true,
             gradle_allow_run: self.user.gradle.enabled,
             excluded_folders: self.user.excluded_folders.clone(),
         }

@@ -707,6 +707,211 @@ fn collections_expand_to_their_elements() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Logical collection summaries must not confuse application backing
+/// fields with the virtual Map.Entry/Collection contract.
+#[test]
+fn logical_collection_views_use_real_entries() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("logical-collection-trust");
+    let source = dir.join("src/demo/Coll.java");
+    let text = r#"package demo;
+import java.util.*;
+import java.util.concurrent.*;
+public class Coll {
+    static int reads;
+    static class Computed implements Map.Entry<String,Integer> {
+        final String key = "raw"; final Integer value = -1;
+        public String getKey() { reads++; return "computed"; }
+        public Integer getValue() { reads++; return 42; }
+        public Integer setValue(Integer v) { throw new UnsupportedOperationException(); }
+    }
+    static class OverrideEntry extends AbstractMap.SimpleEntry<String,Integer> {
+        OverrideEntry() { super("raw", -2); }
+        @Override public String getKey() { reads++; return "overridden"; }
+        @Override public Integer getValue() { reads++; return null; }
+    }
+    static class BrokenEntry implements Map.Entry<String,Integer> {
+        final String key = "raw-broken"; final Integer value = -3;
+        public String getKey() { reads++; throw new IllegalStateException("broken entry"); }
+        public Integer getValue() { reads++; return 43; }
+        public Integer setValue(Integer v) { throw new UnsupportedOperationException(); }
+    }
+    static class ViewMap extends AbstractMap<String,Integer> {
+        final Set<Map.Entry<String,Integer>> entries;
+        ViewMap(Set<Map.Entry<String,Integer>> e) { entries = e; }
+        @Override public Set<Map.Entry<String,Integer>> entrySet() { return entries; }
+    }
+    static class VirtualList extends ArrayList<String> {
+        @Override public int size() { return 2; }
+        @Override public String get(int i) { return List.of("a", "b").get(i); }
+        @Override public Object[] toArray() { return new Object[] {"a", "b"}; }
+    }
+    public static void main(String[] args) {
+        Map<String,Integer> computed = new ViewMap(Collections.singleton(new Computed()));
+        Map<String,Integer> overridden = new ViewMap(Collections.singleton(new OverrideEntry()));
+        Map<String,Integer> mixed = new ViewMap(new LinkedHashSet<>(List.of(new BrokenEntry(), new Computed())));
+        List<String> virtual = new VirtualList();
+        List<String> wrapped = Collections.unmodifiableList(virtual);
+        List<String> empty = new ArrayList<>();
+        Map<String,Integer> hash = new HashMap<>(Map.of("k", 42));
+        Map<String,Integer> linked = new LinkedHashMap<>(Map.of("k", 42));
+        Map<String,Integer> sorted = new TreeMap<>(Map.of("k", 42));
+        Map<String,Integer> table = new Hashtable<>(Map.of("k", 42));
+        Map<String,Integer> concurrent = new ConcurrentHashMap<>(Map.of("k", 42));
+        Map<String,Integer> skip = new ConcurrentSkipListMap<>(Map.of("k", 42));
+        Map<String,Integer> immutable = Map.of("k", 42);
+        System.out.println("stop " + virtual.size()); // breakpoint
+    }
+}
+"#;
+    write(&source, text);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Coll", "projectRoot":dir, "classPaths":[out], "javaExec":java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source}, "breakpoints":[{"line":line_of(text, "// breakpoint")}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, ..) = client.top_frame(thread);
+    let locals = client.locals(frame);
+    assert_eq!(client.evaluate(frame, "reads"), "0");
+    let hover = client.request(
+        "evaluate",
+        json!({"expression":"computed", "frameId":frame, "context":"hover"}),
+    );
+    let fields = client.variables(hover["variablesReference"].as_i64().unwrap());
+    value_of(&fields, "entries");
+    assert_eq!(client.evaluate(frame, "reads"), "0");
+
+    for (name, entry_type, key, value) in [
+        ("computed", "Coll$Computed", "\"computed\"", "42"),
+        ("overridden", "Coll$OverrideEntry", "\"overridden\"", "null"),
+    ] {
+        let rows = client.variables(value_of(&locals, name).2);
+        assert_eq!(rows.len(), 1, "{name}: {rows:?}");
+        assert_eq!(after_id(&rows[0].1, entry_type), format!("{key}:{value}"));
+        let parts = client.variables(rows[0].2);
+        assert_eq!(value_of(&parts, "key").1, key);
+        assert_eq!(value_of(&parts, "value").1, value);
+    }
+    assert_eq!(client.evaluate(frame, "reads"), "4");
+
+    // A throwing getter must not fabricate raw values or hide good siblings.
+    let rows = client.variables(value_of(&locals, "mixed").2);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows[0].1.contains("broken entry"), "{rows:?}");
+    assert_eq!(after_id(&rows[1].1, "Coll$Computed"), "\"computed\":42");
+    let raw = client.variables(rows[0].2);
+    assert_eq!(value_of(&raw, "key").1, "\"raw-broken\"");
+    let response = client.response(
+        "setVariable",
+        json!({"variablesReference":rows[0].2, "name":"key", "value":"changed"}),
+    );
+    assert_eq!(response["success"], json!(false), "{response}");
+    assert_eq!(client.evaluate(frame, "reads"), "7");
+
+    for name in ["virtual", "wrapped"] {
+        let value = value_of(&locals, name);
+        assert!(
+            !value.1.contains("size=0") && value.2 != 0,
+            "{name}: {value:?}"
+        );
+        let rows = client.variables(value.2);
+        assert_eq!(rows.len(), 2, "{name}: {rows:?}");
+        assert_eq!(rows[0].1, "\"a\"");
+        assert_eq!(rows[1].1, "\"b\"");
+    }
+    assert_eq!(value_of(&locals, "empty").2, 0);
+    for (name, entry_type) in [
+        ("hash", "HashMap$Node"),
+        ("linked", "LinkedHashMap$Entry"),
+        ("sorted", "TreeMap$Entry"),
+        ("table", "Hashtable$Entry"),
+        ("concurrent", "ConcurrentHashMap$MapEntry"),
+        ("skip", "AbstractMap$SimpleImmutableEntry"),
+        ("immutable", "KeyValueHolder"),
+    ] {
+        let rows = client.variables(value_of(&locals, name).2);
+        assert_eq!(rows.len(), 1, "{name}: {rows:?}");
+        assert_eq!(after_id(&rows[0].1, entry_type), "\"k\":42");
+        let parts = client.variables(rows[0].2);
+        assert_eq!(value_of(&parts, "key").1, "\"k\"");
+        assert_eq!(value_of(&parts, "value").1, "42");
+    }
+    assert_eq!(client.evaluate(frame, "reads"), "7");
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_event("terminated");
+    assert!(client.output.contains("stop 2"), "{}", client.output);
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// An erased raw Map can violate the entrySet contract. Do not invoke
+/// coincidentally named methods on an object which is not a Map.Entry.
+#[test]
+fn logical_map_view_rejects_non_entry_objects() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("logical-non-entry");
+    let source = dir.join("src/demo/Coll.java");
+    let text = r#"package demo;
+import java.util.*;
+public class Coll {
+    static int reads;
+    static class NotEntry {
+        String payload = "raw object";
+        public Object getKey() { reads++; return "fake key"; }
+        public Object getValue() { reads++; return "fake value"; }
+    }
+    static class InvalidMap extends AbstractMap<String,Integer> {
+        @Override @SuppressWarnings({"rawtypes", "unchecked"})
+        public Set<Map.Entry<String,Integer>> entrySet() {
+            return (Set) Collections.singleton(new NotEntry());
+        }
+    }
+    public static void main(String[] args) {
+        Map<String,Integer> invalid = new InvalidMap();
+        System.out.println("stop " + reads); // breakpoint
+    }
+}
+"#;
+    write(&source, text);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Coll", "projectRoot":dir, "classPaths":[out], "javaExec":java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source}, "breakpoints":[{"line":line_of(text, "// breakpoint")}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, ..) = client.top_frame(thread);
+    let locals = client.locals(frame);
+    let rows = client.variables(value_of(&locals, "invalid").2);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].1.contains("not a Map.Entry"), "{rows:?}");
+    assert!(!rows[0].1.contains("fake key"), "{rows:?}");
+    assert_eq!(client.evaluate(frame, "reads"), "0");
+    let fields = client.variables(rows[0].2);
+    assert_eq!(value_of(&fields, "payload").1, "\"raw object\"");
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_event("terminated");
+    assert!(client.output.contains("stop 0"), "{}", client.output);
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// 模仿 Hibernate 的类：包名、类名和字段名和真的一样，加载时给 `demo.Lazy.loads` 加一。
 const HIBERNATE_SOURCES: &[(&str, &str)] = &[
     (
@@ -1041,6 +1246,122 @@ fn evaluate_error(client: &mut Client, frame: i64, expression: &str) -> String {
         "{expression}: {response}"
     );
     response["message"].as_str().unwrap().to_owned()
+}
+
+/// A superclass field read is based on the frame's lexical class, not
+/// the runtime receiver, and never falls back to subclass-only fields.
+#[test]
+fn evaluate_super_field_reads() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("super-field-reads");
+    let source = dir.join("src/demo/Main.java");
+    let text = r#"package demo;
+interface Marker { int ambiguous = 77; int own = 78; int interfaceOnly = 79; }
+class Grand {
+    public int inherited = 11;
+    public int hidden = 12;
+    public static int stat = 13;
+    public int ambiguous = 14;
+}
+class Base extends Grand implements Marker {
+    public int hidden = 21;
+    int pkg = 22;
+    public static int stat = 23;
+    protected int protectedValue = 24;
+    public int own = 25;
+    private int secret = 26;
+}
+class Child extends Base {
+    public int hidden = 31;
+    public int childOnly = 32;
+    public static int stat = 33;
+    void stop() {
+        System.out.println(super.hidden + ":" + super.inherited + ":" + super.pkg + ":" +
+            super.stat + ":" + super.protectedValue + ":" + super.own + ":" + this.hidden +
+            ":" + Child.super.hidden + ":" + super.interfaceOnly); // instance stop
+    }
+    static void staticStop() { System.out.println("static"); } // static stop
+}
+class Runtime extends Child { public int hidden = 41; public static int stat = 43; }
+public class Main {
+    static int calls;
+    static int touch() { return ++calls; }
+    public static void main(String[] args) { new Runtime().stop(); Child.staticStop(); }
+}
+"#;
+    write(&source, text);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Main", "projectRoot":dir, "classPaths":[out], "javaExec":java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source}, "breakpoints":[
+            {"line":line_of(text,"// instance stop")}, {"line":line_of(text,"// static stop")}
+        ]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, ..) = client.top_frame(thread);
+    for (expr, expected) in [
+        ("super.hidden", "21"),
+        ("super.inherited", "11"),
+        ("super.pkg", "22"),
+        ("super.stat", "23"),
+        ("super.protectedValue", "24"),
+        ("super.own", "25"),
+        ("this.hidden", "31"),
+        ("int a = super.hidden; a + super.inherited", "32"),
+    ] {
+        assert_eq!(client.evaluate(frame, expr), expected, "{expr}");
+    }
+    let hover = client.request(
+        "evaluate",
+        json!({"expression":"super.hidden", "frameId":frame, "context":"hover"}),
+    );
+    assert_eq!(hover["result"], json!("21"));
+    for expr in [
+        "super.childOnly",
+        "super.ambiguous",
+        "super.secret",
+        // Valid Java, but deliberately conservative debugger limitations.
+        "Child.super.hidden",
+        "super.interfaceOnly",
+        // Direct writes still unsupported in expression/fragment contexts.
+        "super.hidden = 99",
+        "super.hidden++",
+        "int a = 0; super.hidden = 99;",
+    ] {
+        assert!(
+            !evaluate_error(&mut client, frame, expr).is_empty(),
+            "{expr}"
+        );
+    }
+    let error = evaluate_error(
+        &mut client,
+        frame,
+        "Main.touch(); int a = Child.super.hidden; a",
+    );
+    assert!(error.contains("super"), "{error}");
+    assert_eq!(client.evaluate(frame, "Main.calls"), "0");
+    assert_eq!(client.evaluate(frame, "super.hidden"), "21");
+    client.request("continue", json!({"threadId":thread}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, ..) = client.top_frame(thread);
+    assert!(evaluate_error(&mut client, frame, "super.hidden").contains("static"));
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_event("terminated");
+    assert!(
+        client.output.contains("21:11:22:23:24:25:31:21:79"),
+        "{}",
+        client.output
+    );
+    client.finish();
+    std::fs::remove_dir_all(dir).ok();
 }
 
 #[test]
@@ -5349,10 +5670,6 @@ fn unsupported_fragments_are_rejected_before_running() {
         ("for (count; yes(); ) { }", "`count` is not a statement"),
         ("if (list instanceof List l) touch();", "pattern variables"),
         ("self.new Inner();", "outer.new Inner()"),
-        (
-            "int[][] m = new int[2][];",
-            "array dimensions without a length",
-        ),
         ("var a = 1, b = 2;", "`var`"),
         ("var count = count + 1;", "`var`"),
         ("break;", "`break` outside of a loop"),
@@ -5375,6 +5692,75 @@ fn unsupported_fragments_are_rejected_before_running() {
         assert_eq!(client.evaluate(frame, "calls"), "0", "{fragment}");
     }
     assert_eq!(client.evaluate(frame, "touch(); calls"), "1");
+    finish_fragments(client, &dir, thread);
+}
+
+/// Legal partially sized arrays have a nonempty sized prefix and an
+/// unallocated trailing suffix. Fragment preflight must match single
+/// expression evaluation without weakening malformed-shape rejection.
+#[test]
+fn partially_sized_arrays_in_fragments() {
+    let jdk = require_jdk!();
+    let (mut client, dir, thread, frame) = stopped_for_fragments(&jdk, "partial_array_fragments");
+    for (fragment, expected) in [
+        (
+            "int[][] a = new int[2][]; a.length == 2 && a[0] == null && a[1] == null",
+            "true",
+        ),
+        (
+            "int[][][] a = new int[2][3][]; a.length == 2 && a[0].length == 3 && a[1][2] == null",
+            "true",
+        ),
+        // Small recursive and multi-child reflection allocation paths.
+        (
+            "var a = new int[1][2][]; a[0].length == 2 && a[0][1] == null",
+            "true",
+        ),
+        ("int[][][] a = new int[0][4][]; a.length", "0"),
+        ("int[][][] a = new int[2][0][]; a[1].length", "0"),
+        (
+            "Unused[][][] a = new Unused[2][3][]; a[1].length == 3 && a[1][0] == null && calls == 0",
+            "true",
+        ),
+        ("int[][] a = new int[][] {{1}, {2}}; a[1][0]", "2"),
+        ("(new int[2][]).length", "2"),
+    ] {
+        assert_eq!(client.evaluate(frame, fragment), expected, "{fragment}");
+    }
+    assert_eq!(client.evaluate(frame, "calls"), "0");
+    // Even if there is an earlier method call, malformed array shape must
+    // be rejected during preflight before performing any side effect.
+    for malformed in [
+        "touch(); int[][] a = new int[][];",
+        "touch(); int[][] a = new int[][touch()];",
+        "touch(); int[][] a = new int[touch()][] {{1}};",
+    ] {
+        let error = evaluate_error(&mut client, frame, malformed);
+        assert!(!error.is_empty(), "{malformed}");
+        assert_eq!(client.evaluate(frame, "calls"), "0", "{malformed}");
+    }
+    let error = evaluate_error(
+        &mut client,
+        frame,
+        "int[][][] a = new int[-1][touch()][]; touch();",
+    );
+    assert!(error.contains("NegativeArraySizeException"), "{error}");
+    assert_eq!(client.evaluate(frame, "calls"), "1");
+    let error = evaluate_error(
+        &mut client,
+        frame,
+        "int[][][] a = new int[-1][boom()][]; touch();",
+    );
+    assert!(error.contains("IllegalStateException"), "{error}");
+    assert_eq!(client.evaluate(frame, "calls"), "1");
+    assert_eq!(
+        client.evaluate(
+            frame,
+            "int[][][] a = new int[touch()][touch()][]; a[0].length"
+        ),
+        "3"
+    );
+    assert_eq!(client.evaluate(frame, "calls"), "3");
     finish_fragments(client, &dir, thread);
 }
 
@@ -6806,6 +7192,196 @@ public class CastOverload {
     }
     if client.evaluate(frame, "calls") != "1" {
         mismatches.push("a rejected call executed, or an argument was evaluated twice".to_owned());
+    }
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_event("terminated");
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// A qualified interface-super invocation selects the lexical direct
+/// superinterface's default, not the superclass or the runtime override.
+#[test]
+fn evaluate_direct_interface_super_default_dispatch() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("interface-super");
+    let source = dir.join("src/demo/QualifiedSuper.java");
+    let out = dir.join("out");
+    let valid = [
+        "Direct.super.pick((Object) \"x\")",
+        "Direct.super.pick(\"x\")",
+        "QualifiedSuper.Direct.super.pick(\"x\")",
+        "Direct.super.inherited()",
+        "Direct.super.shadow()",
+        "Direct.super.required((Object) \"x\")",
+        "Direct.super.staticPick((Object) \"x\")",
+        "super.pick(\"x\")",
+        "pick(\"x\")",
+        "this.pick(\"x\")",
+    ];
+    let invalid = [
+        "Ancestor.super.inherited()",
+        "Other.super.pick(\"x\")",
+        "Outside.super.secret()",
+        "Direct.super.stat()",
+        "Direct.super.staticPick(\"x\")",
+        "Direct.super.required()",
+        "Direct.super.ambiguous(null)",
+    ];
+    let mut program = r#"package demo;
+public class QualifiedSuper {
+    static int calls;
+    interface Ancestor {
+        default int inherited() { return 15; }
+        default int shadow() { return 16; }
+    }
+    interface MoreSpecific extends Ancestor {
+        default int shadow() { return 17; }
+    }
+    interface Direct extends Ancestor, MoreSpecific {
+        default int pick(Object x) { return 11; }
+        default int pick(String x) { return 12; }
+        default int required(Object x) { return 19; }
+        int required();
+        private int secret() { calls++; return 98; }
+        static int stat() { calls++; return 99; }
+        static int staticPick(String x) { calls++; return 93; }
+        default int staticPick(Object x) { return 13; }
+        default int ambiguous(String x) { calls++; return 96; }
+        default int ambiguous(Integer x) { calls++; return 97; }
+    }
+    interface Other { default int pick(String x) { calls++; return 95; } }
+    static class Base {
+        public int pick(Object x) { return 21; }
+        public int inherited() { return 25; }
+        public int shadow() { return 26; }
+        public int required() { calls++; return 27; }
+        public int secret() { calls++; return 28; }
+        public static int stat() { calls++; return 29; }
+        public int staticPick(Object x) { calls++; return 24; }
+        public int ambiguous(Object x) { calls++; return 30; }
+    }
+    static class Lexical extends Base implements Direct, Outside {
+        public int pick(Object x) { return 31; }
+        public int pick(String x) { return 32; }
+        public int inherited() { return 35; }
+        public int shadow() { return 36; }
+        public int required() { return 37; }
+        void stop() {
+            System.out.println("stop");
+"#
+    .to_owned();
+    let line = program.lines().count();
+    for expression in valid {
+        program.push_str(&format!("            System.out.println({expression});\n"));
+    }
+    program.push_str(
+        r#"
+        }
+    }
+    static class Leaf extends Lexical {
+        public int pick(Object x) { return 41; }
+        public int pick(String x) { return 42; }
+    }
+    public static void main(String[] args) { new Leaf().stop(); }
+}
+interface Outside { private int secret() { QualifiedSuper.calls++; return 94; } }
+"#,
+    );
+    write(&source, &program);
+    javac(&jdk, &out, &[&source]);
+    let oracle = Command::new(java(&jdk))
+        .args(["-cp", out.to_str().unwrap(), "demo.QualifiedSuper"])
+        .output()
+        .unwrap();
+    assert!(oracle.status.success(), "{:?}", oracle.stderr);
+    let stdout = String::from_utf8(oracle.stdout).unwrap();
+    let expected: Vec<_> = stdout.lines().skip(1).collect();
+    assert_eq!(
+        expected,
+        ["11", "12", "12", "15", "17", "19", "13", "21", "42", "42"]
+    );
+
+    let invalid_source = dir.join("invalid/demo/QualifiedSuper.java");
+    write(
+        &invalid_source,
+        &program.replace(
+            "System.out.println(\"stop\");",
+            &invalid
+                .iter()
+                .map(|expr| format!("System.out.println({expr});"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+    );
+    let invalid_out = dir.join("invalid-out");
+    std::fs::create_dir_all(&invalid_out).unwrap();
+    let result = Command::new(tool(&jdk, "javac"))
+        .args(["-encoding", "UTF-8", "-XDrawDiagnostics", "-d"])
+        .arg(&invalid_out)
+        .arg(&invalid_source)
+        .output()
+        .unwrap();
+    let errors = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        !result.status.success(),
+        "javac accepted invalid interface-super"
+    );
+    assert_eq!(
+        errors
+            .lines()
+            .filter(|line| line.contains("compiler.err."))
+            .count(),
+        invalid.len(),
+        "{errors}"
+    );
+
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({
+            "mainClass": "demo.QualifiedSuper", "projectRoot": dir, "classPaths": [out],
+            "javaExec": java(&jdk),
+        }),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({
+            "source": {"path": source}, "breakpoints": [{"line": line}],
+        }),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    let mut mismatches = Vec::new();
+    for (expression, expected) in valid.into_iter().zip(expected) {
+        let response = client.response(
+            "evaluate",
+            json!({
+                "expression": expression, "frameId": frame, "context": "watch",
+            }),
+        );
+        if response["body"]["result"].as_str() != Some(expected) {
+            mismatches.push(format!("{expression}: JVM {expected}, DAP {response}"));
+        }
+    }
+    for expression in invalid {
+        let response = client.response(
+            "evaluate",
+            json!({
+                "expression": expression, "frameId": frame, "context": "watch",
+            }),
+        );
+        if response["success"] != json!(false) {
+            mismatches.push(format!(
+                "javac rejected {expression}, DAP accepted it: {response}"
+            ));
+        }
+    }
+    if client.evaluate(frame, "calls") != "0" {
+        mismatches.push("an invalid interface-super expression invoked user code".to_owned());
     }
     client.request("continue", json!({"threadId": thread}));
     client.wait_event("terminated");

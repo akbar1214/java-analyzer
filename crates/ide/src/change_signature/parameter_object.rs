@@ -8,7 +8,7 @@
 //! 编辑协议是两步：`info` 返回形参、建议的类名和问题；`edit` 按对话框的选择重新计算，
 //! 服务器不保存状态。
 
-use base_db::Db;
+use base_db::{Db, WindowScope};
 use hir::{class_data, ClassKind, Definition, Semantics, Ty};
 use ide_db::imports::insert_import;
 use syntax::{
@@ -138,6 +138,7 @@ fn has_type_param(ty: &Ty) -> bool {
 
 pub(crate) fn introduce_parameter_object_info(
     db: &dyn Db,
+    window: WindowScope,
     position: FilePosition,
 ) -> Option<ParameterObjectInfo> {
     let file = base_db::source_file(db, position.file_id)?;
@@ -169,7 +170,7 @@ pub(crate) fn introduce_parameter_object_info(
         kind: IntroduceParameterObjectKind::Record,
         parameter_name: None,
     };
-    let problems = introduce_parameter_object_edit(db, position, &request)
+    let problems = introduce_parameter_object_edit(db, window, position, &request)
         .err()
         .unwrap_or_default();
     Some(ParameterObjectInfo {
@@ -192,6 +193,7 @@ pub(crate) fn introduce_parameter_object_info(
 
 pub(crate) fn introduce_parameter_object_edit(
     db: &dyn Db,
+    window: WindowScope,
     position: FilePosition,
     request: &IntroduceParameterObjectRequest,
 ) -> Result<SourceChange, Vec<RefactorProblem>> {
@@ -378,7 +380,7 @@ pub(crate) fn introduce_parameter_object_edit(
         exceptions: old.throws.clone().unwrap_or_default(),
     };
     let mut change =
-        change_signature_edit_with(db, position, &signature, Some(&pack)).map_err(fail)?;
+        change_signature_edit_with(db, window, position, &signature, Some(&pack)).map_err(fail)?;
     let text = class_text(
         &root,
         &old.params,
@@ -615,7 +617,8 @@ impl Refactoring<'_> {
                 )
             })
             .collect();
-        !crate::navigation::diamond_anonymous_overrides_by_key(self.db, &keys).is_empty()
+        !crate::navigation::diamond_anonymous_overrides_by_key(self.db, self.window, &keys)
+            .is_empty()
     }
 }
 
