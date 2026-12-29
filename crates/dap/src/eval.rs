@@ -592,8 +592,9 @@ pub(crate) fn conditional_primitive_promotion(
     }
     // Binary numeric promotion for the remaining mixed primitive types.
     Some(
-        [b'D', b'F', b'J']
-            .into_iter()
+        b"DFJ"
+            .iter()
+            .copied()
             .find(|&tag| a == tag || b == tag)
             .unwrap_or(b'I'),
     )
