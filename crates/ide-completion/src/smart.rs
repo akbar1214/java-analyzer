@@ -106,7 +106,10 @@ pub(crate) fn new_of_expected_type(acc: &mut Completions, ctx: &CompletionContex
     // 写的嵌套类），然后是常用的标准库实现，最后是工作区里别处的
     let mut in_file: Vec<ClassId> = Vec::new();
     let mut elsewhere: Vec<ClassId> = Vec::new();
-    for class in hir::source_subclasses(db, expected).into_iter().take(500) {
+    for class in hir::source_subclasses(db, ctx.window, expected)
+        .into_iter()
+        .take(500)
+    {
         let Some(sub) = class_data(db, class) else {
             continue;
         };

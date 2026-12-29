@@ -6,11 +6,20 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
 - **Type checking** is conservative, not a javac equivalent: mismatches are reported only when
   every type involved is known, never through raw types, `var`, implicitly typed lambda parameters
   without a target, members inherited through a raw supertype or unsolved inference variables.
-  `unchecked` warnings skip `var`, diamonds, inferred generic calls, lambda parameters, generic
-  array creation and varargs declarations. Module visibility is checked for imports (including
-  `import module`) and type references in main sources of modules with a `module-info.java`, not
-  against automatic modules; a method reference's target interface is not checked, only a
-  lambda's. Blank `final`
+  `unchecked` warnings skip most `var` declarations (except ordinary locals with a reliable
+  explicitly typed construction or cast initializer), diamonds, inferred generic calls, lambda parameters and
+  generic array creation. Non-reifiable varargs are checked in explicit method and constructor
+  parameter lists and in implicit or compact record constructors when the element type is resolved.
+  For record constructors, the warning is withheld when a same-arity explicit constructor's
+  signature cannot be reliably distinguished from the canonical constructor. Module visibility is
+  checked for imports (including
+  `import module`) and type references (including resolved single-interface targets of lambdas
+  and method references) in main sources of modules with a `module-info.java`, not against
+  automatic-module packages. A required automatic module known as a compile dependency
+  no longer disables definite ordinary named-module checks (workspace source, JDK and proven
+  readable binary descriptor origins); automatic-module readability, package ownership, and
+  module-import checks remain conservative without explicit module-path information.
+  Blank `final`
   fields read inside lambdas and local / anonymous classes are not checked. Supertype kinds in
   `extends` / `implements` are checked (a class in `implements`, a class in an interface's
   `extends`, an interface in a class's `extends`, extending an enum or a final class), but
@@ -23,31 +32,46 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   variable without a functional-interface bound could accept is reported (`List.of(() -> {})`);
   when the target type or another argument may still determine it, nothing is reported.
 - **Duplicate top-level classes** are compared per compile context: the same module and the same
-  kind of source root (main vs test / generated) count as one javac invocation, and files outside
-  any known source root count as one context together. Generated sources are leniently grouped
-  with test roots, so a generated class that collides with a handwritten main-source class is not
-  reported. Top-level type declarations in compact source files are members of the implicit class
-  there and are not lowered, so their duplicates are not reported.
-- **Explicit constructor invocations** outside a constructor body (in a method, initializer block
-  or lambda, including nested classes) are reported, but a call nested inside a statement of a
-  constructor body (`if (cond) this();`, a `switch` expression arm, a field initializer like
-  `Object o = this();`) is not; javac rejects those with a separate diagnostic.
+  compilation scope (main vs test, including their generated sources) count as one javac invocation,
+  and files outside any known source root count as one context together. Top-level type declarations in compact source files are checked for duplicate member
+  names within their implicit class, as are conflicts with explicit enclosing type declarations.
+  Conflicts with the implicit class's implementation-derived name are not checked.
+- **Explicit constructor invocations** must be direct statements of their own constructor body.
+  Misplaced ordinary calls are diagnosed, including calls nested in other statements, initializers,
+  and lambdas. Unqualified invocations with explicit type arguments (`<T>this(...)` and
+  `<T>super(...)`) and qualified generic superclass invocations (`outer.<T>super(...)`)
+  use the same placement and constructor-resolution checks. Qualification-specific receiver
+  compatibility and raw-member unchecked warnings remain conservative.
 - **Constructor prologue rules** (statements before `super(...)` / `this(...)`, JDK 25) are checked
-  only when the explicit invocation is a direct statement of the constructor body. Nested class
-  bodies are skipped, an inner-class instantiation that implicitly captures `this` is not
-  reported, and `Outer.this` is accepted as an already constructed enclosing instance.
+  only when the explicit invocation is a direct statement of the constructor body. Simple
+  references to resolved outer instance members are checked even in nested class bodies, and
+  `Outer.this` is accepted as an already constructed enclosing instance. Unqualified creation
+  of a resolved non-static member class declared by the class under construction or one of
+  its supertypes is diagnosed, including anonymous creations with a resolved base-class
+  type and direct constructor arguments at older language levels. Implicit captures through
+  local classes, anonymous creations with a synthetic or unresolved inferred type, or
+  creations inside nested class bodies are not yet reported.
 - **Nullness** tracks locals, parameters and `@Nullable` fields of `this` within a method; other
-  fields and `@Nullable` calls use a heuristic. Scope defaults are not inherited by overrides,
-  cover only parameters and return values. For library classes, the checker reads defaults from
-  the class and its enclosing classes, plus `package-info.class` and `module-info.class` in the
-  same container. A try-with-resources resource is checked against `AutoCloseable` only when its
-  type is a fully resolved class; primitives, arrays, type variables and unresolved hierarchies
-  are not reported.
+  fields and `@Nullable` calls use a heuristic. Source non-array reference fields with resolved
+  JSpecify `@NonNull` or JetBrains `@NotNull` are checked on initialization and simple assignment
+  of definite null values or directly annotated nullable parameters/method results. Binary field
+  contracts, nullable alias provenance, array field/element writes and scope-default field writes
+  are not modeled. Scope defaults are not inherited
+  by overrides and cover only parameters and return values. For library classes, the checker reads
+  defaults from the class and its enclosing classes, plus `package-info.class` and `module-info.class` in the
+  same container. A try-with-resources resource is checked against `AutoCloseable` when its
+  type is a primitive, a known array, a fully resolved class or an in-scope type variable with
+  completely resolved upper bounds. Unresolved hierarchies, out-of-scope inferred type variables
+  and uncertain or cyclic bounds are not reported.
 - **Lombok**: of `lombok.config` only the accessor, logger-name, `stopBubbling`,
   `lombok.builder.className`, `lombok.fieldNameConstants` naming and `lombok.fieldDefaults`
   keys are applied, the last ones only to classes with Lombok annotations;
   members generated by other in-memory annotation processors are not recognized.
-- **Formatting** never joins lines, wraps only at list, chain, operator and `=` boundaries (filling
+- **Formatting** preserves existing line breaks by default. With `ij_java_keep_line_breaks=false` and
+  a positive `max_line_length`, whole-file formatting joins only complete fitting argument/parameter
+  lists at safe delimiter gaps (no comments, text blocks, blank lines or internal expression breaks;
+  explicit forced list wrapping/newline preferences take precedence). Range and on-type formatting
+  retain line breaks. It wraps only at list, chain, operator and `=` boundaries (filling
   lines, not one element per line) and never splits string literals.
 - **Refactorings** have dialog requests for extract interface, change signature, invert boolean,
   introduce parameter object, pull up, push down and move. Pull up moves the members a method uses up with it; push down only targets direct
@@ -68,22 +92,32 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   because the client moves the file regardless. A new file name must be a valid Java identifier
   and must not collide with a type or file; a public type or a type with external references must
   keep its own file name. The dialog reports uses it cannot rewrite as warnings.
-  - Moving a type into another class writes its references fully qualified, leaves an unused
-    import and the emptied source file (no `DeleteFile`).
-  - Moving a file to another package does not check its own uses of package-private members or
-    types of the old package.
-  - A file that only uses a static import gets an unused import after a move.
-  - `Builder::finish` drops overlapping edits silently.
+  - Moving a type into another class may leave unused imports. An emptied source file is deleted
+    only for a saved, versioned, sole top-level type with no remaining comments or meaningful content,
+    when the client supports versioned edits, DeleteFile and stop-on-failure semantics. Otherwise the
+    ordinary text move retains the source file.
+  - Checked package moves refuse resolved old-package accesses that would lose package-private
+    or protected access, including incoming references. Protected members remain usable through
+    valid subclass receivers, static access and permitted superclass/anonymous construction;
+    unresolved references are not a proof that every remaining access is safe.
+  - Static-member moves add ordinary imports only for rewritten class-qualified references;
+    existing imports that become unused are not automatically cleaned up.
+  - Compatible nested type-reference and boundary insertion edits are preserved. A checked Move
+    refuses genuine conflicting text edits atomically instead of returning a partial move.
   - An instance-method move leaves call sites it cannot rewrite (a receiver with side effects, a
     method reference, an instance that cannot be named) as warnings for a manual update instead
     of applying a wrong edit.
-  - Moving a type into a class of the default package imports the enclosing type, which Java does
-    not allow; the import then has to be removed by hand.
+  - Moving a type into a class of the default package refuses references from named packages
+    or imports of its members or wildcards, which cannot be updated to legal imports.
   Extract interface only creates the new interface in the class's own package. Change signature
   refuses method references that no longer fit and explicit type arguments when the method stays
-  generic but its type parameter count changes; adding a checked exception updates the
-  declarations but not the callers. A subclass with no declared constructor cannot receive the
-  new arguments for its implicit `super()` and is reported as a problem.
+  generic but its type parameter count changes. In dialog-driven Change Signature, a
+  newly added checked exception must already be handled at the resolved source usages,
+  including constructor calls and method references; otherwise the refactoring reports
+  a conflict. It does not automatically propagate checked exceptions to caller
+  declarations or wrap calls, and cannot validate usages outside the indexed workspace.
+  A subclass with no declared constructor cannot receive the new arguments for its
+  implicit `super()` and is reported as a problem.
   Invert boolean only covers primitive `boolean` locals, method parameters, fields and methods
   (not `Boolean`, lambda, catch or pattern variables). It refuses compound assignments,
   assignments used as a value, method references, record components, fields with Lombok
@@ -95,30 +129,59 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   constructors, method references to the method, and a parameter name that hides or is hidden by
   a symbol of the body. The class has no `equals`, `hashCode` or `toString`; the record has the
   generated ones.
-- **Package-mismatch quick fixes** change the package declaration without updating imports or
-  references in other files; the file-move action moves the file instead, so the package (and its
-  references) stay unchanged. The move is offered only when the client supports `RenameFile`
-  resource operations and the target directory has no file of the same name.
+- **Package-mismatch quick fixes** for an existing package declaration, and the add-package assist
+  for a file without one, use the checked Move refactoring's import and reference rewrites, with the
+  same restrictions. Changing the declaration is not offered when the destination type name
+  conflicts, an exported/opened package in a named module would lose its last known class, a named
+  module would gain an unnamed-package class. Adding one is not offered for compact source files,
+  known dependencies on types left in the unnamed package or a conflicting destination type. With
+  `--shared`, only files of the requesting window are changed. The file-move action keeps the package (and its references) unchanged; it is offered only when the
+  client supports `RenameFile` resource operations and the target directory has no file of the same
+  name.
 - **Spring**: only beans defined in workspace sources are seen (so a missing bean is never
-  reported); `@Profile` / `@Conditional…`, custom qualifiers and XML / programmatic beans are
-  ignored. YAML without anchors or flow syntax; keys below `List<Pojo>` / `Map<String, Pojo>` are
-  not completed or checked. Shared HTTP contract and inherited-route type links use resolved Java type identities; unresolved
-  unqualified references without an explicit import fall back only to a unique source declaration.
-  Inherited route methods match resolved Java override or hiding signatures, including generic
-  substitution and erasure. Unresolved parameter types are not guessed; the incomplete-type
-  fallback only pairs parameterless methods. Resolved transitive interface contracts are followed,
-  including generic intermediates and shared diamonds; unresolved intermediate links and conflicting
-  same-signature sibling mappings are not guessed. MVC uses nearer mapped overrides and interface
-  prefixes, while Feign does not inherit a mapping through an unannotated redeclaration. Full Feign
-  contract validation (including type-level annotation rejection outside the transitive case),
-  mixed/conflicting interface prefixes, and reflection-specific discovery of static hidden methods
-  remain limited.
+  reported); by default profiles are unknown and all candidates remain visible. An explicit
+  `[spring] active_profiles = ["dev", "metrics"]` in the imported application's
+  `java-analyzer.toml` filters direct, resolved `@Profile` literals (including arrays and
+  supported boolean expressions) on component classes and factory methods before injection
+  selection; this also covers direct profiles on a factory method's declaring class. An empty list assumes Spring's standard `default`
+  profile. Constants, composed or unresolved annotations, annotations with unknown profile
+  metadata, interface-generated beans, overloaded factory methods, invalid expressions, and ambiguous shared-source
+  application assumptions remain conservative. Profiles are not inferred from
+  runtime config, groups, environment, or `@ActiveProfiles`; AOP, events, and conditional
+  bean registration are not filtered by this setting. Other `@Conditional…` and XML / programmatic beans
+  are ignored. Source-defined
+  runtime custom annotations directly marked with Spring's `@Qualifier` can narrow injection by
+  exact annotation identity, marker or supported literal String/boolean/decimal-int attributes and
+  defaults, including factory methods and declared source return types. Multiple custom qualifiers
+  are intersected before candidate/primary selection. Unknown values, inherited custom qualifiers,
+  fixed or indirect meta-qualifiers, `@AliasFor`, and non-source qualifier metadata are not guessed;
+  broader Spring qualifier semantics remain incomplete.
+  YAML supports block syntax and single-line flow mappings with scalar values and nested
+  maps for key navigation and diagnostics. Scalar values use simple decoding, not general YAML
+  type coercion. Anchors, flow sequences, multi-line flow collections and completion inside flow
+  mappings are not supported. Direct scalar keys below concrete source-backed `List<Pojo>` /
+  `Map<String, Pojo>` elements can be completed for unambiguous JavaBean setters and plain records.
+  Other element types, nested collection-member completion and unknown-key checking remain
+  unsupported. Shared HTTP contract and inherited-route type links use
+  resolved Java type identities; unresolved unqualified references without an explicit import fall
+  back only to a unique source declaration. Inherited route methods match resolved Java override
+  or hiding signatures, including generic substitution and erasure. Unresolved parameter types
+  are not guessed; the incomplete-type fallback only pairs parameterless methods. Resolved
+  transitive interface contracts are followed, including generic intermediates and shared diamonds;
+  unresolved intermediate links and conflicting same-signature sibling mappings are not guessed.
+  MVC uses nearer mapped overrides and interface prefixes, while Feign does not inherit a mapping
+  through an unannotated redeclaration. Full Feign contract validation (including type-level
+  annotation rejection outside the transitive case), mixed/conflicting interface prefixes, and
+  reflection-specific discovery of static hidden methods remain limited.
 - **Projects**: Java analysis covers source files, while Gradle scripts are used for project
   import. Eclipse PDE bundle dependencies resolve within a Maven reactor or against the local
-  p2 cache. Generated sources are not split into main and test, so main code can see classes
-  generated only for tests. Maven
-  version ranges resolve against versions already in the local repository; nearest-wins arbitration
-  does not re-check hard ranges (direct `lib:1.0` vs transitive `lib:[1.1,2.0)` keeps 1.0); remote
+  p2 cache. Maven
+  version ranges resolve against versions already in the local repository. When a reachable hard
+  range disproves nearest-wins mediation, a complete bounded acyclic graph of ordinary or classified
+  JAR dependencies (including reactor modules) is re-collected and mediated. Cyclic, incomplete,
+  or otherwise unsupported graphs (for example relocation, non-JAR dependencies or dependency
+  descriptor parent/BOM resolution) continue to use the approximate nearest-wins classpath;
+  a conflict without missing artifacts is reported rather than silently accepted. Remote
   metadata is not consulted until the Maven fetch fallback runs. Maven projects that only miss
   each other's modules are checked in one Maven run, which reads their workspace POMs: a published
   version of such a module that the fetch could not download is not found, and the module is linked
@@ -135,8 +198,12 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   the protobuf plugin 0.8 does) are imported for the `main` and `test` source sets when they are
   plain paths, or a `SourceDirectorySet` of plain paths, the task compiles every Java file in them
   and in the source set's own directories, and no source set has, contains or lies inside them. They
-  must exist during the import: import again after the first build generates them. The output of a
-  task (`source generateTask`) and lazy paths are not imported. Nothing extra is imported when the
+  must exist during the import: import again after the first build generates them. A realized,
+  ordinary Gradle task in the same project (`compileJava { source generateTask }`) is also supported when all of
+  its explicitly registered outputs are literal directories (`outputs.dir(path)`). Task providers,
+  custom task types, test-task outputs, mixed file outputs, lazy paths and unknown Gradle internals
+  remain unsupported;
+  importing never runs the generator or evaluates its output providers. Nothing extra is imported when the
   source set also has a lazy or a Groovy directory, or before Gradle 6.3. A directory that two
   modules compile this way belongs to one of them and is resolved with that module's libraries.
 - **Directories compiled by several modules**: a Gradle module can compile source directories that
@@ -164,34 +231,63 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   still reported as unresolved unless the POMs clearly add the directory before the compilation: for
   example not when an execution of `build-helper-maven-plugin` is only managed, has
   `<inherited>false`, is declared in several POMs, configures more than `<sources>` or runs in a
-  late phase, or when the plugin itself has a `<configuration>`. They are also reported when
+  late phase, or when plugin-level configuration is not a plain `<sources>` list on a single
+  `org.codehaus.mojo:build-helper-maven-plugin` declaration with only source-adding goals and
+  no execution-level configuration, custom plugin dependencies or extensions. They are also reported when
   `maven-compiler-plugin` excludes them, although `javac` can still find an excluded class through
-  its source path, when its `<includes>` and `<excludes>` belong to one execution or differ between
-  POMs, and for packagings other than `jar`, `war`, `ejb`, `maven-plugin` and `bundle`.
+  its source path, and for packagings other than `jar`, `war`, `ejb`, `maven-plugin` and `bundle`.
+  Plain include/exclude lists in the standard `default-compile` and `default-testCompile`
+  executions are recognized for a single unambiguous, inherited compiler-plugin declaration.
+  Other execution-specific filters, custom goals or phases, lifecycle extensions, and
+  merging execution filters with other compiler declarations remain unsupported.
   A directory that several modules reach through symbolic links in their source roots is handled
   like a borrowed directory: its files are loaded once, under one of these paths, and belong to
   that module; the other modules do not report its classes as unresolved but do not know their
   types. A file that is created or changed through another of these paths is loaded under that path
   too until the next import. A link that is removed or retargeted while the server runs is noticed
   when the next file changes or is saved.
-- **Another version of a dependency in the workspace**: a dependency on a module of another
-  workspace folder points to that module's sources, whichever version is checked out. When the
-  build uses the installed jar of another version, importing a top-level class that only this jar
-  has is not reported as unresolved, but uses of the class are not checked, and completion does not
-  offer it. Other ways to name such a class (wildcard and static imports, nested classes, qualified
-  names), code in a module with a `module-info.java`, and a dependency on a Gradle project still
-  report it as unresolved. Members that only one of the two versions has are checked against the
-  sources.
+- **A dependency on another workspace folder**: a dependency on a module of another workspace folder
+  points to that module's sources, while the build uses the installed jar. A checkout with the
+  version of the resolved jar (including the base version of a timestamped SNAPSHOT) is preferred;
+  if there is none, the sources of another version are used. When only this jar has a top-level class, its single-type import and its
+  qualified name in an expression (`p.C.m()`, `p.C.class`) are not reported as unresolved if the
+  module has another version, or if it has the same version and a source file of another module
+  declares the class. That module has to be open in every window that opens the project, as of the
+  last import. With the same version and no such source file the class was most likely just deleted,
+  and these two are reported. Uses of such a class, including members and nested classes it does not
+  have, are not checked, and completion does not offer it. Wildcard and static imports, imports of
+  nested classes, calls with explicit type arguments (`p.C.<T>m()`), code in a module with a
+  `module-info.java`, and a dependency on a Gradle project still report it as unresolved. Members
+  that only one of the two versions has are checked against the sources.
 - **Libraries**: sources are analyzed against the project's class path (JDK-internal classes left
   out of `ct.sym` stay unresolved in JDK sources). Without a sources jar — downloaded on demand only
   for jars in a Maven repository or the Gradle cache — parameters show as `arg0`, `arg1`, … and the
   class opens as a decompiled stub; about 0.4% of JDK method bodies cannot be decompiled.
-- **Debugger**: does not build the project; evaluation does not support lambdas or anonymous classes,
-  assigns only to variables declared in the same code fragment, invokes methods only on threads
+  Branching constructor arguments can be recovered when their evaluation order fits a single
+  initial `this(...)` or `super(...)` call. A single-use pattern binding on a reference
+  parameter can also be reconstructed as an explicit cast when its only use is a zero-argument
+  instance-method receiver in the matching branch. More complex bindings, effectful scrutinees,
+  pre-constructor local updates or control flow that cannot be represented safely still fall
+  back to a stub.
+  Synchronized returns with primitive or null literals stored in stack temporaries after
+  monitor exit can be recovered; unsupported monitor control-flow patterns still fall back.
+- **Debugger**: does not build the project; evaluation does not support lambdas or anonymous classes.
+  Lexical unqualified superclass field reads are supported for accessible class fields; qualified
+  `super` field access, private superclass fields and interface field lookup through `super` remain
+  unsupported. Direct superclass field writes are not supported. Code fragments support partially
+  sized arrays but assign only to their own declared variables (not array elements or fields).
+  Qualified `Interface.super.method(...)` can invoke an unambiguous public default from a
+  resolved direct superinterface without virtual dispatch; qualified enclosing-class
+  `Outer.super`, private interface-super methods, and uncertain inherited or overloaded
+  declarations are not supported. Evaluation invokes methods only on threads
   stopped by a breakpoint, step or exception, and aborts calls and code fragments after 5 seconds
   (a call stuck in native code or in an empty loop may not be abortable). Hot swap is triggered manually and, as in the JVM, cannot add or
-  remove methods and fields. Collections show their fields rather than a logical view; function
-  and data breakpoints are not supported. JDWP does not say which event a suspension belongs to:
+  remove methods and fields. Collections and maps normally expand into logical elements or entries;
+  hover shows raw fields. Ordinary application collection subclasses do not infer size from
+  inherited backing fields (Hibernate summaries retain their existing layout heuristics).
+  Application map entries use their getters on explicit expansion. If entry getters
+  are unavailable, raw fields remain viewable (not writable through the entry view).
+  Function and data breakpoints are not supported. JDWP does not say which event a suspension belongs to:
   an exception event queued while a `continue` cancels its suspension is attributed by comparing
   the thread's top frame with the event location; when that location cannot be compared (native
   method, redefined class) the adapter may still stop at a later exception's location.
