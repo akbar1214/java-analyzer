@@ -1110,14 +1110,34 @@ fn jspecify_scope_marks(db: &dyn Db) -> Arc<JspecifyScopes> {
                 .or_insert(mark);
         }
     }
+    // In the ordinary unmarked workspace, keep an empty result. Neither
+    // an absent/ambiguous/unmarked descriptor nor a duplicate declaration
+    // can establish a non-null field contract on its own. This avoids
+    // constructing compilation keys and allocating package names on every
+    // class-default query in projects without a genuine marked scope.
+    if !scopes
+        .packages
+        .values()
+        .any(|&mark| mark == JspecifyMark::Marked)
+        && !scopes
+            .modules
+            .values()
+            .any(|&mark| mark == JspecifyMark::Marked)
+    {
+        scopes = JspecifyScopes::default();
+    }
     Arc::new(scopes)
 }
 
-fn known_jspecify_package_or_module_default(db: &dyn Db, file: SourceFile, package: &str) -> bool {
+fn known_jspecify_package_or_module_default(
+    db: &dyn Db,
+    scopes: &JspecifyScopes,
+    file: SourceFile,
+    package: &str,
+) -> bool {
     let Some((context, root)) = jspecify_compilation(db, file) else {
         return false;
     };
-    let scopes = jspecify_scope_marks(db);
     if scopes.malformed_packages.contains(&context) {
         return false;
     }
@@ -1178,9 +1198,14 @@ fn known_jspecify_class_default<'db>(db: &'db dyn Db, key: hir::ClassKey<'db>) -
                 if let Some(outer) = hir::outer_class(db, class) {
                     class = outer;
                 } else {
+                    let scopes = jspecify_scope_marks(db);
+                    if scopes.packages.is_empty() && scopes.modules.is_empty() {
+                        return Some(false);
+                    }
                     let file = hir::class_source_file(db, class)?;
                     return Some(known_jspecify_package_or_module_default(
                         db,
+                        &scopes,
                         file,
                         data.package(),
                     ));
