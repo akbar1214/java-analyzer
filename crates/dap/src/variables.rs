@@ -107,7 +107,7 @@ pub(crate) struct Described {
     lazy: bool,
 }
 
-fn quote(text: &str) -> String {
+pub(crate) fn quote(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
     out.push('"');
     for c in text.chars() {
@@ -134,7 +134,7 @@ fn char_display(unit: u16) -> String {
     }
 }
 
-fn primitive_display(value: &Value) -> Option<(String, &'static str)> {
+pub(crate) fn primitive_display(value: &Value) -> Option<(String, &'static str)> {
     Some(match *value {
         Value::Byte(v) => (v.to_string(), "byte"),
         Value::Char(v) => (char_display(v), "char"),
@@ -289,6 +289,20 @@ impl Session {
                 }),
                 indexed: None,
                 lazy,
+            });
+        }
+        if signature == crate::optional_summary::SIGNATURE {
+            let mut display = format!("{}@{id}", simple_name(&type_name));
+            if let Some(summary) = crate::optional_summary::summary(vm, id, class) {
+                display.push(' ');
+                display.push_str(&summary);
+            }
+            return Ok(Described {
+                value: display,
+                type_name,
+                reference: Some(VarRef::Object(id)),
+                indexed: None,
+                lazy: false,
             });
         }
         let chain = vm.class_chain(class)?;

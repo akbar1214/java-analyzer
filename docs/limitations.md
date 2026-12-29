@@ -285,6 +285,11 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   the thread's top frame with the event location; when that location cannot be compared (native
   method, redefined class) the adapter may still stop at a later exception's location.
 
+- Debugger Optional summaries are passive: exact bootstrap JDK Optional instances
+  show empty/present and bounded boxed primitive or String values (up to 256 UTF-16
+  code units). Other contents, unrecognized string layouts and larger strings show
+  presence only; raw fields remain expandable.
+
 ### Catch/finally code actions (OpenIDEA #682)
 
 These are standard textDocument/codeAction assists, including the lazy

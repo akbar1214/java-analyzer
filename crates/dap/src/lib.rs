@@ -25,6 +25,8 @@ mod sources;
 pub mod transport;
 mod variables;
 
+mod optional_summary;
+
 use std::io;
 
 use crossbeam_channel::Receiver;
