@@ -2836,6 +2836,125 @@ mod tests {
     }
 
     #[test]
+    fn configured_extra_private_no_args_constructors() {
+        let source = r#"
+            @lombok.Data class DataFinal { final int x; }
+            @lombok.Value class ValueFinal { String x; }
+            @lombok.Data class DataMutable { String x; }
+            @lombok.Value class Empty {}
+            @lombok.Data class Explicit { final int x; Explicit(int x) { this.x = x; } }
+            @lombok.Data class ExplicitZero { final int x; ExplicitZero() { x = 1; } }
+            @lombok.Data @lombok.NoArgsConstructor(force = true) class ExplicitNoArgs { final int x; }
+            @lombok.Data @lombok.RequiredArgsConstructor class Required { final int x; }
+            @lombok.Value @lombok.AllArgsConstructor class AllNonzero { String x; }
+            @lombok.Data @lombok.NoArgsConstructor(access = lombok.AccessLevel.NONE)
+            class DisabledNoArgs { final int x; DisabledNoArgs(int x) { this.x = x; } }
+            @lombok.Value @lombok.Builder class ValueBuilder { String x; }
+            @lombok.Data @lombok.Builder class EmptyBuilder {}
+            @lombok.Data @lombok.experimental.SuperBuilder class SuperBuilt { final int x; }
+            class Base {}
+            @lombok.Data class Sub extends Base { final int x; }
+            @lombok.Data class SimpleObject extends Object { final int x; }
+            @lombok.Data class ExplicitObject extends java.lang.Object { final int x; }
+            @lombok.Getter class GetterOnly { final int x; GetterOnly(int x) { this.x = x; } }
+            @lombok.Data(staticConstructor = "of") class StaticFactory { final int x; }
+            @lombok.Data class Varargs { final int x; Varargs(int... xs) { x = xs.length; } }
+        "#;
+        let lower = |config: &super::LombokConfig| {
+            let root = CompilationUnit::parse(source).tree();
+            let (tree, _) = crate::lower::lower_file_with(&root, || "A.java".into(), config);
+            tree
+        };
+        // Compare visibility and arity to Lombok 1.18.48's actual class files.
+        use Visibility::{Package, Private, Protected, Public};
+        let cases: &[(&str, &[(usize, Visibility)], bool)] = &[
+            ("DataFinal", &[(1, Public)], true),
+            ("ValueFinal", &[(1, Public)], true),
+            ("DataMutable", &[(0, Public)], false),
+            ("Empty", &[(0, Public)], false),
+            ("Explicit", &[(1, Package)], true),
+            ("ExplicitZero", &[(0, Package)], false),
+            ("ExplicitNoArgs", &[(0, Public)], false),
+            ("Required", &[(1, Public)], false),
+            ("AllNonzero", &[(1, Public)], false),
+            ("DisabledNoArgs", &[(1, Package)], false),
+            ("ValueBuilder", &[(1, Package)], true),
+            ("EmptyBuilder", &[(0, Package)], false),
+            ("SuperBuilt", &[(1, Protected)], true),
+            ("Sub", &[(1, Public)], false),
+            ("SimpleObject", &[(1, Public)], true),
+            ("ExplicitObject", &[(1, Public)], true),
+            ("GetterOnly", &[(1, Package)], false),
+            ("StaticFactory", &[(1, Private)], true),
+            ("Varargs", &[(1, Package)], true),
+        ];
+        let check = |config: &super::LombokConfig, enabled: bool| {
+            let tree = lower(config);
+            for (name, ordinary, extra) in cases {
+                let class = tree.classes.iter().find(|c| c.name == *name).unwrap();
+                let mut actual: Vec<_> = class
+                    .methods
+                    .iter()
+                    .filter(|m| m.is_constructor)
+                    .map(|m| (m.params.len(), m.flags.visibility()))
+                    .collect();
+                let mut expected = ordinary.to_vec();
+                if enabled && *extra {
+                    expected.push((0, Private));
+                }
+                actual.sort_by_key(|v| v.0);
+                expected.sort_by_key(|v| v.0);
+                assert_eq!(actual, expected, "{name}");
+            }
+        };
+        let mut config = super::LombokConfig::default();
+        check(&config, false);
+        config.apply_file("lombok.noArgsConstructor.extraPrivate = true");
+        check(&config, true);
+        config.apply_file("LOMBOK.NOARGSCONSTRUCTOR.EXTRAPRIVATE = FaLsE");
+        check(&config, false);
+        config.apply_file("LOMBOK.NOARGSCONSTRUCTOR.EXTRAPRIVATE = TRUE");
+        check(&config, true);
+        config.apply_file("clear lombok.noArgsConstructor.extraPrivate");
+        check(&config, false);
+        config.apply_file(r#"lombok.noArgsConstructor.extraPrivate = "true""#);
+        check(&config, false);
+        config.apply_file("lombok.noArgsConstructor.extraPrivate = true");
+        config.apply_file("import unknown.config");
+        check(&config, false);
+        config.apply_file("import unknown.config\nlombok.noArgsConstructor.extraPrivate = true");
+        check(&config, true);
+    }
+
+    #[test]
+    fn extra_private_no_args_requires_plain_object_superclass() {
+        let source = r#"
+            @lombok.Data class Qualified extends java /* comment */ .lang.Object { final int x; }
+            @lombok.Data class Annotated extends @T Object { final int x; }
+            @lombok.Data class OtherObject extends other.Object { final int x; }
+        "#;
+        let mut config = super::LombokConfig::default();
+        config.apply_file("lombok.noArgsConstructor.extraPrivate = true");
+        let root = CompilationUnit::parse(source).tree();
+        let (tree, _) = crate::lower::lower_file_with(&root, || "A.java".into(), &config);
+        for (name, expected) in [
+            ("Qualified", true),
+            ("Annotated", false),
+            ("OtherObject", false),
+        ] {
+            let class = tree.classes.iter().find(|c| c.name == name).unwrap();
+            assert_eq!(
+                class
+                    .methods
+                    .iter()
+                    .any(|m| m.is_constructor && m.params.is_empty()),
+                expected,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn accessor_prefixes() {
         let text = "@lombok.Getter @lombok.Setter @lombok.experimental.Accessors(prefix = {\"m\", \"_\"}, chain = true) class F { String mName; boolean mActive; String _id; String other; String mixed; }";
         let data = class_of(text, "F");
