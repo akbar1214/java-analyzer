@@ -22,7 +22,12 @@ fn change_signature(
         file_id,
         range: TextRange::empty(offset),
     };
-    let update = crate::change_signature::change_signature(&fx.db, range, &tracker)?;
+    let update = crate::change_signature::change_signature(
+        &fx.db,
+        crate::WindowScope::All,
+        range,
+        &tracker,
+    )?;
     Some(update.change.map(|change| apply_change(&fx, &change)))
 }
 
@@ -58,6 +63,7 @@ fn dialog_edit(
         .unwrap();
     let change = crate::change_signature::change_signature_edit(
         &fx.db,
+        crate::WindowScope::All,
         crate::FilePosition { file_id, offset },
         request,
     )?;
@@ -903,4 +909,242 @@ class Util {
     .unwrap();
     let text = file_text(&files, "/Main.java");
     assert!(text.contains("this.scale(\"x\");"), "{text}");
+}
+
+#[test]
+fn dialog_checked_throws_addition_refuses_unhandled_calls_and_preserves_handled_calls() {
+    let cases = [
+        ("static void caller() { target(); }", false),
+        ("static void caller() throws Exception { target(); }", true),
+        ("static void caller() { try { target(); } catch (Exception e) {} }", true),
+        ("static void caller() { try { throw new RuntimeException(); } catch (Exception e) { target(); } }", false),
+        ("static void caller() { try {} finally { target(); } }", false),
+        ("static void caller() throws Exception { Action a = () -> target(); } interface Action { void run(); }", false),
+        ("static void caller() { Action a = () -> target(); } interface Action { void run() throws Exception; }", true),
+        ("static void caller() throws Exception { Action a = Main::target; } interface Action { void run(); }", false),
+        ("static void caller() { Action a = Main::target; } interface Action { void run() throws Exception; }", true),
+        ("static void caller() { try { target(); } catch (IllegalStateException | MyRuntime e) {} } static class MyRuntime extends RuntimeException {}", false),
+    ];
+    for (caller, allowed) in cases {
+        let fx = fixture(&format!(
+            "class Main {{ private static void tar$0get() {{}} {caller} }}"
+        ));
+        let mut request = crate::ChangeSignatureRequest {
+            is_constructor: false,
+            modifier: "private".into(),
+            return_type: "void".into(),
+            method_name: "target".into(),
+            parameters: Vec::new(),
+            exceptions: vec!["java.io.IOException".into()],
+        };
+        let actual = dialog_edit(&fx, &mut request);
+        assert_eq!(actual.is_ok(), allowed, "{caller}: {actual:?}");
+        if allowed {
+            assert!(
+                file_text(&actual.unwrap(), "/Main.java").contains("throws java.io.IOException")
+            );
+        }
+    }
+}
+
+#[test]
+fn dialog_checked_throws_addition_recursion_and_unchecked_controls() {
+    let fx = fixture("class Main { private static void tar$0get() { if (false) target(); } }");
+    let mut request = crate::ChangeSignatureRequest {
+        is_constructor: false,
+        modifier: "private".into(),
+        return_type: "void".into(),
+        method_name: "target".into(),
+        parameters: Vec::new(),
+        exceptions: vec!["java.io.IOException".into()],
+    };
+    assert!(dialog_edit(&fx, &mut request).is_ok());
+    let fx = fixture(
+        "class Main { private static void tar$0get() {} static void caller() { target(); } }",
+    );
+    request.exceptions = vec!["java.lang.IllegalStateException".into()];
+    assert!(dialog_edit(&fx, &mut request).is_ok());
+}
+
+#[test]
+fn dialog_checked_constructor_throws_addition_checks_implicit_explicit_and_reference_calls() {
+    let cases = [
+        ("static void caller() { new Main(); }", false),
+        ("static void caller() throws Exception { new Main(); }", true),
+        ("static class Sub extends Main {}", false),
+        ("static class Sub extends Main { Sub() { super(); } }", false),
+        ("static class Sub extends Main { Sub() {} }", false),
+        ("static class Sub extends Main { Sub() throws Exception {} }", true),
+        ("static void caller() { Factory f = Main::new; } interface Factory { Main create(); }", false),
+        ("static void caller() { Factory f = Main::new; } interface Factory { Main create() throws Exception; }", true),
+    ];
+    for (caller, allowed) in cases {
+        let fx = fixture(&format!("class Main {{ Main$0() {{}} {caller} }}"));
+        let mut request = crate::ChangeSignatureRequest {
+            is_constructor: true,
+            modifier: "".into(),
+            return_type: "".into(),
+            method_name: "Main".into(),
+            parameters: Vec::new(),
+            exceptions: vec!["java.io.IOException".into()],
+        };
+        let actual = dialog_edit(&fx, &mut request);
+        assert_eq!(actual.is_ok(), allowed, "{caller}: {actual:?}");
+    }
+}
+
+#[test]
+fn dialog_checked_throws_addition_checks_overriding_call_sites() {
+    for (throws, allowed) in [("", false), ("throws Exception", true)] {
+        let fx = fixture(&format!(
+            "class Main {{ void tar$0get() {{}} static class Sub extends Main {{ @Override void target() {{}} }} static void caller() {throws} {{ new Sub().target(); }} }}"
+        ));
+        let mut request = crate::ChangeSignatureRequest {
+            is_constructor: false,
+            modifier: "".into(),
+            return_type: "void".into(),
+            method_name: "target".into(),
+            parameters: Vec::new(),
+            exceptions: vec!["java.io.IOException".into()],
+        };
+        let actual = dialog_edit(&fx, &mut request);
+        assert_eq!(actual.is_ok(), allowed, "{actual:?}");
+    }
+}
+
+#[test]
+fn dialog_checked_throws_additions_respect_override_type_scope() {
+    let fx = fixture(
+        r#"
+//- /a/Base.java
+package a;
+import java.io.IOException;
+public class Base { public void tar$0get() {} }
+//- /b/Sub.java
+package b;
+public class Sub extends a.Base { @Override public void target() {} }
+"#,
+    );
+    let mut request = crate::ChangeSignatureRequest {
+        is_constructor: false,
+        modifier: "public".into(),
+        return_type: "void".into(),
+        method_name: "target".into(),
+        parameters: Vec::new(),
+        exceptions: vec!["IOException".into()],
+    };
+    assert!(dialog_edit(&fx, &mut request).is_err());
+    request.exceptions = vec!["java.io.IOException".into()];
+    let files = dialog_edit(&fx, &mut request).unwrap();
+    for path in ["/a/Base.java", "/b/Sub.java"] {
+        assert!(file_text(&files, path).contains("throws java.io.IOException"));
+    }
+}
+
+#[test]
+fn dialog_checked_throws_additions_skip_unrelated_overloads() {
+    let fx = fixture(
+        "class Main { static void tar$0get(int x) {} static void target(String x) {} static void caller() { target(\"x\"); } }",
+    );
+    let mut request = crate::ChangeSignatureRequest {
+        is_constructor: false,
+        modifier: "".into(),
+        return_type: "void".into(),
+        method_name: "target".into(),
+        parameters: vec![crate::ChangeSignatureParameterEdit {
+            name: "x".into(),
+            ty: "int".into(),
+            default_value: None,
+        }],
+        exceptions: vec!["java.io.IOException".into()],
+    };
+    assert!(dialog_edit(&fx, &mut request).is_ok());
+}
+
+#[test]
+fn dialog_redundant_base_exception_can_still_widen_the_overriding_contract() {
+    let fx = fixture(
+        r#"
+class Main {
+    void tar$0get() throws Exception {}
+    static class Sub extends Main { @Override void target() {} }
+    static void caller() { new Sub().target(); }
+}
+"#,
+    );
+    let mut request = crate::ChangeSignatureRequest {
+        is_constructor: false,
+        modifier: "".into(),
+        return_type: "void".into(),
+        method_name: "target".into(),
+        parameters: Vec::new(),
+        exceptions: vec!["Exception".into(), "java.io.IOException".into()],
+    };
+    assert!(dialog_edit(&fx, &mut request).is_err());
+}
+
+#[test]
+fn dialog_checked_throws_additions_find_unicode_escaped_callers() {
+    for (throws, allowed) in [("", false), ("throws Exception", true)] {
+        let fx = fixture(&format!(
+            r#"
+//- /Target.java
+class Target {{ static void tar$0get() {{}} }}
+//- /Caller.java
+class Caller {{ static void caller() {throws} {{ Target.tar\u0067et(); }} }}
+"#
+        ));
+        let mut request = crate::ChangeSignatureRequest {
+            is_constructor: false,
+            modifier: "".into(),
+            return_type: "void".into(),
+            method_name: "target".into(),
+            parameters: Vec::new(),
+            exceptions: vec!["java.io.IOException".into()],
+        };
+        let actual = dialog_edit(&fx, &mut request);
+        assert_eq!(actual.is_ok(), allowed, "{actual:?}");
+    }
+}
+
+#[test]
+fn dialog_checked_constructor_references_include_qualified_and_escaped_receivers() {
+    for (reference, throws, allowed) in [
+        ("Outer.Target::new", "", false),
+        ("Outer.Target::new", "throws Exception", true),
+        (r"Outer.Tar\u0067et::new", "", false),
+        (r"Outer.Tar\u0067et::new", "throws Exception", true),
+    ] {
+        let fx = fixture(&format!(
+            r#"
+class Outer {{
+    static class Target {{ Target$0() {{}} Target(int n) {{}} }}
+    interface Factory {{ Target create() {throws}; }}
+    static void caller() {{ Factory f = {reference}; }}
+}}
+"#
+        ));
+        let mut request = crate::ChangeSignatureRequest {
+            is_constructor: true,
+            modifier: "".into(),
+            return_type: "".into(),
+            method_name: "Target".into(),
+            parameters: Vec::new(),
+            exceptions: vec!["java.io.IOException".into()],
+        };
+        let actual = dialog_edit(&fx, &mut request);
+        assert_eq!(actual.is_ok(), allowed, "{reference}: {actual:?}");
+    }
+    let fx = fixture(
+        "class Main { Main$0() {} Main(int n) {} interface Factory { Main create(int n); } static void caller() { Factory f = Main::new; } }",
+    );
+    let mut request = crate::ChangeSignatureRequest {
+        is_constructor: true,
+        modifier: "".into(),
+        return_type: "".into(),
+        method_name: "Main".into(),
+        parameters: Vec::new(),
+        exceptions: vec!["java.io.IOException".into()],
+    };
+    assert!(dialog_edit(&fx, &mut request).is_ok());
 }

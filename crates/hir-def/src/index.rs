@@ -11,7 +11,7 @@ use std::{
     sync::Arc,
 };
 
-use base_db::{workspace, Db, FileKind, SourceFile, SourceRootKind};
+use base_db::{workspace, Db, FileKind, SourceFile, WindowScope};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
 
@@ -467,7 +467,7 @@ fn register_backed_packages(
         } => match base_db::source_root_package_dir(db, file) {
             Some((root, relative)) => {
                 add(&relative);
-                if root == SourceRootKind::Generated {
+                if root.is_generated() {
                     add(declared);
                 }
             }
@@ -862,7 +862,6 @@ pub fn has_versioned_copy(db: &dyn Db, id: ClassId) -> bool {
     }
 }
 
-// 每次探测要把类路径上每个 jar 的每个版本目录都问一遍，按类缓存
 #[salsa::tracked(returns(clone))]
 fn has_versioned_copy_tracked(db: &dyn Db, class: ClassRef) -> bool {
     let id = class.id(db);
@@ -875,9 +874,7 @@ fn has_versioned_copy_tracked(db: &dyn Db, class: ClassRef) -> bool {
         return false;
     };
     let class_path = class_paths.view(platform);
-    !class_path.is_jdk_container(local)
-        && class_path
-            .has_any_resource(&versioned_entries(&format!("{name}.class")).collect::<Vec<_>>())
+    !class_path.is_jdk_container(local) && class_path.has_versioned_class(&name)
 }
 
 /// 类所在的源码文件（二进制类返回 `None`）。
@@ -1136,8 +1133,9 @@ fn source_direct_subtypes_tracked(
     Arc::new(map)
 }
 
-/// 工作区源码里 `class` 的所有（直接和间接）子类型，不含自身。
-pub fn source_subclasses(db: &dyn Db, class: ClassId) -> Vec<ClassId> {
+/// 工作区源码里 `class` 的所有（直接和间接）子类型，不含自身，只要 `scope` 里的。
+/// 经过范围外的类继承的也算。
+pub fn source_subclasses(db: &dyn Db, scope: WindowScope, class: ClassId) -> Vec<ClassId> {
     let map = source_direct_subtypes(db);
     let mut res: Vec<ClassId> = Vec::new();
     let mut seen: FxHashSet<ClassId> = FxHashSet::default();
@@ -1146,12 +1144,20 @@ pub fn source_subclasses(db: &dyn Db, class: ClassId) -> Vec<ClassId> {
     while let Some(current) = queue.pop() {
         for sub in map.get(&current).into_iter().flatten() {
             if seen.insert(*sub) {
-                res.push(*sub);
+                if class_in_scope(db, scope, *sub) {
+                    res.push(*sub);
+                }
                 queue.push(*sub);
             }
         }
     }
     res
+}
+
+/// 工作区源码里的类 `class` 是否在 `scope` 里。
+pub fn class_in_scope(db: &dyn Db, scope: WindowScope, class: ClassId) -> bool {
+    scope == WindowScope::All
+        || class_source_file(db, class).is_some_and(|file| scope.has_file(db, file.file_id(db)))
 }
 
 /// `sub` 是否等于 `sup` 或是它的子类型（按擦除后的类判断）。
