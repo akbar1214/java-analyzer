@@ -61,9 +61,12 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   defaults from the class and its enclosing classes, plus `package-info.class` and `module-info.class` in the
   same container. As an exception to the scope-default field-write restriction above, source
   non-array fields of concrete class types use resolved JSpecify `@NullMarked` defaults on named
-  classes and lexical member classes, respecting `@NullUnmarked` and explicit or uncertain nullness
-  annotations. Package/module defaults, local and anonymous class scopes, type-variable field
-  defaults and other default-annotation conventions remain unsupported for field writes.
+  classes and lexical member classes, package descriptors in the same compilation scope (the
+  same directory for unrooted sources), and a unique main-root descriptor of the same imported
+  source module. The nearest `@NullUnmarked` and explicit or uncertain nullness annotations take
+  precedence. Cross-root or main/test package overlays, non-main module defaults, binary defaults,
+  local and anonymous class scopes, type-variable field defaults and other default-annotation
+  conventions remain unsupported for field writes.
   A try-with-resources resource is checked against `AutoCloseable` when its
   type is a primitive, a known array, a fully resolved class or an in-scope type variable with
   completely resolved upper bounds. Unresolved hierarchies, out-of-scope inferred type variables

@@ -19,7 +19,7 @@
 
 use std::{cell::RefCell, sync::Arc};
 
-use base_db::{Db, FileId, FileKind, ModuleId, SourceFile};
+use base_db::{Db, FileId, FileKind, ModuleId, SourceFile, SourceRootKind};
 use hir::{
     class_data, BinaryAnnotation, BodyId, ClassData, ClassId, FieldId, GenericOwner,
     InferenceResult, LocalId, LocalKind, MethodId, MethodSig, Modifiers, NullAnnotation,
@@ -950,80 +950,238 @@ fn known_nonnull_field_contract<'db>(db: &'db dyn Db, key: hir::ClassKey<'db>, i
     prove().unwrap_or(false)
 }
 
+/// Unlike the legacy parameter/return default name heuristic, field-write
+/// contracts require resolved JSpecify declaration annotations. Unknown or
+/// conflicting markers are a barrier, not an invitation to use an outer default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JspecifyMark {
+    Absent,
+    Marked,
+    Unmarked,
+    Ambiguous,
+}
+
+fn resolved_jspecify_mark(
+    db: &dyn Db,
+    mut scope: hir::TypeScope,
+    modifiers: Option<ast::ModifierList>,
+) -> JspecifyMark {
+    let Some(modifiers) = modifiers else {
+        return JspecifyMark::Absent;
+    };
+    scope.annotation_name = true;
+    let prove = || -> Option<JspecifyMark> {
+        let mut marker = JspecifyMark::Absent;
+        for annotation in modifiers.annotations() {
+            let name = annotation.name()?;
+            let simple = name.name_ref()?.text();
+            if !matches!(simple.as_str(), "NullMarked" | "NullUnmarked") {
+                // Do not combine JSpecify with another scope-default
+                // convention: their rules need not agree about field types.
+                if is_scope_annotation(&simple) {
+                    return None;
+                }
+                continue;
+            }
+            if marker != JspecifyMark::Absent
+                || annotation
+                    .arg_list()
+                    .is_some_and(|args| args.args().next().is_some())
+            {
+                return None;
+            }
+            let hir::TypeNs::Class(annotation_class) =
+                hir::resolve_type_path(db, &scope, &name.segments())?
+            else {
+                return None;
+            };
+            if hir::class_header(db, annotation_class)?.kind != hir::ClassKind::Annotation {
+                return None;
+            }
+            marker = match &*annotation_class.binary_name(db) {
+                "org/jspecify/annotations/NullMarked" => JspecifyMark::Marked,
+                "org/jspecify/annotations/NullUnmarked" => JspecifyMark::Unmarked,
+                _ => return None,
+            };
+        }
+        Some(marker)
+    };
+    prove().unwrap_or(JspecifyMark::Ambiguous)
+}
+
+/// A package belongs to its compilation context, not globally to the spelling
+/// of its name. Do not infer main/test inheritance or cross-project overlays.
+/// Without a project-module owner, only the descriptor in the same directory
+/// can be identified reliably.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct JspecifyCompilation {
+    module: Option<ModuleId>,
+    tests: bool,
+    loose_dir: Option<String>,
+}
+
+fn jspecify_compilation(
+    db: &dyn Db,
+    file: SourceFile,
+) -> Option<(JspecifyCompilation, SourceRootKind)> {
+    let FileKind::Workspace { module, root } = base_db::file_entry(db, file.file_id(db))?.kind
+    else {
+        return None;
+    };
+    Some((
+        JspecifyCompilation {
+            module,
+            tests: root.is_test(),
+            loose_dir: module.is_none().then(|| file.dir(db).to_string()),
+        },
+        root,
+    ))
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct JspecifyScopes {
+    packages: FxHashMap<(JspecifyCompilation, String), JspecifyMark>,
+    modules: FxHashMap<ModuleId, JspecifyMark>,
+    malformed_packages: FxHashSet<JspecifyCompilation>,
+}
+
+/// Reuse the cached descriptor inventory; ordinary source-body edits do not
+/// require a scan of all workspace files. Cache exact markers independently of
+/// the approximate legacy default map used by method/parameter flow checks.
+#[salsa::tracked(returns(clone))]
+fn jspecify_scope_marks(db: &dyn Db) -> Arc<JspecifyScopes> {
+    base_db::rely_on_edited_sources(db);
+    let mut scopes = JspecifyScopes::default();
+    for &(_, file) in scope_files(db) {
+        let Some((context, root)) = jspecify_compilation(db, file) else {
+            continue;
+        };
+        let parse = base_db::parse(db, file);
+        let malformed = !parse.errors().is_empty();
+        let cu = parse.tree();
+        let scope = hir::TypeScope::file(file);
+        if file.name(db) == "package-info" {
+            let Some(package) = cu.package() else {
+                scopes.malformed_packages.insert(context);
+                continue;
+            };
+            let Some(name) = package.name() else {
+                scopes.malformed_packages.insert(context);
+                continue;
+            };
+            let mark = if malformed {
+                JspecifyMark::Ambiguous
+            } else {
+                resolved_jspecify_mark(db, scope, package.modifier_list())
+            };
+            scopes
+                .packages
+                .entry((context, name.segments().join("/")))
+                .and_modify(|old| *old = JspecifyMark::Ambiguous)
+                .or_insert(mark);
+        } else if let Some(module_id) = context.module.filter(|_| !root.is_test()) {
+            // Match the source-module access proof: a real module descriptor
+            // from the imported main root. Duplicate descriptors, including a
+            // generated competing descriptor, make ownership uncertain.
+            let mark = if malformed || root != SourceRootKind::Main {
+                JspecifyMark::Ambiguous
+            } else if let Some(module) = cu.module() {
+                match resolved_jspecify_mark(
+                    db,
+                    scope,
+                    module.syntax().children().find_map(ast::ModifierList::cast),
+                ) {
+                    // JSpecify NullUnmarked is not a module annotation.
+                    JspecifyMark::Unmarked => JspecifyMark::Ambiguous,
+                    mark => mark,
+                }
+            } else {
+                JspecifyMark::Ambiguous
+            };
+            scopes
+                .modules
+                .entry(module_id)
+                .and_modify(|old| *old = JspecifyMark::Ambiguous)
+                .or_insert(mark);
+        }
+    }
+    Arc::new(scopes)
+}
+
+fn known_jspecify_package_or_module_default(db: &dyn Db, file: SourceFile, package: &str) -> bool {
+    let Some((context, root)) = jspecify_compilation(db, file) else {
+        return false;
+    };
+    let scopes = jspecify_scope_marks(db);
+    if scopes.malformed_packages.contains(&context) {
+        return false;
+    }
+    let module = context.module;
+    match scopes
+        .packages
+        .get(&(context, package.to_owned()))
+        .copied()
+        .unwrap_or(JspecifyMark::Absent)
+    {
+        JspecifyMark::Marked => return true,
+        JspecifyMark::Unmarked | JspecifyMark::Ambiguous => return false,
+        JspecifyMark::Absent => {}
+    }
+    root == SourceRootKind::Main
+        && !package.is_empty()
+        && module.is_some_and(|id| scopes.modules.get(&id) == Some(&JspecifyMark::Marked))
+}
+
 /// JSpecify defaults for named source classes and their lexical member classes.
-/// Resolve both scope markers by identity: a same-named application annotation
-/// or a missing annotation dependency is not proof of a non-null contract.
-/// Package/module and local/anonymous-class scopes are deliberately not
-/// inferred here (the latter can be enclosed by an independently marked method).
+/// Resolve the nearest class, package or source-module marker by identity.
+/// Local/anonymous classes can be enclosed by an independently marked method
+/// and are still excluded; do not infer class-file or binary-root defaults.
 #[salsa::tracked]
 fn known_jspecify_class_default<'db>(db: &'db dyn Db, key: hir::ClassKey<'db>) -> bool {
-    let prove = || -> Option<bool> {
-        let mut class = key.id(db);
-        loop {
-            let data = hir::class_header(db, class)?;
-            if !data.is_source
-                || data
-                    .binary_name
-                    .split('$')
-                    .skip(1)
-                    .any(|part| part.starts_with(|ch: char| ch.is_ascii_digit()))
-            {
-                return None;
-            }
-            // Do not combine JSpecify with another scope-default convention:
-            // their rules need not agree about field types.
-            if data.annotations.iter().any(|name| {
-                let name = simple_annotation_name(name);
-                is_scope_annotation(name) && !matches!(name, "NullMarked" | "NullUnmarked")
-            }) {
-                return None;
-            }
-            if data
-                .annotations
-                .iter()
-                .any(|name| matches!(simple_annotation_name(name), "NullMarked" | "NullUnmarked"))
-            {
-                let file = hir::class_decl_file(db, class)?;
-                let node = hir::decl_header(db, file, data.decl?)?;
-                let modifiers = node.children().find_map(ast::ModifierList::cast)?;
-                let mut scope = hir::TypeScope::class_header(db, class);
-                scope.annotation_name = true;
-                let mut marker = None;
-                for annotation in modifiers.annotations() {
-                    let name = annotation.name()?;
-                    let simple = name.name_ref()?.text();
-                    if !matches!(simple.as_str(), "NullMarked" | "NullUnmarked") {
-                        continue;
-                    }
-                    if annotation
-                        .arg_list()
-                        .is_some_and(|args| args.args().next().is_some())
-                    {
-                        return None;
-                    }
-                    let hir::TypeNs::Class(annotation_class) =
-                        hir::resolve_type_path(db, &scope, &name.segments())?
-                    else {
-                        return None;
-                    };
-                    if hir::class_header(db, annotation_class)?.kind != hir::ClassKind::Annotation {
-                        return None;
-                    }
-                    let marked = match &*annotation_class.binary_name(db) {
-                        "org/jspecify/annotations/NullMarked" => true,
-                        "org/jspecify/annotations/NullUnmarked" => false,
-                        _ => return None,
-                    };
-                    if marker.replace(marked).is_some() {
-                        return None;
-                    }
+    let prove =
+        || -> Option<bool> {
+            let mut class = key.id(db);
+            loop {
+                let data = hir::class_header(db, class)?;
+                if !data.is_source
+                    || data
+                        .binary_name
+                        .split('$')
+                        .skip(1)
+                        .any(|part| part.starts_with(|ch: char| ch.is_ascii_digit()))
+                {
+                    return None;
                 }
-                // The nearest annotation overrides every enclosing default.
-                return marker;
+                if data.annotations.iter().any(|name| {
+                    let name = simple_annotation_name(name);
+                    is_scope_annotation(name) && !matches!(name, "NullMarked" | "NullUnmarked")
+                }) {
+                    return None;
+                }
+                if data.annotations.iter().any(|name| {
+                    matches!(simple_annotation_name(name), "NullMarked" | "NullUnmarked")
+                }) {
+                    let file = hir::class_decl_file(db, class)?;
+                    let node = hir::decl_header(db, file, data.decl?)?;
+                    let modifiers = node.children().find_map(ast::ModifierList::cast)?;
+                    let scope = hir::TypeScope::class_header(db, class);
+                    // The nearest annotation overrides every enclosing default.
+                    return Some(
+                        resolved_jspecify_mark(db, scope, Some(modifiers)) == JspecifyMark::Marked,
+                    );
+                }
+                if let Some(outer) = hir::outer_class(db, class) {
+                    class = outer;
+                } else {
+                    let file = hir::class_source_file(db, class)?;
+                    return Some(known_jspecify_package_or_module_default(
+                        db,
+                        file,
+                        data.package(),
+                    ));
+                }
             }
-            class = hir::outer_class(db, class)?;
-        }
-    };
+        };
     prove().unwrap_or(false)
 }
 
