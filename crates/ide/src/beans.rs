@@ -2285,6 +2285,253 @@ class AmbiguousImport {
     }
 
     #[test]
+    fn spring_enum_qualifiers_resolve_only_proven_static_on_demand_constants() {
+        let fx = test_fixture::fixture(
+            r#"
+//- /java/lang/Object.java
+package java.lang; public class Object {}
+//- /java/lang/Enum.java
+package java.lang; public abstract class Enum<E extends Enum<E>> {}
+//- /java/lang/String.java
+package java.lang; public final class String {}
+//- /java/lang/annotation/Annotation.java
+package java.lang.annotation; public interface Annotation {}
+//- /java/lang/annotation/Retention.java
+package java.lang.annotation; public @interface Retention { RetentionPolicy value(); }
+//- /java/lang/annotation/RetentionPolicy.java
+package java.lang.annotation; public enum RetentionPolicy { SOURCE, CLASS, RUNTIME }
+//- /org/springframework/beans/factory/annotation/Qualifier.java
+package org.springframework.beans.factory.annotation; public @interface Qualifier { String value() default ""; }
+//- /org/springframework/beans/factory/annotation/Autowired.java
+package org.springframework.beans.factory.annotation; public @interface Autowired {}
+//- /org/springframework/stereotype/Component.java
+package org.springframework.stereotype; public @interface Component { String value() default ""; }
+//- /q/Region.java
+package q; public enum Region { EAST, WEST, NORTH }
+//- /competing/VisibleBase.java
+package competing; public class VisibleBase { public static final int EAST=1; }
+//- /competing/Inherited.java
+package competing; public class Inherited extends VisibleBase {}
+//- /competing/Hidden.java
+package competing; public class Hidden { private static final int EAST=1; static final int WEST=2; protected static final int NORTH=3; }
+//- /competing/OtherBase.java
+package competing; public class OtherBase { public static final int SOUTH=1; }
+//- /competing/NoConflict.java
+package competing; public class NoConflict extends OtherBase {}
+//- /competing/Instance.java
+package competing; public class Instance { public int EAST; }
+//- /competing/Hides.java
+package competing; public class Hides extends VisibleBase { public int EAST; }
+//- /competing/Left.java
+package competing; public interface Left { int EAST=1; }
+//- /competing/Right.java
+package competing; public interface Right { int EAST=2; }
+//- /competing/Both.java
+package competing; public class Both implements Left,Right {}
+//- /competing/Incomplete.java
+package competing; public class Incomplete extends Missing {}
+//- /competing/CyclicA.java
+package competing; public class CyclicA extends CyclicB {}
+//- /competing/CyclicB.java
+package competing; public class CyclicB extends CyclicA {}
+//- /wild/Mode.java
+package wild;
+import static q.Region.*;
+import static competing.NoConflict.*;
+import java.lang.annotation.*;
+import org.springframework.beans.factory.annotation.Qualifier;
+@Qualifier @Retention(RetentionPolicy.RUNTIME)
+public @interface Mode { q.Region region() default EAST; }
+//- /wild/Service.java
+package wild; public interface Service {}
+//- /wild/Beans.java
+package wild;
+import static q.Region.*;
+import org.springframework.stereotype.Component;
+@Component @Mode class East implements Service {}
+@Component @Mode(region=WEST) class West implements Service {}
+@Component @Mode(region=NORTH) class North implements Service {}
+//- /wild/Consumer.java
+package wild;
+import static q.Region.*;
+import static q.Region.*;
+import static competing.Hidden.*;
+import static competing.NoConflict.*;
+import static competing.Instance.*;
+import static competing.Hides.*;
+import org.springframework.beans.factory.annotation.Autowired;
+class Consumer {
+ @Autowired @Mode Service defaults;
+ @Autowired @Mode(region=EAST) Service east;
+ @Autowired @Mode(region=WEST) Service west;
+ @Autowired @Mode(region=NORTH) Service north;
+}
+//- /wild/ExplicitWins.java
+package wild;
+import static q.Region.EAST;
+import static competing.Inherited.*;
+import org.springframework.beans.factory.annotation.Autowired;
+class ExplicitWins { @Autowired @Mode(region=EAST) Service target; }
+//- /wild/InheritedConflict.java
+package wild;
+import static q.Region.*;
+import static competing.Inherited.*;
+import org.springframework.beans.factory.annotation.Autowired;
+class InheritedConflict { @Autowired @Mode(region=EAST) Service target; }
+//- /wild/AmbiguousOwner.java
+package wild;
+import static q.Region.*;
+import static competing.Both.*;
+import org.springframework.beans.factory.annotation.Autowired;
+class AmbiguousOwner { @Autowired @Mode(region=EAST) Service target; }
+//- /wild/MissingOwner.java
+package wild;
+import static q.Region.*;
+import static competing.DoesNotExist.*;
+import org.springframework.beans.factory.annotation.Autowired;
+class MissingOwner { @Autowired @Mode(region=EAST) Service target; }
+//- /wild/IncompleteOwner.java
+package wild;
+import static q.Region.*;
+import static competing.Incomplete.*;
+import org.springframework.beans.factory.annotation.Autowired;
+class IncompleteOwner { @Autowired @Mode(region=EAST) Service target; }
+//- /wild/CyclicOwner.java
+package wild;
+import static q.Region.*;
+import static competing.CyclicA.*;
+import org.springframework.beans.factory.annotation.Autowired;
+class CyclicOwner { @Autowired @Mode(region=EAST) Service target; }
+//- /wild/LexicalConflict.java
+package wild;
+import static q.Region.*;
+import org.springframework.beans.factory.annotation.Autowired;
+class LexicalConflict extends competing.VisibleBase { @Autowired @Mode(region=EAST) Service target; }
+//- /wild/LexicalIncomplete.java
+package wild;
+import static q.Region.*;
+import org.springframework.beans.factory.annotation.Autowired;
+class LexicalIncomplete extends Missing { @Autowired @Mode(region=EAST) Service target; }
+//- /competing/SamePackageProtected.java
+package competing;
+import static q.Region.*;
+import static competing.Hidden.*;
+import org.springframework.beans.factory.annotation.Autowired;
+class SamePackageProtected { @Autowired @wild.Mode(region=NORTH) wild.Service target; }
+"#,
+        );
+        let targets = |path: &str| {
+            let file = fx.file_by_path(path);
+            let markers = super::bean_markers(&fx.db, file.source);
+            let mut actual: Vec<_> = markers
+                .iter()
+                .filter(|m| m.direction == super::BeanMarkerDirection::ToBean)
+                .map(|m| {
+                    assert_eq!(m.targets.len(), 1, "{m:?}");
+                    assert!(m.targets[0].resolved, "{m:?}");
+                    (
+                        m.name.to_string(),
+                        m.targets[0].label.split(" · ").next().unwrap().to_owned(),
+                    )
+                })
+                .collect();
+            actual.sort_unstable();
+            actual
+        };
+        assert_eq!(
+            targets("/wild/Consumer.java"),
+            [
+                ("defaults".into(), "east".into()),
+                ("east".into(), "east".into()),
+                ("north".into(), "north".into()),
+                ("west".into(), "west".into())
+            ]
+        );
+        assert_eq!(
+            targets("/wild/ExplicitWins.java"),
+            [("target".into(), "east".into())]
+        );
+        for path in [
+            "/wild/InheritedConflict.java",
+            "/wild/AmbiguousOwner.java",
+            "/wild/MissingOwner.java",
+            "/wild/IncompleteOwner.java",
+            "/wild/CyclicOwner.java",
+            "/wild/LexicalConflict.java",
+            "/wild/LexicalIncomplete.java",
+            "/competing/SamePackageProtected.java",
+        ] {
+            assert!(targets(path).is_empty(), "{path}");
+        }
+    }
+
+    #[test]
+    fn spring_enum_wildcards_remain_conservative_in_named_modules() {
+        let fx = test_fixture::fixture(
+            r#"
+//- /module-info.java
+module sample {}
+//- /java/lang/Object.java
+package java.lang; public class Object {}
+//- /java/lang/Enum.java
+package java.lang; public abstract class Enum<E extends Enum<E>> {}
+//- /java/lang/String.java
+package java.lang; public final class String {}
+//- /java/lang/annotation/Annotation.java
+package java.lang.annotation; public interface Annotation {}
+//- /java/lang/annotation/Retention.java
+package java.lang.annotation; public @interface Retention { RetentionPolicy value(); }
+//- /java/lang/annotation/RetentionPolicy.java
+package java.lang.annotation; public enum RetentionPolicy { SOURCE, CLASS, RUNTIME }
+//- /org/springframework/beans/factory/annotation/Qualifier.java
+package org.springframework.beans.factory.annotation; public @interface Qualifier { String value() default ""; }
+//- /org/springframework/beans/factory/annotation/Autowired.java
+package org.springframework.beans.factory.annotation; public @interface Autowired {}
+//- /org/springframework/stereotype/Component.java
+package org.springframework.stereotype; public @interface Component { String value() default ""; }
+//- /q/Region.java
+package q; public enum Region { EAST }
+//- /q/Mode.java
+package q;
+import java.lang.annotation.*;
+import org.springframework.beans.factory.annotation.Qualifier;
+@Qualifier @Retention(RetentionPolicy.RUNTIME)
+public @interface Mode { Region region() default Region.EAST; }
+//- /demo/Service.java
+package demo; public interface Service {}
+//- /demo/Beans.java
+package demo;
+import q.*;
+import org.springframework.stereotype.Component;
+@Component @Mode(region=Region.EAST) class East implements Service {}
+//- /demo/Consumer.java
+package demo;
+import static q.Region.*;
+import org.springframework.beans.factory.annotation.Autowired;
+class Consumer { @Autowired @q.Mode(region=EAST) Service target; }
+//- /demo/ExplicitConsumer.java
+package demo;
+import static q.Region.EAST;
+import org.springframework.beans.factory.annotation.Autowired;
+class ExplicitConsumer { @Autowired @q.Mode(region=EAST) Service target; }
+//- /demo/OtherModule.java
+package demo; class OtherModule {}
+"#,
+        );
+        let consumer = fx.file_by_path("/demo/Consumer.java").source;
+        let explicit = fx.file_by_path("/demo/ExplicitConsumer.java").source;
+        assert!(!super::bean_markers(&fx.db, consumer)
+            .iter()
+            .any(|marker| marker.direction == super::BeanMarkerDirection::ToBean));
+        let markers = super::bean_markers(&fx.db, explicit);
+        assert!(markers.iter().any(|marker| {
+            marker.direction == super::BeanMarkerDirection::ToBean
+                && marker.targets.len() == 1
+                && marker.targets[0].resolved
+        }));
+    }
+
+    #[test]
     fn explicit_spring_profiles_filter_in_application_context_and_preserve_unknown_mode() {
         use base_db::{
             salsa::Setter, workspace, Dependency, DependencyTarget, FileEntry, ModuleData,
