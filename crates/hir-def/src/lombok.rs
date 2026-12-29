@@ -331,6 +331,92 @@ fn capitalize(name: &str) -> String {
     }
 }
 
+// Lombok capitalizes Java UTF-16 code units, not a Unicode string's
+// full uppercase expansion. Java's simple uppercase/titlecase mappings
+// differ from Rust's full uppercase for a handful of BMP characters.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) enum Capitalization {
+    #[default]
+    Basic,
+    BeanSpec,
+}
+
+impl Capitalization {
+    fn capitalize(self, name: &str) -> String {
+        let mut chars = name.chars();
+        let Some(first) = chars.next() else {
+            return String::new();
+        };
+        if first.len_utf16() != 1 || !first.is_lowercase() {
+            return name.to_owned();
+        }
+        let rest = chars.as_str();
+        let second = chars.next();
+        let second_upper = second.is_some_and(|c| c.len_utf16() == 1 && c.is_uppercase());
+        if self == Self::BeanSpec && second_upper {
+            return name.to_owned();
+        }
+        let use_upper = chars.next().is_some()
+            && (second.is_some_and(is_titlecase) || self == Self::Basic && second_upper);
+        let c = if use_upper {
+            java_simple_uppercase(first)
+        } else {
+            java_simple_titlecase(first)
+        };
+        let mut result = String::with_capacity(name.len());
+        result.push(c);
+        result.push_str(rest);
+        result
+    }
+}
+
+fn is_titlecase(c: char) -> bool {
+    matches!(c, '\u{1c5}' | '\u{1c8}' | '\u{1cb}' | '\u{1f2}'
+        | '\u{1f88}'..='\u{1f8f}' | '\u{1f98}'..='\u{1f9f}' | '\u{1fa8}'..='\u{1faf}'
+        | '\u{1fbc}' | '\u{1fcc}' | '\u{1ffc}')
+}
+
+fn java_simple_uppercase(c: char) -> char {
+    match c {
+        // Greek vowels with ypogegrammeni have a one-character uppercase
+        // even though their full uppercase mapping expands.
+        '\u{1f80}'..='\u{1f87}' | '\u{1f90}'..='\u{1f97}' | '\u{1fa0}'..='\u{1fa7}' => {
+            char::from_u32(c as u32 + 8).unwrap_or(c)
+        }
+        '\u{1fb3}' => '\u{1fbc}',
+        '\u{1fc3}' => '\u{1fcc}',
+        '\u{1ff3}' => '\u{1ffc}',
+        _ => {
+            let mut upper = c.to_uppercase();
+            let first = upper.next().unwrap_or(c);
+            if upper.next().is_none() {
+                first
+            } else {
+                c
+            }
+        }
+    }
+}
+
+fn java_simple_titlecase(c: char) -> char {
+    match c {
+        // Latin digraphs have distinct titlecase characters.
+        '\u{1c6}' => '\u{1c5}',
+        '\u{1c9}' => '\u{1c8}',
+        '\u{1cc}' => '\u{1cb}',
+        '\u{1f3}' => '\u{1f2}',
+        // Mkhedruli has an uppercase form but no titlecase mapping.
+        '\u{10d0}'..='\u{10fa}' | '\u{10fd}'..='\u{10ff}' => c,
+        _ => java_simple_uppercase(c),
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct AccessorNaming {
+    no_is_prefix: bool,
+    capitalization: Capitalization,
+}
+
 fn is_boolean(ty: &TypeRef) -> bool {
     matches!(ty, TypeRef::Primitive(PrimitiveType::Boolean))
 }
@@ -346,42 +432,43 @@ fn boolean_property(name: &str) -> Option<&str> {
     .then_some(rest)
 }
 
-fn getter_name(field: &FieldData, no_is_prefix: bool) -> Name {
-    if is_boolean(&field.ty) && !no_is_prefix {
+fn getter_name(field: &FieldData, naming: AccessorNaming) -> Name {
+    if is_boolean(&field.ty) && !naming.no_is_prefix {
         match boolean_property(&field.name) {
             Some(_) => field.name.clone(),
-            None => Name::new(format!("is{}", capitalize(&field.name))),
+            None => Name::new(format!(
+                "is{}",
+                naming.capitalization.capitalize(&field.name)
+            )),
         }
     } else {
-        Name::new(format!("get{}", capitalize(&field.name)))
+        Name::new(format!(
+            "get{}",
+            naming.capitalization.capitalize(&field.name)
+        ))
     }
 }
 
-fn accessor_suffix(field: &FieldData, no_is_prefix: bool) -> String {
+fn accessor_suffix(field: &FieldData, naming: AccessorNaming) -> String {
     match boolean_property(&field.name) {
-        Some(rest) if is_boolean(&field.ty) && !no_is_prefix => rest.to_owned(),
-        _ => capitalize(&field.name),
+        Some(rest) if is_boolean(&field.ty) && !naming.no_is_prefix => rest.to_owned(),
+        _ => naming.capitalization.capitalize(&field.name),
     }
 }
 
-fn setter_name(field: &FieldData, no_is_prefix: bool) -> Name {
-    Name::new(format!("set{}", accessor_suffix(field, no_is_prefix)))
+fn setter_name(field: &FieldData, naming: AccessorNaming) -> Name {
+    Name::new(format!("set{}", accessor_suffix(field, naming)))
 }
 
-fn with_name(field: &FieldData, no_is_prefix: bool) -> Name {
-    Name::new(format!("with{}", accessor_suffix(field, no_is_prefix)))
+fn with_name(field: &FieldData, naming: AccessorNaming) -> Name {
+    Name::new(format!("with{}", accessor_suffix(field, naming)))
 }
 
-// Accessor rename/reference handling needs the same per-file boolean naming
-// convention as member synthesis. Avoid querying config for non-boolean fields.
-fn no_is_prefix_in_class(
-    db: &dyn base_db::Db,
-    class: crate::data::ClassId,
-    field: &FieldData,
-) -> bool {
-    is_boolean(&field.ty)
-        && crate::index::class_source_file(db, class)
-            .is_some_and(|file| crate::index::lombok_config(db, file.dir(db).clone()).no_is_prefix)
+// Use the same per-file naming configuration for synthesis and refactoring.
+fn accessor_naming_in_class(db: &dyn base_db::Db, class: crate::data::ClassId) -> AccessorNaming {
+    crate::index::class_source_file(db, class).map_or_else(AccessorNaming::default, |file| {
+        crate::index::lombok_config(db, file.dir(db).clone()).accessor_naming()
+    })
 }
 
 /// 从字段合成出来的访问器的种类（名字怎样由字段名推出来）。
@@ -398,9 +485,15 @@ pub enum AccessorKind {
 }
 
 impl AccessorKind {
+    /// A field rename must not leave configured generated names behind when
+    /// it cannot determine how to rename a particular accessor.
+    pub fn uses_beanspec_in_class(db: &dyn base_db::Db, class: crate::data::ClassId) -> bool {
+        accessor_naming_in_class(db, class).capitalization == Capitalization::BeanSpec
+    }
+
     /// 合成方法 `method` 是字段 `field` 的哪种访问器。
     pub fn of(field: &FieldData, method: &MethodData) -> Option<AccessorKind> {
-        Self::of_with_config(field, method, false)
+        Self::of_with_config(field, method, AccessorNaming::default())
     }
 
     pub fn of_in_class(
@@ -409,16 +502,20 @@ impl AccessorKind {
         field: &FieldData,
         method: &MethodData,
     ) -> Option<Self> {
-        Self::of_with_config(field, method, no_is_prefix_in_class(db, class, field))
+        Self::of_with_config(field, method, accessor_naming_in_class(db, class))
     }
 
-    fn of_with_config(field: &FieldData, method: &MethodData, no_is_prefix: bool) -> Option<Self> {
+    fn of_with_config(
+        field: &FieldData,
+        method: &MethodData,
+        naming: AccessorNaming,
+    ) -> Option<Self> {
         let arity = method.params.len();
-        if arity == 0 && method.name == getter_name(field, no_is_prefix) {
+        if arity == 0 && method.name == getter_name(field, naming) {
             Some(AccessorKind::Getter)
-        } else if arity == 1 && method.name == setter_name(field, no_is_prefix) {
+        } else if arity == 1 && method.name == setter_name(field, naming) {
             Some(AccessorKind::Setter)
-        } else if arity == 1 && method.name == with_name(field, no_is_prefix) {
+        } else if arity == 1 && method.name == with_name(field, naming) {
             Some(AccessorKind::Wither)
         } else if arity <= 1 && method.name == field.name {
             Some(AccessorKind::SameName)
@@ -429,7 +526,7 @@ impl AccessorKind {
 
     /// 字段（按它的名字和类型）对应的这种访问器的名字。
     pub fn name_for(self, field: &FieldData) -> Name {
-        self.name_for_with_config(field, false)
+        self.name_for_with_config(field, AccessorNaming::default())
     }
 
     pub fn name_for_in_class(
@@ -438,14 +535,14 @@ impl AccessorKind {
         class: crate::data::ClassId,
         field: &FieldData,
     ) -> Name {
-        self.name_for_with_config(field, no_is_prefix_in_class(db, class, field))
+        self.name_for_with_config(field, accessor_naming_in_class(db, class))
     }
 
-    fn name_for_with_config(self, field: &FieldData, no_is_prefix: bool) -> Name {
+    fn name_for_with_config(self, field: &FieldData, naming: AccessorNaming) -> Name {
         match self {
-            AccessorKind::Getter => getter_name(field, no_is_prefix),
-            AccessorKind::Setter => setter_name(field, no_is_prefix),
-            AccessorKind::Wither => with_name(field, no_is_prefix),
+            AccessorKind::Getter => getter_name(field, naming),
+            AccessorKind::Setter => setter_name(field, naming),
+            AccessorKind::Wither => with_name(field, naming),
             AccessorKind::SameName => field.name.clone(),
         }
     }
@@ -453,7 +550,7 @@ impl AccessorKind {
     /// 反推：要让这种访问器叫 `accessor`，字段应当叫什么。推不出来（前缀不对、
     /// 剩下的部分为空）时返回 `None`。`field` 提供类型和原来的命名风格。
     pub fn field_name_for(self, field: &FieldData, accessor: &str) -> Option<Name> {
-        self.field_name_for_with_config(field, accessor, false)
+        self.field_name_for_with_config(field, accessor, AccessorNaming::default())
     }
 
     pub fn field_name_for_in_class(
@@ -463,24 +560,24 @@ impl AccessorKind {
         field: &FieldData,
         accessor: &str,
     ) -> Option<Name> {
-        self.field_name_for_with_config(field, accessor, no_is_prefix_in_class(db, class, field))
+        self.field_name_for_with_config(field, accessor, accessor_naming_in_class(db, class))
     }
 
     fn field_name_for_with_config(
         self,
         field: &FieldData,
         accessor: &str,
-        no_is_prefix: bool,
+        naming: AccessorNaming,
     ) -> Option<Name> {
         let rest = match self {
             AccessorKind::SameName => return Some(Name::new(accessor)),
             AccessorKind::Getter => accessor
                 .strip_prefix("get")
-                .filter(|_| !is_boolean(&field.ty) || no_is_prefix)
+                .filter(|_| !is_boolean(&field.ty) || naming.no_is_prefix)
                 .or_else(|| {
                     accessor
                         .strip_prefix("is")
-                        .filter(|_| is_boolean(&field.ty) && !no_is_prefix)
+                        .filter(|_| is_boolean(&field.ty) && !naming.no_is_prefix)
                 }),
             AccessorKind::Setter => accessor.strip_prefix("set"),
             AccessorKind::Wither => accessor.strip_prefix("with"),
@@ -503,13 +600,17 @@ impl AccessorKind {
         } else {
             [plain, prefixed]
         };
-        candidates.into_iter().map(Name::new).find(|candidate| {
-            let renamed = FieldData {
-                name: candidate.clone(),
-                ..field.clone()
-            };
-            self.name_for_with_config(&renamed, no_is_prefix) == accessor
-        })
+        candidates
+            .into_iter()
+            .chain((naming.capitalization == Capitalization::BeanSpec).then(|| rest.to_owned()))
+            .map(Name::new)
+            .find(|candidate| {
+                let renamed = FieldData {
+                    name: candidate.clone(),
+                    ..field.clone()
+                };
+                self.name_for_with_config(&renamed, naming) == accessor
+            })
     }
 }
 
@@ -525,6 +626,8 @@ pub struct LombokConfig {
     pub fluent: Option<bool>,
     /// `lombok.accessors.prefix`（`+=` 追加、`-=` 删除、`clear` 清空）
     pub prefixes: Vec<String>,
+    /// `lombok.accessors.capitalization` (basic by default).
+    pub(crate) capitalization: Capitalization,
     /// `lombok.getter.noIsPrefix`：boolean 字段的 getter、setter、wither 命名同普通字段
     pub no_is_prefix: bool,
     /// `lombok.log.fieldName`
@@ -552,6 +655,13 @@ pub struct LombokConfig {
 }
 
 impl LombokConfig {
+    fn accessor_naming(&self) -> AccessorNaming {
+        AccessorNaming {
+            no_is_prefix: self.no_is_prefix,
+            capitalization: self.capitalization,
+        }
+    }
+
     /// 文件里写了 `config.stopBubbling = true`：再往上的目录里的 `lombok.config` 不再生效。
     pub fn stops_bubbling(text: &str) -> bool {
         config_lines(text).any(|line| {
@@ -584,6 +694,9 @@ impl LombokConfig {
                     "lombok.accessors.chain" => self.chain = None,
                     "lombok.accessors.fluent" => self.fluent = None,
                     "lombok.accessors.prefix" => self.prefixes.clear(),
+                    "lombok.accessors.capitalization" => {
+                        self.capitalization = Capitalization::Basic
+                    }
                     "lombok.getter.noisprefix" => self.no_is_prefix = false,
                     "lombok.log.fieldname" => self.log_field_name = None,
                     "lombok.log.fieldisstatic" => self.log_field_is_instance = false,
@@ -612,6 +725,13 @@ impl LombokConfig {
             match (config_key(key).as_str(), op) {
                 ("lombok.accessors.chain", '=') => self.chain = Some(flag),
                 ("lombok.accessors.fluent", '=') => self.fluent = Some(flag),
+                ("lombok.accessors.capitalization", '=') => match raw {
+                    "BASIC" | "basic" | "Basic" => self.capitalization = Capitalization::Basic,
+                    "BEANSPEC" | "beanspec" | "Beanspec" => {
+                        self.capitalization = Capitalization::BeanSpec;
+                    }
+                    _ => {} // Invalid enum values leave inherited configuration intact.
+                },
                 ("lombok.accessors.prefix", '+') => {
                     if !self.prefixes.iter().any(|p| p == value) {
                         self.prefixes.push(value.to_owned());
@@ -754,6 +874,50 @@ fn declared(data: &ClassData, name: &str, arity: usize) -> bool {
     data.methods
         .iter()
         .any(|m| !m.is_constructor && m.name == name && m.params.len() == arity)
+}
+
+// Lombok checks for existing methods without regard to case for ordinary
+// accessors, unlike the builder's exact-name check. Keep the existing ASCII
+// basic-mode behavior, but do not introduce phantom methods when beanspec or
+// Java's Unicode capitalization changes the generated spelling.
+fn declared_accessor(
+    data: &ClassData,
+    name: &str,
+    arity: usize,
+    capitalization: Capitalization,
+) -> bool {
+    if capitalization == Capitalization::Basic && name.is_ascii() {
+        return declared(data, name, arity);
+    }
+    let same_name = |other: &str| {
+        if name.eq_ignore_ascii_case(other) {
+            return true;
+        }
+        if name.is_ascii() && other.is_ascii() {
+            return false;
+        }
+        let mut a = name.chars();
+        let mut b = other.chars();
+        loop {
+            match (a.next(), b.next()) {
+                (None, None) => return true,
+                (Some(a), Some(b)) => {
+                    let upper_a = java_simple_uppercase(a);
+                    let upper_b = java_simple_uppercase(b);
+                    if a != b
+                        && upper_a != upper_b
+                        && upper_a.to_lowercase().next() != upper_b.to_lowercase().next()
+                    {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+    };
+    data.methods
+        .iter()
+        .any(|m| !m.is_constructor && m.params.len() == arity && same_name(&m.name))
 }
 
 fn method(
@@ -1185,13 +1349,19 @@ fn add_builder_fields(builder: &mut ClassData, params: &[BuilderParam]) {
 }
 
 /// 构建器上每个设置项的方法（`@Singular` 的是逐个添加、整批添加和清空三个），都返回 `ret`。
-fn add_setters(builder: &mut ClassData, params: Vec<BuilderParam>, prefix: &str, ret: &TypeRef) {
+fn add_setters(
+    builder: &mut ClassData,
+    params: Vec<BuilderParam>,
+    prefix: &str,
+    ret: &TypeRef,
+    capitalization: Capitalization,
+) {
     add_builder_fields(builder, &params);
     let setter = |name: &str| -> Name {
         if prefix.is_empty() {
             Name::new(name)
         } else {
-            Name::new(format!("{prefix}{}", capitalize(name)))
+            Name::new(format!("{prefix}{}", capitalization.capitalize(name)))
         }
     };
     let mut push = |name: Name, params: Vec<ParamData>, decl: Option<u32>| {
@@ -1241,7 +1411,7 @@ fn add_setters(builder: &mut ClassData, params: Vec<BuilderParam>, prefix: &str,
             push(setter(&p.name), vec![param(&p.name, collection)], p.decl);
         }
         push(
-            Name::new(format!("clear{}", capitalize(&p.name))),
+            Name::new(format!("clear{}", capitalization.capitalize(&p.name))),
             Vec::new(),
             p.decl,
         );
@@ -1257,6 +1427,7 @@ fn add_builder(
     spec: BuilderSpec<'_>,
     params: Vec<BuilderParam>,
     out: &mut Vec<ClassData>,
+    capitalization: Capitalization,
 ) {
     const KIND: &str = "Builder";
     let ann = spec.annotations;
@@ -1275,7 +1446,7 @@ fn add_builder(
     );
     let builder_ty = applied(&builder.binary_name, &spec.type_params);
     let prefix = option(ann, KIND, "setterPrefix").unwrap_or("");
-    add_setters(&mut builder, params, prefix, &builder_ty);
+    add_setters(&mut builder, params, prefix, &builder_ty, capitalization);
     let build_name = text_option(ann, KIND, "buildMethodName").unwrap_or("build");
     builder.methods.push(method(
         Name::new(build_name),
@@ -1374,6 +1545,7 @@ fn add_super_builder(
     params: Vec<BuilderParam>,
     members: &mut [Option<ClassData>],
     out: &mut Vec<ClassData>,
+    capitalization: Capitalization,
 ) {
     const KIND: &str = "SuperBuilder";
     let class_name = template.replace('*', &data.name);
@@ -1405,7 +1577,7 @@ fn add_super_builder(
         builder.superclass = Some(parent);
     }
     let prefix = option(ann, KIND, "setterPrefix").unwrap_or("");
-    add_setters(&mut builder, params, prefix, &type_var(&b));
+    add_setters(&mut builder, params, prefix, &type_var(&b), capitalization);
     let abstract_flags = |bits: u32| Modifiers(bits | Modifiers::ABSTRACT | Modifiers::SYNTHETIC);
     let mut self_method = method(
         Name::new("self"),
@@ -1869,9 +2041,9 @@ pub(crate) fn apply(
             let name = if style.fluent {
                 property.name.clone()
             } else {
-                getter_name(&property, config.no_is_prefix)
+                getter_name(&property, config.accessor_naming())
             };
-            if !declared(data, &name, 0) {
+            if !declared_accessor(data, &name, 0, config.capitalization) {
                 data.methods.push(method(
                     name,
                     Vec::new(),
@@ -1886,9 +2058,9 @@ pub(crate) fn apply(
             let name = if style.fluent {
                 property.name.clone()
             } else {
-                setter_name(&property, config.no_is_prefix)
+                setter_name(&property, config.accessor_naming())
             };
-            if !declared(data, &name, 1) {
+            if !declared_accessor(data, &name, 1, config.capitalization) {
                 // 链式设置方法返回 `this`；静态字段的设置方法没有 `this` 可返回
                 let ret = if style.chain && !is_static {
                     self_ty.clone()
@@ -1907,15 +2079,26 @@ pub(crate) fn apply(
         // 有初值的 final 字段没法 with
         let withable = !is_static && !(field.flags.is_final() && initialized(*idx));
         if let Some(bits) = wither.and_then(Level::bits).filter(|_| withable) {
-            let name = with_name(&property, config.no_is_prefix);
+            let name = with_name(&property, config.accessor_naming());
             // Lombok checks both withReady and withIsReady before generating the
             // default wither for boolean isReady, but only withIsReady when
             // noIsPrefix is set.
             let alternate_exists = !config.no_is_prefix
                 && is_boolean(&property.ty)
                 && boolean_property(&property.name).is_some()
-                && declared(data, &with_name(&property, true), 1);
-            if !alternate_exists && !declared(data, &name, 1) {
+                && declared_accessor(
+                    data,
+                    &with_name(
+                        &property,
+                        AccessorNaming {
+                            no_is_prefix: true,
+                            capitalization: config.capitalization,
+                        },
+                    ),
+                    1,
+                    config.capitalization,
+                );
+            if !alternate_exists && !declared_accessor(data, &name, 1, config.capitalization) {
                 data.methods.push(method(
                     name,
                     vec![field_param(field)],
@@ -2107,7 +2290,13 @@ pub(crate) fn apply(
                 decl: data.decl,
                 allow_to_builder: true,
             };
-            add_builder(data, spec, field_params(), &mut generated);
+            add_builder(
+                data,
+                spec,
+                field_params(),
+                &mut generated,
+                config.capitalization,
+            );
         } else if super_builder && data.kind == ClassKind::Class {
             add_super_builder(
                 data,
@@ -2116,6 +2305,7 @@ pub(crate) fn apply(
                 field_params(),
                 members,
                 &mut generated,
+                config.capitalization,
             );
         }
     }
@@ -2168,7 +2358,7 @@ pub(crate) fn apply(
             decl: m.decl,
             allow_to_builder: m.is_constructor,
         };
-        add_builder(data, spec, params, &mut generated);
+        add_builder(data, spec, params, &mut generated, config.capitalization);
     }
     generated
 }

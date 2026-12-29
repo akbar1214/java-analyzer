@@ -330,11 +330,22 @@ pub(crate) fn accessor_origin(db: &dyn Db, method: MethodId) -> Option<(FieldId,
 
 /// 字段的全部合成访问器（包括 Lombok 构建器类上的同名方法）。
 pub(crate) fn field_accessors(db: &dyn Db, field: FieldId) -> Vec<(MethodId, AccessorKind)> {
+    field_accessors_checked(db, field, false).unwrap_or_default()
+}
+
+// Configured capitalization can expose accessors that were previously not
+// resolved. Do not return a partial rename when the generated name depends on
+// a builder prefix, a singular collection, or another unmodeled transformation.
+fn field_accessors_checked(
+    db: &dyn Db,
+    field: FieldId,
+    reject_unmapped: bool,
+) -> Option<Vec<(MethodId, AccessorKind)>> {
     let Some(data) = class_data(db, field.class) else {
-        return Vec::new();
+        return Some(Vec::new());
     };
     let Some(field_data) = data.fields.get(field.idx as usize) else {
-        return Vec::new();
+        return Some(Vec::new());
     };
     let mut classes = vec![field.class];
     // 构建器的类名可以由 `lombok.config` 或 `builderClassName` 改掉，不按名字找
@@ -364,10 +375,12 @@ pub(crate) fn field_accessors(db: &dyn Db, field: FieldId) -> Vec<(MethodId, Acc
                     },
                     kind,
                 ));
+            } else if reject_unmapped {
+                return None;
             }
         }
     }
-    res
+    Some(res)
 }
 
 /// 手写的构建器里 Lombok 为字段 `field` 补的私有字段，以及它的名字比字段名多出的后缀
@@ -976,7 +989,18 @@ pub(crate) fn rename(
                     name: Name::new(new_name),
                     ..field_data
                 };
-                for (accessor, kind) in field_accessors(db, *field) {
+                let accessors = field_accessors_checked(
+                    db,
+                    *field,
+                    AccessorKind::uses_beanspec_in_class(db, field.class),
+                )
+                .ok_or_else(|| {
+                    base_db::trs!(
+                        "无法安全重命名这个字段生成的所有访问器",
+                        "Cannot safely rename all generated accessors of this field"
+                    )
+                })?;
+                for (accessor, kind) in accessors {
                     let accessor_name = kind.name_for_in_class(db, field.class, &renamed);
                     add_references_as(&Definition::Method(accessor), &accessor_name, &mut items);
                 }
