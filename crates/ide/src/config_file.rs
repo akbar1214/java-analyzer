@@ -2,7 +2,7 @@
 //! 键的类型、默认值、说明，以及跳到绑定它的 `@ConfigurationProperties` 成员（或依赖库里的类）。
 //! 从键出发查引用：Java 代码里引用这个键的地方。
 
-use base_db::{Db, ModuleId, ResourceFile};
+use base_db::{Db, ModuleId, ResourceFile, WindowGroup};
 use hir::{Definition, FieldId, MethodId};
 use ide_db::{
     javadoc::javadoc_to_markdown,
@@ -119,7 +119,8 @@ pub(crate) fn hover(
     offset: TextSize,
 ) -> Option<RangeInfo<HoverResult>> {
     let (key, range) = spring::config_key_at(&resource.name, &resource.text, offset)?;
-    let set = MetadataSet::load(db, hir::Platform::of_resource(db, resource));
+    let group = WindowGroup::of_resource(db, resource);
+    let set = MetadataSet::load(db, hir::Platform::of_resource(db, resource), group);
     let info = match set.resolve(&key) {
         KeyMatch::Property(property) | KeyMatch::Within(property) => property_hover(db, property),
         KeyMatch::Group(group) | KeyMatch::WithinGroup(group) => group_hover(group),
@@ -129,8 +130,13 @@ pub(crate) fn hover(
 }
 
 /// 补全条目的文档：按键找到配置项。
-pub(crate) fn resolve_key(db: &dyn Db, platform: hir::Platform, key: &str) -> Option<HoverResult> {
-    let set = MetadataSet::load(db, platform);
+pub(crate) fn resolve_key(
+    db: &dyn Db,
+    platform: hir::Platform,
+    group: WindowGroup,
+    key: &str,
+) -> Option<HoverResult> {
+    let set = MetadataSet::load(db, platform, group);
     set.property(key).map(|p| property_hover(db, p))
 }
 
@@ -176,7 +182,7 @@ pub(crate) fn goto_definition(
 ) -> Option<RangeInfo<Vec<NavigationTarget>>> {
     let (key, range) = spring::config_key_at(&resource.name, &resource.text, offset)?;
     let platform = hir::Platform::of_resource(db, resource);
-    let set = MetadataSet::load(db, platform);
+    let set = MetadataSet::load(db, platform, WindowGroup::of_resource(db, resource));
     let def = match set.resolve(&key) {
         KeyMatch::Property(property) | KeyMatch::Within(property) => match property.decl {
             Some(decl) => decl_definition(decl),
@@ -221,7 +227,8 @@ pub(crate) fn find_all_refs(
     let mut res = Vec::new();
     // 工作区里读配置键的位置已经按文件收集过（Spring 配置关联也用它）：这里只按
     // 键和模块可见性筛选，不要再解析、检查一遍每个 Java 文件。
-    for site in workspace_property_uses(db)
+    let group = WindowGroup::of_resource(db, resource);
+    for site in workspace_property_uses(db, base_db::workspace(db), group)
         .iter()
         .filter(|site| spring::canonical(&site.key) == wanted)
     {
@@ -230,7 +237,7 @@ pub(crate) fn find_all_refs(
             _ => continue,
         };
         let visible = *sees_resource.entry(module).or_insert_with(|| {
-            spring::navigation_resources(db, module)
+            spring::navigation_resources(db, module, group)
                 .iter()
                 .any(|r| r.file_id == resource.file_id)
         });

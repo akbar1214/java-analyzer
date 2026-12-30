@@ -5,7 +5,7 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use base_db::{workspace, Db, DependencyTarget, ModuleId, SourceFile};
+use base_db::{workspace, Db, DependencyTarget, ModuleId, SourceFile, WindowGroup};
 use syntax::{
     ast::{self, AstNode},
     SyntaxKind, SyntaxNode, TextRange, TextSize,
@@ -50,7 +50,7 @@ pub(crate) fn view_at(db: &dyn Db, file: SourceFile, offset: TextSize) -> Option
     }
     let name = literal_concat(&literal)?;
     let module = file_module(db, file.file_id(db));
-    let candidates = candidates(db, module, &name);
+    let candidates = candidates(db, module, hir::window_group(db, file), &name);
     (!candidates.is_empty()).then(|| ViewReference {
         range: token.text_range(),
         candidates,
@@ -137,7 +137,12 @@ fn in_view_controller(node: &SyntaxNode) -> bool {
     (has("Controller") || has("ControllerAdvice")) && !has("ResponseBody")
 }
 
-fn candidates(db: &dyn Db, module: Option<ModuleId>, name: &str) -> Vec<ViewCandidate> {
+fn candidates(
+    db: &dyn Db,
+    module: Option<ModuleId>,
+    group: WindowGroup,
+    name: &str,
+) -> Vec<ViewCandidate> {
     let mut res = Vec::new();
     let roots = module_roots(db, module);
     if let Some(path) = name.strip_prefix("forward:") {
@@ -157,7 +162,7 @@ fn candidates(db: &dyn Db, module: Option<ModuleId>, name: &str) -> Vec<ViewCand
     if name.is_empty() || name.starts_with("redirect:") {
         return res;
     }
-    let properties = ide_db::spring::config_properties(db, module);
+    let properties = ide_db::spring::config_properties(db, module, group);
     let values = |key: &str| -> Vec<String> {
         let key = ide_db::spring::canonical(key);
         let mut values: Vec<String> = Vec::new();

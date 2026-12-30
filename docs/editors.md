@@ -1170,7 +1170,8 @@ flag:
   "textDocument": { "uri": "file:///w/src/app/Dog.java" },
   "position": { "line": 4, "character": 16 },
   "scope": "sources",              // "sources" | "all"; default "sources"
-  "includeDeclaration": false
+  "includeDeclaration": false,
+  "skipUnrelatedModules": false    // default false; see below
 }
 ```
 
@@ -1198,6 +1199,14 @@ field query groups the field with its Lombok accessors and builder methods, and 
 record component with its accessor, so `kind` tells them apart. `scope: "sources"`
 searches workspace sources only; `"all"` also searches the dependencies. A position
 without a resolvable symbol returns `null`.
+
+`skipUnrelatedModules: true` is for a usage count shown next to a declaration. For a method, or
+the accessors counted with a field, the search leaves out the modules that neither depend on
+its class nor see another copy of it, which takes much less time in a large workspace. The
+number can be too low (see [Known limitations](limitations.md)), so do not decide with it
+whether code can be deleted or changed, and do not reuse the result for a list of usages.
+`textDocument/references` always searches everything. Servers that do not know the field ignore
+it.
 
 A server that declares `java-analyzer/findUsagesInLibraries` in
 `capabilities.experimental` searches every dependency on the class path for a symbol that
@@ -1369,6 +1378,21 @@ The adapter advertises `supportsExceptionOptions: true`. In addition to the glob
 |---|---|
 | `path` | Put fully qualified names in `path[].names` and use `$` for nested classes, as in `com.example.Outer$AppException`. An absent or empty path matches all exceptions. JDWP includes subclasses automatically. `negate: true` is unsupported. |
 | `breakMode` | `always` stops on caught and uncaught exceptions, `unhandled` and `userUnhandled` stop on uncaught exceptions, and `never` does not stop. |
+
+The adapter also advertises `supportsExtendedExceptionOptions: true` for these additions to
+standard DAP. An entry without them behaves as described above.
+
+| Field | Description |
+|---|---|
+| `classFilters` | Array of patterns for the class whose code throws. The adapter stops only if one matches. |
+| `classExclusionFilters` | Array of patterns for the class whose code throws. The adapter does not stop if one matches. |
+| `breakMode: "caught"` | Stops on caught exceptions only. An exception a framework catches is caught. |
+
+As in `stepFilters`, a pattern is an exact class name (`$` for nested classes) or has a single
+`*` at the start or end. An invalid pattern fails the request and keeps the previous settings.
+An entry uses one JVM exception request per `classFilters` pattern (one if there are none) for each
+loaded class it names in `path`, or in total if it has no `path`. A class loaded by several class
+loaders counts once for each.
 
 A class that is already loaded gets a verified breakpoint immediately. A class awaiting
 load is reported with `verified: false` and `reason: "pending"`. When it loads, the

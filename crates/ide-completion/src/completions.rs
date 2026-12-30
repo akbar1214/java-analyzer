@@ -824,7 +824,7 @@ pub(crate) fn types_in_scope(
     packages.push("java/lang".to_owned());
     // 模块导入带进来的包
     if !tree.module_imports.is_empty() {
-        let graph = hir::module_graph(db, ctx.platform);
+        let graph = hir::module_graph(db, ctx.file);
         for module in &tree.module_imports {
             for package in graph.imported_packages(module).unwrap_or_default() {
                 packages.push(package.to_string());
@@ -1027,7 +1027,7 @@ pub(crate) fn complete_module_name(
     ctx: &CompletionContext<'_>,
     qualifier: &[SmolStr],
 ) {
-    let graph = hir::module_graph(ctx.db, ctx.platform);
+    let graph = hir::module_graph(ctx.db, ctx.file);
     for name in graph.names() {
         let segments: Vec<&str> = name.split('.').collect();
         if segments.len() <= qualifier.len()
