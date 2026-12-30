@@ -29,7 +29,6 @@ mod annotation_targets;
 mod annotation_use;
 mod arrays;
 mod assignment;
-mod blank_final;
 mod boxing;
 mod bug_patterns;
 mod collections;
@@ -658,10 +657,16 @@ fn names_class_in_replaced_jar(view: &View<'_>, name: &str, range: TextRange) ->
     } else {
         let scope = hir::file_scope(view.db, view.file);
         scope.imports().iter().any(|import| {
-            !import.is_static
-                && !import.is_on_demand
+            !import.is_on_demand
                 && import.segments.last().is_some_and(|last| last == name)
-                && hir::class_in_replaced_jar(view.db, view.file, &import.segments)
+                && ((!import.is_static
+                    && hir::class_in_replaced_jar(view.db, view.file, &import.segments))
+                    || hir::explicit_import_in_replaced_jar(
+                        view.db,
+                        view.file,
+                        &import.segments,
+                        import.is_static,
+                    ) == Some(true))
         })
     };
     if !in_replaced_jar {
@@ -994,13 +999,6 @@ fn infer_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     ),
                     DiagnosticCode::InaccessibleMember,
                 ),
-                InferDiagnosticKind::CannotInferTypeVars { name, vars } => (
-                    base_db::tr!(
-                        "无法推断 `{name}` 的类型参数 {vars}：实参不是函数式接口",
-                        "Cannot infer type-variable(s) {vars} for `{name}`: argument is not a functional interface"
-                    ),
-                    DiagnosticCode::ArgumentMismatch,
-                ),
             };
             out.push(Diagnostic {
                 range: diag.range,
@@ -1042,13 +1040,14 @@ fn type_names_checkable(db: &dyn Db, file: SourceFile) -> bool {
     let tree = hir::item_tree(db, file);
     let on_demand_ok = tree.imports.iter().filter(|i| i.is_on_demand).all(|i| {
         package_exists(db, platform, &i.segments.join("/"))
-            || resolve_qualified_class(db, platform, &i.segments).is_some()
+            || resolve_qualified_class(db, platform, &i.segments)
+                .is_some_and(|class| !hir::only_in_library_file(db, file, class))
     });
     on_demand_ok
         && tree
             .module_imports
             .iter()
-            .all(|module| hir::module_graph(db, platform).get(module).is_some())
+            .all(|module| hir::module_graph(db, file).get(module).is_some())
 }
 
 /// 文件里声明的类型名、类型参数名，以及单类型 import 带进来的名字（解析不了的 import 已经
@@ -1070,7 +1069,8 @@ fn known_type_names(db: &dyn Db, file: SourceFile) -> Arc<FxHashSet<String>> {
                 return true;
             };
             let Some(class) = hir::resolve_import_class_visible(db, file, qualifier) else {
-                return true;
+                return hir::explicit_import_in_replaced_jar(db, file, &i.segments, true)
+                    .unwrap_or(true);
             };
             hir::member_type(db, class, last).is_none_or(|member| {
                 hir::class_header(db, member).is_none_or(|data| data.flags.is_static())
@@ -1424,6 +1424,7 @@ fn unresolved_qualified_names(
             Prefix::Package(package, true) => {
                 let qualified = format!("{package}/{text}");
                 if let Some(class) = hir::lookup_class(db, platform, &qualified)
+                    .filter(|&class| !hir::only_in_library_file(db, file, class))
                     .or_else(|| hir::lookup_class_from(db, Some(file), &qualified))
                 {
                     Prefix::Class(class)
@@ -1557,13 +1558,13 @@ fn import_diagnostics(
 
     let access = module_access::module_access(db, file);
     // Only files in a named module need the module graph.
-    let access_graph = access.as_ref().map(|_| hir::module_graph(db, platform));
+    let access_graph = access.as_ref().map(|_| hir::module_graph(db, file));
     for import in cu.imports() {
         let Some(name) = import.name() else { continue };
         // 模块导入：模块不存在、或者当前模块没有读取它时报错（类路径上一个模块也没有时说明没找到
         // JDK，不报）；不提示"未使用"
         if import.is_module() {
-            let graph = hir::module_graph(db, platform);
+            let graph = hir::module_graph(db, file);
             let module = name.text();
             if graph.get(&module).is_none() && !graph.is_empty() {
                 out.push(Diagnostic {
@@ -1627,6 +1628,9 @@ fn import_diagnostics(
             hir::resolve_import_class_visible(db, file, &segments).is_some()
                 || hir::class_in_replaced_jar(db, file, &segments)
         };
+        let resolved = resolved
+            || (!on_demand
+                && hir::explicit_import_in_replaced_jar(db, file, &segments, is_static).is_some());
         if !resolved && !borrowed_import(db, file, &segments, is_static, on_demand) {
             out.push(Diagnostic {
                 range: name.syntax().text_range(),
@@ -1779,7 +1783,7 @@ fn module_type_visibility_diagnostics(db: &dyn Db, file: SourceFile, out: &mut V
     let Some(access) = module_access::module_access(db, file) else {
         return;
     };
-    let graph = hir::module_graph(db, hir::Platform::of_file(db, file));
+    let graph = hir::module_graph(db, file);
     let sema = Semantics::new(db);
     let root = base_db::parse(db, file).syntax_node();
     // 同一个成员里已经写出来的类型：那里已经报过，目标类型不再重复报。
@@ -2509,7 +2513,8 @@ fn compute_diagnostics(
         .get(file.file_id(db))
         .is_some_and(|entry| matches!(entry.kind, FileKind::Workspace { .. }));
     // 没有 JDK 时连 `String` 都解析不了，语义诊断没有意义
-    let has_jdk = hir::lookup_class(db, platform, "java/lang/Object").is_some();
+    let has_jdk = hir::lookup_class(db, platform, "java/lang/Object")
+        .is_some_and(|class| !hir::only_in_library_file(db, file, class));
 
     // 各个整文件检查共用一次体节点定位和同一份语义缓存。
     let view = std::cell::LazyCell::new(|| View::file(db, file));
@@ -3693,6 +3698,7 @@ class JC implements IB { void m() { JC.super.g("x"); } }
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
             spring_active_profiles: None,
+            artifact: None,
             transitive_dependencies: false,
         };
         let count = roots
@@ -3928,6 +3934,7 @@ class JC implements IB { void m() { JC.super.g("x"); } }
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
             spring_active_profiles: None,
+            artifact: None,
             transitive_dependencies: false,
         };
         let project = ProjectGraph {
@@ -10870,6 +10877,100 @@ class Main {
     }
 
     #[test]
+    fn blank_final_reads_in_initialization_captures() {
+        let diags = check(
+            r#"
+class LambdaBefore {
+    final int before;
+    LambdaBefore() {
+        Runnable r = () -> { int v = before; };
+        before = 1;
+    }
+}
+class LambdaThisBefore {
+    final int thisBefore;
+    LambdaThisBefore() {
+        Runnable r = () -> { int v = this.thisBefore; };
+        thisBefore = 1;
+    }
+}
+class LambdaAfter {
+    final int after;
+    LambdaAfter() {
+        after = 1;
+        Runnable r = () -> { int v = after; };
+    }
+}
+class FieldLambda {
+    final int fieldBefore;
+    Runnable r = () -> { int v = fieldBefore; };
+    FieldLambda() { fieldBefore = 1; }
+}
+class StaticLambda {
+    static final int STATIC_BEFORE;
+    static Runnable r = () -> { int v = STATIC_BEFORE; };
+    static { STATIC_BEFORE = 1; }
+}
+class AnonymousBefore {
+    final int anonBefore;
+    AnonymousBefore() {
+        Object o = new Object() { int v = anonBefore; };
+        anonBefore = 1;
+    }
+}
+class AnonymousAfter {
+    final int anonAfter;
+    AnonymousAfter() {
+        anonAfter = 1;
+        Object o = new Object() { int v = anonAfter; };
+    }
+}
+class LocalClass {
+    final int localField;
+    LocalClass() {
+        class Local { int v = localField; }
+        Local l = new Local();
+        localField = 1;
+    }
+}
+class AnonymousMethod {
+    final int methodField;
+    AnonymousMethod() {
+        Runnable r = new Runnable() {
+            public void run() { int v = methodField; }
+        };
+        methodField = 1;
+    }
+}
+class QualifiedOther {
+    final int otherField;
+    QualifiedOther(QualifiedOther other) {
+        Runnable r = () -> { int v = other.otherField; };
+        otherField = 1;
+    }
+}
+"#,
+        );
+        let mut reads: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UninitializedVariable)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        reads.sort_unstable();
+        assert_eq!(
+            reads,
+            [
+                "STATIC_BEFORE",
+                "anonBefore",
+                "before",
+                "fieldBefore",
+                "thisBefore"
+            ],
+            "{diags:?}"
+        );
+    }
+
+    #[test]
     fn repeated_assignment_to_blank_finals() {
         let diags = check(
             r#"
@@ -11290,6 +11391,60 @@ class Main<E> {
             .map(|(_, text)| text.as_str())
             .collect();
         assert_eq!(unchecked, ["raw", "add", "List<String>", "T"], "{diags:?}");
+    }
+
+    #[test]
+    fn unchecked_explicit_lambda_parameter_types() {
+        let diags = check(
+            r#"
+import java.util.List;
+interface Consume<T> { void accept(T value); }
+interface Both<T, U> { void accept(T first, U second); }
+class Main {
+    static void take(List<String> v) {}
+    void explicit() {
+        Consume<List> first = (List raw) -> {
+            raw.add("x");
+            List<String> copy = raw;
+            take(raw);
+        };
+        Both<List, List<String>> second = (List raw, List<String> typed) -> {
+            typed = raw;
+            raw.add("y");
+        };
+        Consume<List<String>> typed = (List<String> values) -> values.add("safe");
+        Consume<List<?>> wildcard = (List<?> values) -> { List<?> same = values; values.size(); };
+        Consume<List> rawSafe = (List values) -> { List<?> same = values; values.size(); };
+        Consume<? super List> ground = (List raw) -> raw.add("ground");
+        Consume<List> implicit = raw -> raw.add("implicit");
+        Consume<List> inferred = (var raw) -> raw.add("var");
+        @SuppressWarnings("unchecked") Consume<List> suppressed = (List raw) -> raw.add("suppressed");
+    }
+    @SuppressWarnings("unchecked")
+    void methodSuppressed() {
+        Consume<List> suppressed = (List raw) -> { raw.add("x"); List<String> copy=raw; };
+    }
+    void parameterSuppression() {
+        Consume<List> p = (@SuppressWarnings("unchecked") List raw) -> raw.add("param");
+    }
+    void nested() {
+        Consume<List> c = (List raw) -> {
+            Runnable nested = () -> raw.add("nested");
+        };
+    }
+}
+"#,
+        );
+        let warnings: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::Unchecked)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            warnings,
+            ["add", "raw", "take", "raw", "raw", "add", "add", "add", "add"],
+            "{diags:?}"
+        );
     }
 
     #[test]
@@ -14630,6 +14785,19 @@ public @interface Repeatable { Class<?> value(); }
         assert_eq!(count(DiagnosticCode::UninitializedFinalField), 0);
     }
 
+    /// 走不到的循环每层都要走两轮，不记住结果就要走 2 的 40 次方遍。
+    #[test]
+    fn nested_loops_are_not_walked_exponentially() {
+        let depth = 40;
+        let text = format!(
+            "class X {{ void f(boolean b) {{ int x = 0; {} {} Runnable r = () -> System.out.println(x); }} }}",
+            "if (false) while (b) { x++; ".repeat(depth),
+            "}".repeat(depth),
+        );
+        let codes: Vec<_> = check(&text).into_iter().map(|d| d.0).collect();
+        assert!(codes.contains(&DiagnosticCode::NotEffectivelyFinal));
+    }
+
     /// 注解类型的声明占满整个文件时，它和编译单元的范围相同。
     #[test]
     fn repeatable_annotation_filling_its_file() {
@@ -15503,6 +15671,45 @@ class Main extends Base {
     }
 
     #[test]
+    fn constructor_arguments_nested_anonymous_inner_classes() {
+        let source = r#"
+class Base {
+    Base(Object x) {}
+    class ParentInner {}
+}
+class Main extends Base {
+    class Inner {}
+    static class Nested {}
+    Main() { super(new Object() { Object x = new Inner(); }); }
+    Main(int x) { super(new Object() { Object f() { return new Inner(); }}); }
+    Main(char x) { super(new Object() {{ Object y = new Inner(); }}); }
+    Main(long x) { super(new Object() { Object y = new ParentInner(); }); }
+    Main(boolean x) { super(new Object() { class Own {} Object y = new Own(); }); }
+    Main(float x) { super(new Base(null) { Object y = new ParentInner(); }); }
+    Main(Main other) { super(new Object() { Object y = other.new Inner(); }); }
+    Main(short x) { super(new Object() { Object y = new Nested(); }); }
+}
+class Enclosing {
+    class Other {}
+    class Child extends Base {
+        Child() { super(new Object() { Object y = new Other(); }); }
+    }
+}
+"#;
+        let diags = check_fixture(test_fixture::fixture_with_level(source, 21));
+        let found: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::ConstructorPrologue)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            found,
+            ["Inner", "Inner", "Inner", "ParentInner"],
+            "{diags:?}"
+        );
+    }
+
+    #[test]
     fn constructor_arguments_inherited_and_anonymous_inner_classes() {
         let source = r#"
 class Parent {
@@ -15777,6 +15984,190 @@ class NestedSuper {
                 DiagnosticCode::UninitializedFinalField | DiagnosticCode::AssignToFinal
             )),
             "{clean:?}"
+        );
+    }
+
+    #[test]
+    fn blank_final_reads_in_anonymous_initializers() {
+        let diags = check(
+            r#"
+class FieldRead {
+    final int fieldRead;
+    FieldRead() { Object a = new Object() { int x = fieldRead; }; fieldRead = 1; }
+}
+class BlockRead {
+    final int blockRead;
+    BlockRead() { Object a = new Object() { { System.out.println(blockRead); } }; blockRead = 1; }
+}
+class StaticRead {
+    static final int staticRead;
+    static { Object a = new Object() { static int x = staticRead; }; staticRead = 1; }
+}
+class NestedRead {
+    final int nestedRead;
+    NestedRead() {
+        Object a = new Object() { Object x = new Object() { int y = nestedRead; }; };
+        nestedRead = 1;
+    }
+}
+class LambdaRead {
+    final int lambdaRead;
+    LambdaRead() {
+        Object a = new Object() { Runnable r = () -> System.out.println(lambdaRead); };
+        lambdaRead = 1;
+    }
+}
+class Recovery {
+    final int recovery;
+    Recovery() {
+        Object a = new Object() { int x = recovery; int y = recovery; };
+        Object b = new Object() { int x = recovery; };
+    }
+}
+class QualifiedRead {
+    final int qualifiedRead;
+    QualifiedRead() {
+        Object a = new Object() { int x = QualifiedRead.this.qualifiedRead; int y = qualifiedRead; };
+        qualifiedRead = 1;
+    }
+}
+class InheritedRead {
+    final int inheritedRead;
+    InheritedRead() {
+        Object a = new InheritedRead(1) { int x = this.inheritedRead; };
+        inheritedRead = 1;
+    }
+    InheritedRead(int i) { inheritedRead = i; }
+}
+class StaticThisRead {
+    static final int staticThisRead;
+    static { Object a = new StaticThisRead() { int x = this.staticThisRead; }; staticThisRead = 1; }
+}
+class StaticOrder {
+    static final int staticOrder;
+    static { Object a = new Object() { int x = staticOrder; static int y = staticOrder; }; staticOrder = 1; }
+}
+"#,
+        );
+        let found: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UninitializedVariable)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            found,
+            [
+                "fieldRead",
+                "blockRead",
+                "staticRead",
+                "nestedRead",
+                "lambdaRead",
+                "recovery",
+                "qualifiedRead",
+                "inheritedRead",
+                "staticThisRead",
+                "staticOrder"
+            ],
+            "{diags:?}"
+        );
+        assert!(
+            !diags
+                .iter()
+                .any(|(code, _)| *code == DiagnosticCode::UninitializedFinalField),
+            "{diags:?}"
+        );
+
+        let clean = check(
+            r#"
+class Valid {
+    final int f;
+    Valid() {
+        class Local {
+            int x = f;
+            Local() { System.out.println(f); }
+            Runnable r = () -> System.out.println(f);
+            { System.out.println(f); }
+        }
+        new Local();
+        Object first = new Object() { int method() { return f; } };
+        Object second = new Object() { int x = Valid.this.f; };
+        Object third = new Object() { int f = 1; int x = f; };
+        Object fourth = new Object() { Object m() { return new Object() { int x = f; }; } };
+        Object fifth = new Valid(1) { int m() { return f; } };
+        Object sixth = new Object() { Runnable m() { return () -> System.out.println(f); } };
+        f = 1;
+        Object seventh = new Object() { int x = f; };
+    }
+    Valid(int i) { f = i; }
+}
+class ArgumentAssignment {
+    final int f;
+    ArgumentAssignment() { Object a = new Parent(f = 1) { int x = f; }; }
+}
+class Parent { Parent(int x) {} }
+class StaticValid {
+    static final int f;
+    static { Object a = new Object() { static int x = StaticValid.f; }; f = 1; }
+}
+class StaticArgumentAssignment {
+    static final int f;
+    static { Object a = new Parent(f = 1) { static int x = f; }; }
+}
+"#,
+        );
+        assert!(
+            !clean.iter().any(|(code, _)| matches!(
+                code,
+                DiagnosticCode::UninitializedVariable | DiagnosticCode::UninitializedFinalField
+            )),
+            "{clean:?}"
+        );
+
+        let recovery = check(
+            r#"
+class LambdaMissing {
+    final int f;
+    LambdaMissing() {
+        Object a = new Object() { Runnable r = () -> System.out.println(f); };
+    }
+}
+class ConditionalMissing {
+    final int f;
+    ConditionalMissing(boolean b) {
+        Object a = new Object() { { if (b) System.out.println(f); } };
+    }
+}
+class StaticContextOnly {
+    final int f;
+    StaticContextOnly() { Object a = new Object() { static Object x = new Object() { int y = f; }; }; f = 1; }
+}
+class UnrelatedAssignment {
+    final int f;
+    UnrelatedAssignment() { Object a = new Object() { final int f; { f = 1; } }; }
+}
+class LambdaUnrelatedAssignment {
+    final int f;
+    LambdaUnrelatedAssignment() {
+        Object a = new Object() { Runnable r = () -> System.out.println(f); int x; { x = 1; } };
+    }
+}
+"#,
+        );
+        assert_eq!(
+            recovery
+                .iter()
+                .filter(|(code, _)| *code == DiagnosticCode::UninitializedVariable)
+                .count(),
+            3,
+            "{recovery:?}"
+        );
+        assert_eq!(
+            recovery
+                .iter()
+                .filter(|(code, _)| *code == DiagnosticCode::UninitializedFinalField)
+                .count(),
+            4,
+            "{recovery:?}"
         );
     }
 
@@ -16175,7 +16566,12 @@ class Main {{
         ));
         let mismatches: Vec<&str> = diags
             .iter()
-            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::TypeMismatch | DiagnosticCode::ArgumentMismatch
+                )
+            })
             .map(|(_, text)| text.as_str())
             .collect();
         assert_eq!(mismatches.len(), 5, "{diags:?}");
@@ -16328,10 +16724,7 @@ class Main2 {
                 (DiagnosticCode::Unchecked, "items"),
                 (DiagnosticCode::TypeMismatch, "Sets2.of(comparator)"),
                 (DiagnosticCode::TypeMismatch, "Sets2.of(comparator)"),
-                (
-                    DiagnosticCode::TypeMismatch,
-                    "Sets2.withItems(comparator, java.util.List.of(\"x\"))",
-                ),
+                (DiagnosticCode::ArgumentMismatch, "withItems"),
             ],
             "{diags:?}"
         );
@@ -17245,6 +17638,9 @@ class G<K> {
                 (DiagnosticCode::ArgumentMismatch, "f".to_owned()),
                 (DiagnosticCode::ArgumentMismatch, "str".to_owned()),
                 (DiagnosticCode::ArgumentMismatch, "box".to_owned()),
+                (DiagnosticCode::ArgumentMismatch, "copy".to_owned()),
+                (DiagnosticCode::ArgumentMismatch, "second".to_owned()),
+                (DiagnosticCode::ArgumentMismatch, "twice".to_owned()),
             ],
         );
     }
@@ -21559,6 +21955,74 @@ class Box<K> { }
         );
     }
 
+    #[test]
+    fn qualified_super_constructor_receiver_compatibility() {
+        let diags = without_unused(check(
+            r#"
+class Outer { class Inner { <T> Inner(T x) {} } static class Nested { <T> Nested(T x) {} } }
+class Other {}
+class Top { <T> Top(T x) {} }
+class Derived extends Outer {}
+class Bad1 extends Outer.Inner { Bad1(Other wrong) { wrong.super(1); } }
+class Bad2 extends Outer.Inner { Bad2(Object obj) { obj.<Integer>super(1); } }
+class Bad3 extends Top { Bad3(Outer topQualifier) { topQualifier.super(1); } }
+class Bad4 extends Outer.Nested { Bad4(Outer staticQualifier) { staticQualifier.<Integer>super(1); } }
+class Good1 extends Outer.Inner { Good1(Outer outer) { outer.super(1); } }
+class Good2 extends Outer.Inner { Good2(Derived outer) { outer.<Integer>super(1); } }
+class Good3 extends Outer.Inner { Good3(Outer[] arr) { arr[0].super(1); } }
+class Good4 extends Outer.Inner { Good4(Object x) { ((Outer)x).super(1); } }
+class G<T> { class Inner { <U> Inner(U u) {} } }
+class Good5 extends G<String>.Inner { Good5(G<String> g) { g.<Integer>super(1); } }
+class Good6 extends G.Inner { Good6(G g) { g.super(1); } }
+class Bad5 extends G<String>.Inner { Bad5(G<Integer> wrongGeneric) { wrongGeneric.super(1); } }
+class Bad6 extends Outer.Inner { Bad6(int n) { (n).super(1); } }
+class Bad7 extends Outer.Inner { Bad7() { ((Object)null).super(1); } }
+class Good7 extends Outer.Inner { Good7() { ((Outer)null).super(1); } }
+class GDer extends G<String> {}
+class OtherGDer extends G<Integer> {}
+class Good8 extends G<String>.Inner { Good8(GDer g) { g.super(1); } }
+class Bad8 extends G<String>.Inner { Bad8(OtherGDer wrongSubtype) { wrongSubtype.super(1); } }
+class RawDer extends G {}
+class RawQualifier extends G<String>.Inner { RawQualifier(RawDer raw) { raw.super(1); } }
+class RawDirect extends G<String>.Inner { RawDirect(G raw) { raw.super(1); } }
+class Generic<T> extends G<T>.Inner { Generic(G<T> g) { g.super(1); } }
+class Unqualified extends Top { Unqualified() { <Integer>super(1); } }
+class Box<A> { class Member<B> { Member(B b) {} } }
+class BothGood extends Box<String>.Member<Integer> { BothGood(Box<String> outer) { outer.super(1); } }
+class BothBad extends Box<String>.Member<Integer> { BothBad(Box<Integer> wrongBoth) { wrongBoth.super(1); } }
+class BothRaw extends Box<String>.Member<Integer> { BothRaw(Box raw) { raw.super(1); } }
+class BothGeneric<T> extends Box<T>.Member<Integer> { BothGeneric(Box<T> outer) { outer.super(1); } }
+class ConcreteBox extends Box<String> {}
+class BothGoodSub extends Box<String>.Member<Integer> { BothGoodSub(ConcreteBox outer) { outer.super(1); } }
+class OtherBox extends Box<Integer> {}
+class BothBadSub extends Box<String>.Member<Integer> { BothBadSub(OtherBox wrongBothSubtype) { wrongBothSubtype.super(1); } }
+class Uncertain extends Outer.Inner { Uncertain(Missing missing) { missing.super(1); } }
+class UnknownSuper extends Missing { UnknownSuper(Outer outer) { outer.super(1); } }
+"#,
+        ));
+        let mismatches: Vec<_> = diags
+            .into_iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text)
+            .collect();
+        assert_eq!(
+            mismatches,
+            [
+                "wrong",
+                "obj",
+                "topQualifier",
+                "staticQualifier",
+                "wrongGeneric",
+                "(n)",
+                "((Object)null)",
+                "wrongSubtype",
+                "wrongBoth",
+                "wrongBothSubtype",
+            ],
+            "{mismatches:?}"
+        );
+    }
+
     /// #504：构造器的显式类型实参固定它自己的类型参数，实参按代换后的形参检查。
     #[test]
     fn explicit_constructor_type_witness() {
@@ -21973,21 +22437,12 @@ class Main {
         );
         let errors: Vec<_> = diags
             .into_iter()
-            .filter(|(code, _)| *code == DiagnosticCode::ArgumentMismatch)
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
             .collect();
-        assert_eq!(
-            errors,
-            [
-                (DiagnosticCode::ArgumentMismatch, "id".to_owned()),
-                (DiagnosticCode::ArgumentMismatch, "of".to_owned()),
-                (DiagnosticCode::ArgumentMismatch, "of".to_owned()),
-                (DiagnosticCode::ArgumentMismatch, "num".to_owned()),
-                (DiagnosticCode::ArgumentMismatch, "of".to_owned()),
-                (DiagnosticCode::ArgumentMismatch, "of".to_owned()),
-                (DiagnosticCode::ArgumentMismatch, "id".to_owned()),
-                (DiagnosticCode::ArgumentMismatch, "of".to_owned()),
-                (DiagnosticCode::ArgumentMismatch, "id".to_owned()),
-            ]
+        assert_eq!(errors.len(), 9, "{errors:?}");
+        assert!(
+            errors.iter().all(|(_, text)| text == "() -> {}"),
+            "{errors:?}"
         );
     }
 
@@ -22933,9 +23388,8 @@ class M5 {
     /// #446：泛型方法推出的结果也要和目标类型核对，不能因为调用本身成立就放过赋值。
     #[test]
     fn generic_call_result_assignment_is_checked() {
-        assert_eq!(
-            mismatches(
-                r#"
+        let rejected: Vec<String> = check(
+            r#"
 class M6 {
     static <T> T[] id(T[] x) { return x; }
     static <T> T id2(T x) { return x; }
@@ -22952,14 +23406,13 @@ class M6 {
         Object[] d = copy(new String[] {"a"}, 1);
     }
 }
-"#
-            ),
-            [
-                "id(new int[] {1})",
-                "id(new int[] {2})",
-                "copy(new int[] {1}, 2)"
-            ]
-        );
+"#,
+        )
+        .into_iter()
+        .filter(|(code, _)| *code == DiagnosticCode::ArgumentMismatch)
+        .map(|(_, text)| text)
+        .collect();
+        assert_eq!(rejected, ["id", "id", "copy"]);
     }
 
     /// #447：赋值表达式作条件时，结果也必须是 boolean。
@@ -23237,7 +23690,10 @@ class Dia {
             .collect();
         assert_eq!(
             mismatches,
-            ["(java.util.List.of(1))", "(java.util.List.of(1L))"],
+            [
+                "new java.util.ArrayList<>(java.util.List.of(1))",
+                "new java.util.ArrayList<>(java.util.List.of(1L))"
+            ],
             "{diags:?}"
         );
     }
@@ -24464,6 +24920,41 @@ void main() { }
     }
 
     #[test]
+    fn compact_source_implicit_enclosing_name_conflicts() {
+        let cases = [
+            ("void main() {} class Main {}", 25, 1),
+            ("void main() {} interface Main {}", 25, 1),
+            ("void main() { record Main(int n) {} }", 25, 1),
+            ("void main() {} class Outer { class Main {} }", 25, 1),
+            ("void main() {} class Main { class Main {} }", 25, 2),
+            ("void main() { class Main {} }", 21, 0),
+            ("package p; void main() {} class Main {}", 25, 0),
+            ("void main() { class Main {", 25, 0),
+            ("class Main {}", 25, 0),
+            (
+                "class Other { void f() { class Main {} } } class Main {}",
+                25,
+                0,
+            ),
+            (
+                "void main() { { class Other {} } { class Other {} } }",
+                25,
+                0,
+            ),
+            ("void main() { int Main = 0; }", 25, 0),
+        ];
+        for (source, level, expected) in cases {
+            let diags = check_fixture(test_fixture::fixture_with_level(source, level));
+            let conflicts: Vec<_> = diags
+                .iter()
+                .filter(|(code, _)| *code == DiagnosticCode::DuplicateClass)
+                .map(|(_, text)| text.as_str())
+                .collect();
+            assert_eq!(conflicts, vec!["Main"; expected], "{source}: {diags:?}");
+        }
+    }
+
+    #[test]
     fn compact_source_member_type_duplicates() {
         let duplicates = check_fixture(test_fixture::fixture_with_level(
             r#"
@@ -25033,6 +25524,7 @@ class Main {
             [
                 (DiagnosticCode::TypeMismatch, "Entity::getName"),
                 (DiagnosticCode::TypeMismatch, "Entity::getName"),
+                (DiagnosticCode::TypeMismatch, "Entity::getName"),
             ],
             "{diags:?}"
         );
@@ -25192,12 +25684,22 @@ class Main {
         ));
         let mismatches: Vec<&str> = diags
             .iter()
-            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::TypeMismatch | DiagnosticCode::ArgumentMismatch
+                )
+            })
             .map(|(_, text)| text.as_str())
             .collect();
         assert_eq!(
             mismatches,
-            ["(1)", "(1)", "(\"x\")", "(\"x\")"],
+            [
+                "List.of(new Box<>(1))",
+                "Maps.of(\"k\", new Box<>(1))",
+                "take",
+                "takeBox"
+            ],
             "{diags:?}"
         );
     }
@@ -25290,7 +25792,13 @@ class Overloaded<T> {
             .collect();
         assert_eq!(
             errors,
-            ["(b,a)", "(second,first)", "(b,a)", "(b,a)", "(1,2)"],
+            [
+                "new Pair<>(b,a)",
+                "new Pair<>(second,first)",
+                "new Pair<>(b,a)",
+                "new Pair<>(b,a)",
+                "new Pair<>(1,2)"
+            ],
             "{diags:?}"
         );
         assert_eq!(diags.len(), errors.len(), "{diags:?}");
@@ -25389,7 +25897,6 @@ class Main2 {
             mismatches,
             [
                 (DiagnosticCode::TypeMismatch, "first(new Adapter2<>(list))"),
-                (DiagnosticCode::TypeMismatch, "(list)"),
                 (
                     DiagnosticCode::TypeMismatch,
                     "List.of(new Adapter2<>(list))"
@@ -25468,12 +25975,7 @@ class Main {
         assert_eq!(bad.len(), 2, "{diags:?}");
         assert!(
             bad.iter()
-                .all(|(code, _)| *code == DiagnosticCode::TypeMismatch),
-            "{diags:?}"
-        );
-        assert!(
-            bad.iter()
-                .all(|(_, text)| text.contains("joining") || text.contains("String::length")),
+                .all(|(code, text)| *code == DiagnosticCode::ArgumentMismatch && text == "collect"),
             "{diags:?}"
         );
     }
@@ -25557,11 +26059,6 @@ class Main {
             })
             .collect();
         assert_eq!(bad.len(), 3, "{diags:?}");
-        assert!(
-            bad.iter()
-                .all(|(code, _)| *code == DiagnosticCode::ArgumentMismatch),
-            "{diags:?}"
-        );
         assert!(
             bad.iter().all(|(_, text)| text.contains("drop")),
             "{diags:?}"
@@ -25662,6 +26159,91 @@ public abstract class Base<T> implements Iterator<T> {
         assert_eq!(inaccessible.len(), 1, "{diags:?}");
         assert!(inaccessible[0].1.contains("allDone"), "{diags:?}");
     }
+    /// A protected STATIC member is decided by the enclosing class alone — JLS 6.6.2's
+    /// receiver rule covers instance fields and methods only, so from a subclass body any
+    /// qualifier works (`Base.CONST`, a subclass's name, a plain simple name). An anonymous
+    /// class body is such a subclass body, including through a local class declared inside
+    /// it. A diamond (or qualified) anonymous class is not registered by the lowering, so
+    /// its superclass is unknown to `enclosing_classes`; the superclass is the written
+    /// creation type, and the anonymous is a subclass of it — the subclass clause of the
+    /// protected check uses it. The anonymous's own package is the enclosing class's
+    /// package (`from`), so the same-package clause must NOT be satisfied through the
+    /// superclass: an unrelated protected static member of another class in the
+    /// superclass's package keeps its report. Written type arguments register the class
+    /// and keep working.
+    #[test]
+    fn protected_static_access_inside_an_unregistered_anonymous_class_is_concluded() {
+        let diags = check(
+            r#"
+//- /app/Main.java
+package app;
+
+import base.Base;
+import base.Foreign;
+
+class Sub extends Base<String> { }
+
+class Main {
+    Base<String> ok1() {
+        return new Base<>() {
+            @Override
+            public String toString() { return "" + Base.CONST + Sub.CONST; }
+        };
+    }
+    Base<String> ok2() {
+        return new Base<>() {
+            @Override
+            public String toString() {
+                class Local {
+                    int x = Base.CONST;
+                }
+                return "" + new Local().x;
+            }
+        };
+    }
+    Base<String> ok3() {
+        return new Base<String>() {
+            @Override
+            public String toString() { return "" + Base.CONST; }
+        };
+    }
+    int bad1() { return Base.CONST; }
+    int bad2() { return Foreign.SECRET; }
+    Base<String> bad3() {
+        return new Base<>() {
+            @Override
+            public String toString() { return "" + Foreign.SECRET; }
+        };
+    }
+}
+
+//- /base/Base.java
+package base;
+
+public class Base<T> {
+    protected static int CONST = 1;
+}
+
+//- /base/Foreign.java
+package base;
+
+public class Foreign {
+    protected static int SECRET = 2;
+}
+"#,
+        );
+        let inaccessible: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InaccessibleMember)
+            .collect();
+        assert_eq!(inaccessible.len(), 3, "{diags:?}");
+        assert!(
+            inaccessible
+                .iter()
+                .all(|(_, text)| text.contains("CONST") || text.contains("SECRET")),
+            "{diags:?}"
+        );
+    }
 
     /// A poly-expression wrapper around the argument must not stop the adaptation:
     /// parentheses are transparent (`(with(-1))` is a poly expression exactly when its
@@ -25733,6 +26315,111 @@ class Main {
             bad.iter().all(|(_, text)| text.contains("drop")),
             "{diags:?}"
         );
+    }
+    /// The poly-expression wrappers extend to switch expressions (JLS 15.28) and nested
+    /// conditionals: javac types every result expression of a switch argument and every
+    /// reference arm of a conditional argument against the target, so their generic
+    /// invocations join the enclosing call's inference like the bare and flat-wrapper
+    /// shapes do. The first pass pinned the operand standalone (`E = Integer` from `-1`)
+    /// and reported a false argument-mismatch on code javac compiles. Shapes javac
+    /// rejects keep their report: a switch whose rule provides neither a value nor a
+    /// throw (an empty rule body, a switch without any result expression), a rule body
+    /// with an anonymous class, and a conditional arm that fixes the inference.
+    #[test]
+    fn inapplicable_call_adapts_switch_and_nested_conditional_arguments() {
+        let diags = check(
+            r#"
+//- /Main.java
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.List;
+
+class Drop {
+    static <T, R extends Collection<T>> R drop(T[] array, int count, R target) { return target; }
+}
+
+class Lists {
+    static <E> List<E> with(E... es) { return null; }
+}
+
+class Main {
+    static Object[] objs() { return null; }
+    static int sel() { return 1; }
+    static Object any() { return null; }
+    Object switchArrow() {
+        return Drop.drop(objs(), 5, switch (sel()) { case 1 -> Lists.with(-1); default -> null; });
+    }
+    Object switchOfArms() {
+        return Drop.drop(objs(), 5, switch (sel()) { case 1 -> List.of(1); default -> List.of(2); });
+    }
+    Object switchParenthesized() {
+        return Drop.drop(objs(), 5, (switch (sel()) { case 1 -> List.of(1); default -> null; }));
+    }
+    Object switchYield() {
+        return Drop.drop(objs(), 5, switch (sel()) { case 1: yield Lists.with(-1); default: yield null; });
+    }
+    Object switchSharedLabels() {
+        return Drop.drop(objs(), 5, switch (sel()) { case 1: case 2: yield Lists.with(-1); default: yield null; });
+    }
+    Object switchThrowArm() {
+        return Drop.drop(objs(), 5, switch (sel()) { case 1 -> Lists.with(-1); default -> throw new RuntimeException(); });
+    }
+    Object switchPatternLabel(Object o) {
+        return Drop.drop(objs(), 5, switch (o) { case Integer i -> Lists.with(-1); default -> null; });
+    }
+    Object switchGuardedLabel(Object o) {
+        return Drop.drop(objs(), 5, switch (o) { case Integer i when i > 0 -> Lists.with(-1); default -> null; });
+    }
+    Object switchNestedConditionalArm(boolean flag) {
+        return Drop.drop(objs(), 5, switch (sel()) { case 1 -> (flag ? Lists.with(-1) : null); default -> null; });
+    }
+    Object nestedConditional(boolean a, boolean b) {
+        return Drop.drop(objs(), 5, a ? (b ? Lists.with(-1) : Lists.with(-2)) : null);
+    }
+    Object instanceofPatternConditional(Object o) {
+        return Drop.drop(objs(), 5, o instanceof String s ? Lists.with(-1) : null);
+    }
+    Object badEmptyRuleArm() {
+        return Drop.drop(objs(), 5, switch (sel()) { case 1 -> Lists.with(-1); default -> { } });
+    }
+    Object badClassBodyArm() {
+        return Drop.drop(objs(), 5, switch (sel()) { case 1 -> Lists.with(-1); default -> new ArrayList<Integer>() { }; });
+    }
+    Object badAllThrow() {
+        return Drop.drop(objs(), 5, switch (sel()) { case 1 -> throw new RuntimeException(); default -> throw new RuntimeException(); });
+    }
+    void run() {
+        System.out.println(
+            "" + switchArrow() + switchOfArms() + switchParenthesized() + switchYield()
+                + switchSharedLabels() + switchThrowArm() + switchPatternLabel(any())
+                + switchGuardedLabel(any()) + switchNestedConditionalArm(true)
+                + nestedConditional(true, false) + instanceofPatternConditional(any())
+                + badEmptyRuleArm() + badClassBodyArm() + badAllThrow()
+        );
+    }
+}
+"#,
+        );
+        let bad: Vec<&(DiagnosticCode, String)> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::TypeMismatch | DiagnosticCode::ArgumentMismatch
+                )
+            })
+            .collect();
+        // only the arm with a class body; the erroneous switches are reported on their own
+        assert_eq!(bad.len(), 1, "{diags:?}");
+        assert!(
+            bad.iter().all(|(_, text)| text.contains("drop")),
+            "{diags:?}"
+        );
+        let invalid_switch: Vec<&(DiagnosticCode, String)> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::InvalidSwitch)
+            .collect();
+        assert_eq!(invalid_switch.len(), 2, "{diags:?}");
     }
     /// A constructor reference pins the enclosing call's own inference variables from
     /// its candidates: `new Flat<>(Blank::new)` against a formal `Fn<X, Sc<Y>>` makes

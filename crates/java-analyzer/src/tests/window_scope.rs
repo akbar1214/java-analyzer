@@ -101,6 +101,48 @@ fn close(client: &Client, url: &Url) {
     );
 }
 
+/// 两个窗口各自收到自己打开的文件的诊断。同一个文件可以同时在两个窗口打开。
+#[test]
+fn pushed_diagnostics_follow_open_documents() {
+    let text = "package app; class A { Missing value; }";
+    let project = TempProject::new(&[
+        ("one/java-analyzer.toml", CONFIG),
+        ("one/src/app/A.java", text),
+        ("two/java-analyzer.toml", CONFIG),
+        (
+            "two/src/app/B.java",
+            "package app; class B { Other value; }",
+        ),
+    ]);
+    let daemon = daemon();
+    let mut one = connect(&daemon, &project.path("one"));
+    let a = project.url("one/src/app/A.java");
+    let b = project.url("two/src/app/B.java");
+    let publish = "textDocument/publishDiagnostics";
+    one.open(&a, text);
+    one.wait_notification(publish, |p| p["uri"] == json!(a));
+
+    let mut two = connect(&daemon, &project.path("two"));
+    two.open(&b, "package app; class B { Other value; }");
+    two.wait_notification(publish, |p| p["uri"] == json!(b));
+    wait_imported(&mut one, &project.path("one"));
+    for (client, own) in [(&one, &a), (&two, &b)] {
+        for n in &client.notifications {
+            if n.method == publish {
+                assert_eq!(n.params["uri"], json!(own));
+            }
+        }
+    }
+
+    // 文本没有变化，新打开它的窗口也要收到一份。
+    two.open(&a, text);
+    two.wait_notification(publish, |p| p["uri"] == json!(a));
+    close(&two, &a);
+    two.wait_notification(publish, |p| p["uri"] == json!(a) && p["version"].is_null());
+    drop((one, two));
+    daemon.join();
+}
+
 /// 另一个窗口里排在前面的类、端点超过一次返回的上限时，不能把自己的挤掉。
 #[test]
 fn symbols_and_endpoints_are_not_crowded_out() {
@@ -1408,4 +1450,313 @@ fn declarations_of_another_window_are_not_changed() {
     assert!(!actions.to_string().contains("/core/"), "{actions}");
     drop((core, user));
     daemon.join();
+}
+
+/// 打开 `path` 之后，诊断、几种 Spring 标记和 `needles` 处的跳转、实现、悬停、补全。
+fn answers(
+    client: &mut Client,
+    project: &TempProject,
+    path: &str,
+    text: &str,
+    needles: &[&str],
+) -> Vec<(String, Value)> {
+    let url = project.url(path);
+    client.open(&url, text);
+    let document = json!({ "textDocument": { "uri": url } });
+    let mut res = Vec::new();
+    for method in [
+        "textDocument/diagnostic",
+        "java-analyzer/springBeanMarkers",
+        "java-analyzer/springEventMarkers",
+        "java-analyzer/springAopMarkers",
+        "java-analyzer/springConfigAssociations",
+    ] {
+        let mut answer = client.request_raw(method, document.clone());
+        if let Some(answer) = answer.as_object_mut() {
+            answer.remove("resultId");
+        }
+        res.push((method.to_owned(), answer));
+    }
+    for needle in needles {
+        let at = json!({
+            "textDocument": { "uri": url },
+            "position": position_of(text, needle, 0, 1),
+            "context": { "includeDeclaration": false },
+        });
+        for method in [
+            "textDocument/definition",
+            "textDocument/implementation",
+            "textDocument/references",
+            "textDocument/hover",
+            "java-analyzer/springAopAdvised",
+        ] {
+            let answer = client.request_raw(method, at.clone());
+            res.push((format!("{method} {needle}"), answer));
+        }
+        let labels = json!(completions(client, &url, text, needle));
+        res.push((format!("completion {needle}"), labels));
+    }
+    res
+}
+
+/// `own` 里的 `path` 在 `other` 也开着的 daemon 里得到的回答和单独打开时一样，先打开哪个都一样。
+/// 返回这些回答。
+fn same_as_alone(
+    project: &TempProject,
+    own: &str,
+    other: &str,
+    path: &str,
+    needles: &[&str],
+) -> Vec<(String, Value)> {
+    let path = format!("{own}/{path}");
+    let text = std::fs::read_to_string(project.path(&path)).unwrap();
+    let probe = |client: &mut Client| answers(client, project, &path, &text, needles);
+    let expected = alone(&[&project.path(own)], probe);
+    for own_first in [true, false] {
+        let daemon = daemon();
+        let roots = if own_first {
+            [own, other]
+        } else {
+            [other, own]
+        };
+        let mut windows = roots.map(|root| connect(&daemon, &project.path(root)));
+        let own = &mut windows[usize::from(!own_first)];
+        wait_imported(own, &project.path(roots[usize::from(!own_first)]));
+        for (found, expected) in probe(own).iter().zip(&expected) {
+            assert_eq!(found, expected, "own_first: {own_first}");
+        }
+        drop(windows);
+        daemon.join();
+    }
+    expected
+}
+
+fn answer<'a>(answers: &'a [(String, Value)], name: &str) -> &'a Value {
+    &answers.iter().find(|(found, _)| found == name).unwrap().1
+}
+
+/// 诊断的代码。
+fn codes(answers: &[(String, Value)]) -> Vec<String> {
+    let items = answer(answers, "textDocument/diagnostic")["items"]
+        .as_array()
+        .unwrap();
+    let codes = items
+        .iter()
+        .map(|item| item["code"].as_str().unwrap().to_owned());
+    codes.collect()
+}
+
+/// 别的窗口里同名的包标了 `@NullMarked`，不影响这个窗口的空值诊断；自己标了的照样算。
+#[test]
+fn null_marked_packages_stay_in_the_window() {
+    let marked = "@NullMarked\npackage demo;\n\nimport org.jspecify.annotations.NullMarked;\n";
+    let user =
+        "package demo;\n\nclass User {\n    Object value() {\n        return null;\n    }\n}\n";
+    let jspecify = "package org.jspecify.annotations;\n\npublic @interface NullMarked {}\n";
+    let project = project(&[
+        file("plain/java-analyzer.toml", CONFIG),
+        file("plain/src/demo/User.java", user),
+        file("marked/java-analyzer.toml", CONFIG),
+        file("marked/src/demo/User.java", user),
+        file("marked/src/demo/package-info.java", marked),
+        file(
+            "marked/src/org/jspecify/annotations/NullMarked.java",
+            jspecify,
+        ),
+    ]);
+    let plain = same_as_alone(&project, "plain", "marked", "src/demo/User.java", &[]);
+    assert_eq!(codes(&plain), [""; 0]);
+    let marked = same_as_alone(&project, "marked", "plain", "src/demo/User.java", &[]);
+    assert_eq!(codes(&marked), ["nullability-violation"]);
+}
+
+/// 两份检出都声明模块 `m.lib`、`m.app`，只有一份导出 `lib.api`：各看各的。
+#[test]
+fn module_declarations_stay_in_the_window() {
+    let config = "[[module]]\nname = \"lib\"\nsources = [\"lib\"]\n\n[[module]]\nname = \"app\"\nsources = [\"app\"]\n";
+    let user = "package app;\n\nimport lib.api.Api;\n\nclass User {\n    Api api;\n}\n";
+    let files = [("open", "    exports lib.api;\n"), ("closed", "")].map(|(root, exports)| {
+        [
+            file(format!("{root}/java-analyzer.toml"), config),
+            file(
+                format!("{root}/lib/module-info.java"),
+                format!("module m.lib {{\n{exports}}}\n"),
+            ),
+            file(
+                format!("{root}/lib/lib/api/Api.java"),
+                "package lib.api;\n\npublic class Api {}\n",
+            ),
+            file(
+                format!("{root}/app/module-info.java"),
+                "module m.app {\n    requires m.lib;\n}\n",
+            ),
+            file(format!("{root}/app/app/User.java"), user),
+        ]
+    });
+    let mut files = files.concat();
+    // 没有模块声明的工程找不到别的窗口的模块
+    files.push(file(
+        "lone/java-analyzer.toml",
+        "[[module]]\nname = \"app\"\nsources = [\"app\"]\n",
+    ));
+    files.push(file(
+        "lone/app/module-info.java",
+        "module m.lone {\n    requires m.lib;\n}\n",
+    ));
+    let project = project(&files);
+    let opened = same_as_alone(&project, "open", "closed", "app/app/User.java", &[]);
+    let closed = same_as_alone(&project, "closed", "open", "app/app/User.java", &[]);
+    assert_ne!(codes(&opened), codes(&closed));
+    let lone = same_as_alone(&project, "lone", "open", "app/module-info.java", &["m.lib"]);
+    assert_eq!(codes(&lone), ["unresolved-module"]);
+}
+
+/// 不属于任何模块的文件看不到别的窗口的类；同名的类取自己窗口的那份。
+#[test]
+fn loose_files_resolve_names_in_their_window() {
+    let loose = "import app.InOther;\nimport app.Both;\n\nclass Loose {\n    InOther other;\n    Both both;\n}\n";
+    let project = project(&[
+        file("own/java-analyzer.toml", CONFIG),
+        file(
+            "own/src/app/Both.java",
+            "package app;\n\npublic class Both {}\n",
+        ),
+        file("own/scratch/Loose.java", loose),
+        file("other/java-analyzer.toml", CONFIG),
+        file(
+            "other/src/app/Both.java",
+            "package app;\n\npublic class Both {}\n",
+        ),
+        file(
+            "other/src/app/InOther.java",
+            "package app;\n\npublic class InOther {}\n",
+        ),
+    ]);
+    let needles = ["InOther other", "Both both"];
+    let found = same_as_alone(&project, "own", "other", "scratch/Loose.java", &needles);
+    assert!(
+        codes(&found).contains(&"unresolved-import".to_owned()),
+        "{found:?}"
+    );
+    let target = answer(&found, "textDocument/definition Both both");
+    assert!(
+        target.to_string().contains("own/src/app/Both.java"),
+        "{target}"
+    );
+}
+
+fn spring(root: &str) -> Vec<(String, String)> {
+    let annotation = |package: &str, name: &str, body: &str| {
+        file(
+            format!("{root}/src/{}/{name}.java", package.replace('.', "/")),
+            format!(
+                "package {package};\n\nimport java.lang.annotation.*;\n\n@Retention(RetentionPolicy.RUNTIME)\npublic @interface {name} {{\n{body}}}\n"
+            ),
+        )
+    };
+    let class = |package: &str, name: &str, declaration: &str| {
+        file(
+            format!("{root}/src/{}/{name}.java", package.replace('.', "/")),
+            format!("package {package};\n\npublic {declaration}\n"),
+        )
+    };
+    let value = "    String value() default \"\";\n";
+    vec![
+        file(
+            format!("{root}/java-analyzer.toml"),
+            "[[module]]\nname = \"app\"\nsources = [\"src\"]\n",
+        ),
+        annotation("org.springframework.stereotype", "Component", value),
+        annotation(
+            "org.springframework.beans.factory.annotation",
+            "Autowired",
+            "",
+        ),
+        annotation(
+            "org.springframework.beans.factory.annotation",
+            "Value",
+            value,
+        ),
+        annotation("org.springframework.context.event", "EventListener", ""),
+        annotation(
+            "org.springframework.boot.context.properties",
+            "ConfigurationProperties",
+            "    String value() default \"\";\n    String prefix() default \"\";\n",
+        ),
+        annotation("org.aspectj.lang.annotation", "Aspect", value),
+        annotation("org.aspectj.lang.annotation", "Before", value),
+        class(
+            "org.springframework.context",
+            "ApplicationEventPublisher",
+            "interface ApplicationEventPublisher { void publishEvent(Object event); }",
+        ),
+    ]
+}
+
+/// 组合注解、Bean、事件、切面和配置键都只看自己窗口的。
+#[test]
+fn spring_relations_stay_in_the_window() {
+    let marked = |meta: &str| {
+        format!("package app;\n\nimport org.springframework.stereotype.Component;\n\n{meta}public @interface Marked {{}}\n")
+    };
+    let service = "package app;\n\nimport org.springframework.beans.factory.annotation.*;\nimport org.springframework.context.ApplicationEventPublisher;\nimport org.springframework.stereotype.Component;\n\n@Component\npublic class Service {\n    @Autowired Port port;\n    @Autowired ApplicationEventPublisher events;\n    @Value(\"${shop.name}\") String name;\n\n    public void serve() {\n        events.publishEvent(new Event());\n    }\n}\n";
+    let advice = "package app;\n\nimport org.aspectj.lang.annotation.*;\nimport org.springframework.stereotype.Component;\n\n@Aspect\n@Component\npublic class Tracing {\n    @Before(\"execution(* app.*.*(..))\")\n    public void trace() {}\n}\n";
+    let common = |root: &str, meta: &str| {
+        let source = |name: &str, text: String| file(format!("{root}/src/app/{name}.java"), text);
+        let mut files = spring(root);
+        files.extend([
+            source("Marked", marked(meta)),
+            source(
+                "Port",
+                "package app;\n\npublic interface Port {}\n".to_owned(),
+            ),
+            source(
+                "Event",
+                "package app;\n\npublic class Event {}\n".to_owned(),
+            ),
+            source(
+                "Adapter",
+                "package app;\n\n@Marked\npublic class Adapter implements Port {}\n".to_owned(),
+            ),
+            source("Service", service.to_owned()),
+            file(
+                format!("{root}/src/application.properties"),
+                "shop.name=x\nshop.size=1\n",
+            ),
+        ]);
+        files
+    };
+    let mut files = common("plain", "");
+    files.extend(common("full", "@Component\n"));
+    files.extend([
+        file("full/src/app/Tracing.java", advice),
+        file("full/src/app/Listener.java", "package app;\n\nimport org.springframework.context.event.EventListener;\nimport org.springframework.stereotype.Component;\n\n@Component\npublic class Listener {\n    @EventListener\n    public void on(Event event) {}\n}\n"),
+        file("full/src/app/Shop.java", "package app;\n\nimport org.springframework.boot.context.properties.ConfigurationProperties;\n\n@ConfigurationProperties(prefix = \"shop\")\npublic class Shop {\n    private int size;\n    public void setSize(int size) { this.size = size; }\n}\n"),
+    ]);
+    let project = project(&files);
+    let marks = |found: &[(String, Value)], kind: &str| {
+        let answer = answer(found, &format!("java-analyzer/spring{kind}Markers"));
+        answer["markers"].as_array().unwrap().len()
+    };
+    let needles = ["port;", "shop.name", "serve()"];
+    let service = "src/app/Service.java";
+    let plain = same_as_alone(&project, "plain", "full", service, &needles);
+    assert_eq!((marks(&plain, "Event"), marks(&plain, "Aop")), (0, 0));
+    let full = same_as_alone(&project, "full", "plain", service, &needles);
+    assert_eq!((marks(&full, "Event"), marks(&full, "Aop")), (1, 1));
+    assert!(marks(&full, "Bean") > marks(&plain, "Bean"));
+
+    let config = "src/application.properties";
+    let keys = ["shop.name", "shop.size"];
+    let plain = same_as_alone(&project, "plain", "full", config, &keys);
+    let full = same_as_alone(&project, "full", "plain", config, &keys);
+    let size = "textDocument/definition shop.size";
+    assert_ne!(answer(&plain, size), answer(&full, size));
+    same_as_alone(
+        &project,
+        "full",
+        "plain",
+        "src/app/Tracing.java",
+        &["trace()"],
+    );
 }

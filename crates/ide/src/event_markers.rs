@@ -24,7 +24,7 @@
 
 use std::sync::Arc;
 
-use base_db::{workspace, Db, FileId, FileKind, SourceFile, WindowScope};
+use base_db::{workspace, Db, FileId, FileKind, Place, SourceFile, WindowGroup, WindowScope};
 use hir::{
     all_super_tys, class_copies, class_data, class_source_file, is_subtype, lookup_class,
     source_subclasses, ClassId, Definition, Semantics, Ty,
@@ -836,9 +836,23 @@ fn application_listener_event(db: &dyn Db, platform: hir::Platform, ty: &Ty) -> 
 
 /// 工作区里由监听注解组合出来的注解的简单名。
 #[salsa::tracked(returns(clone))]
-fn listener_annotation_names(db: &dyn Db) -> Arc<Vec<SmolStr>> {
+fn listener_annotation_names(
+    db: &dyn Db,
+    _ws: base_db::Workspace,
+    place: Place,
+) -> Arc<Vec<SmolStr>> {
+    listener_annotation_names_in(db, workspace(db), WindowGroup::of(db, &place))
+}
+
+#[salsa::tracked(returns(clone))]
+fn listener_annotation_names_in(
+    db: &dyn Db,
+    _ws: base_db::Workspace,
+    group: WindowGroup,
+) -> Arc<Vec<SmolStr>> {
     Arc::new(composed_annotations(
         db,
+        group,
         &[
             "EventListener",
             "TransactionalEventListener",
@@ -864,7 +878,7 @@ fn application_listener_files(db: &dyn Db) -> Arc<FxHashSet<FileId>> {
 fn file_events(db: &dyn Db, file: SourceFile) -> Arc<FileEvents> {
     let text: &str = file.text(db);
     let publishes = text.contains("publishEvent");
-    let listens = listener_annotation_names(db)
+    let listens = listener_annotation_names(db, workspace(db), hir::place_of(db, file))
         .iter()
         .any(|name| text.contains(name.as_str()));
     let implements = application_listener_files(db).contains(&file.file_id(db));
@@ -902,12 +916,19 @@ fn file_events(db: &dyn Db, file: SourceFile) -> Arc<FileEvents> {
     Arc::new(collector.out)
 }
 
-/// 工作区里有发布处或监听器的文件。
+/// `group` 里有发布处或监听器的文件。
 #[salsa::tracked(returns(clone))]
-fn workspace_events(db: &dyn Db) -> Arc<Vec<(FileId, Arc<FileEvents>)>> {
+fn workspace_events(
+    db: &dyn Db,
+    _ws: base_db::Workspace,
+    group: WindowGroup,
+) -> Arc<Vec<(FileId, Arc<FileEvents>)>> {
     let mut res = Vec::new();
     for (file_id, file) in workspace(db).files(db).workspace_files() {
         db.unwind_if_revision_cancelled();
+        if !group.has_file(db, file) {
+            continue;
+        }
         let events = file_events(db, file);
         if !events.publishers.is_empty() || !events.listeners.is_empty() {
             res.push((file_id, events));
@@ -982,7 +1003,7 @@ pub(crate) fn event_markers(db: &dyn Db, file: SourceFile) -> Arc<Vec<EventMarke
     if own.publishers.is_empty() && own.listeners.is_empty() {
         return Arc::default();
     }
-    let events = workspace_events(db);
+    let events = workspace_events(db, workspace(db), hir::window_group(db, file));
     let mut res = Vec::new();
     for (direction, endpoints) in [
         (EventMarkerDirection::ToListener, &own.publishers),

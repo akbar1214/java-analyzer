@@ -433,7 +433,12 @@ pub(crate) fn hover(
     if let Some((placeholder, module)) =
         ide_db::spring::property_reference_at(db, file, position.offset)
     {
-        let found = ide_db::spring::matching_properties(db, module, &placeholder.key);
+        let found = ide_db::spring::matching_properties(
+            db,
+            module,
+            hir::window_group(db, file),
+            &placeholder.key,
+        );
         if found.is_empty() {
             return None;
         }

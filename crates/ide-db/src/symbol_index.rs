@@ -1135,7 +1135,7 @@ pub fn source_enums_with_constant(db: &dyn Db, scope: WindowScope, name: &str) -
 pub fn library_enums(db: &dyn Db, scope: WindowScope, platform: hir::Platform) -> Vec<ClassId> {
     let index = binary_class_index(db, platform);
     let summaries = index.class_path.summaries();
-    let graph = hir::module_graph(db, platform);
+    let graph = hir::platform_module_graph(db, platform);
     let exported: Option<FxHashSet<String>> = graph.get("java.base").map(|_| {
         graph
             .iter()
