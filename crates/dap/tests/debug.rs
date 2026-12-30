@@ -2278,6 +2278,110 @@ fn evaluate_conditional_uses_known_primitive_types_without_evaluating_other_bran
     std::fs::remove_dir_all(&dir).ok();
 }
 
+#[test]
+fn evaluate_narrow_primitive_conditionals_match_javac_without_running_other_branch() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("conditional-narrow-promotion");
+    let source = dir.join("src/demo/NarrowConditional.java");
+    let out = dir.join("out");
+    let expressions = [
+        "pick(yes ? b : s)",
+        "pick(false ? b : s)",
+        "pick(yes ? c : s)",
+        "pick(false ? c : s)",
+        "pick(yes ? b : c)",
+        r#"("x" + (yes ? c : s)).length()"#,
+        "pick(false ? c : 66)",
+        "pick(yes ? c : 70000)",
+        "pick(false ? b : -128)",
+        "pick(yes ? b : 128)",
+        "pick(false ? s : 0x7fff)",
+        "pick(yes ? s : 32768)",
+        "pick(false ? c : 0)",
+        "pick(yes ? c : -1)",
+        "pick(yes ? c : (long)0)",
+        "pick(yes ? 'A' : 2.0)",
+        "pick(yes ? +b : d)",
+        "pick(yes ? c : (short)touch())",
+        "calls",
+        "pick(false ? c : (short)touch())",
+        "calls",
+        "pick(yes ? b : (int)touch())",
+        "calls",
+        "pick(false ? b : (int)touch())",
+        "calls",
+        "pick(false ? c : (int)66L)",
+        "pick(false ? b : (2 + 3))",
+        "pick(yes ? s : (1 << 16))",
+        "pick(false ? (byte)3 : (byte)4)",
+        "pick(yes ? s : c)",
+        "pick(yes ? i : d)",
+        "pick(false ? c : (short)3)",
+    ];
+    let mut program = r#"package demo;
+public class NarrowConditional {
+    static int calls;
+    static int touch() { calls++; return 9; }
+    static int pick(byte x) { return 1000000 + x; }
+    static int pick(short x) { return 2000000 + x; }
+    static int pick(char x) { return 3000000 + (int)x; }
+    static int pick(int x) { return 4000000 + x; }
+    static int pick(long x) { return 5000000 + (int)x; }
+    static int pick(float x) { return 6000000 + (int)(10*x); }
+    static int pick(double x) { return 7000000 + (int)(10*x); }
+    public static void main(String[] args) {
+        byte b = 5; short s = 7; char c = 'A';
+        int i = 3; double d = 2.0; boolean yes = true;
+        System.out.println("stop"); // stop
+"#
+    .to_owned();
+    let line = line_of(&program, "// stop");
+    for expression in expressions {
+        program.push_str(&format!("System.out.println({expression});\n"));
+    }
+    program.push_str("}\n}\n");
+    write(&source, &program);
+    javac(&jdk, &out, &[&source]);
+    let oracle = Command::new(java(&jdk))
+        .args(["-cp", out.to_str().unwrap(), "demo.NarrowConditional"])
+        .output()
+        .unwrap();
+    assert!(oracle.status.success(), "{:?}", oracle.stderr);
+    let stdout = String::from_utf8(oracle.stdout).unwrap();
+    let expected: Vec<_> = stdout.lines().skip(1).collect();
+    assert_eq!(expected.len(), expressions.len());
+
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass": "demo.NarrowConditional", "projectRoot": dir,
+               "classPaths": [out], "javaExec": java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": source}, "breakpoints": [{"line": line}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    let mut failures = Vec::new();
+    for (expression, expected) in expressions.into_iter().zip(expected) {
+        let response = client.response(
+            "evaluate",
+            json!({"expression": expression, "frameId": frame, "context": "watch"}),
+        );
+        if response["success"] != json!(true) || response["body"]["result"] != json!(expected) {
+            failures.push(format!("{expression}: {response}; javac/JVM: {expected}"));
+        }
+    }
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_event("terminated");
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// 同名的类由两个 ClassLoader 各载入一份：静态字段要读当前对象自己那份，不是 JVM 里同名的第一个。
 #[test]
 fn evaluate_static_fields_with_the_same_class_in_two_class_loaders() {

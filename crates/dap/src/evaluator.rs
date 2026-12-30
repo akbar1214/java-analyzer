@@ -385,7 +385,7 @@ impl Session {
                 let promotion = eval::conditional_literal_promotion(&then, &other).or_else(|| {
                     let a = self.conditional_numeric_tag(cx, &then)?;
                     let b = self.conditional_numeric_tag(cx, &other)?;
-                    (a != b).then(|| if eval::widens_to(a, b) { b } else { a })
+                    eval::conditional_primitive_promotion(&then, a, &other, b)
                 });
                 let value = self.eval(cx, chosen)?;
                 match (promotion, value) {
@@ -449,14 +449,15 @@ impl Session {
         }
     }
 
-    /// For a conditional expression, obtain a definite primitive static
-    /// type without evaluating the branch. Restrict this to int/long/float/
-    /// double; narrow integral and boxed types have additional JLS rules.
-    /// Locals use their debug metadata; unknowns and fragment-local shadowing
-    /// stay conservative. No method or field value is read here.
+    /// Obtain a definite numeric primitive static type without evaluating
+    /// the branch. Literals, explicit primitive casts, primitive stack-frame
+    /// local metadata and pure primitive constant expressions are sufficient
+    /// for the conditional rules. Boxed types, unknown field/method results
+    /// and fragment-local shadowing stay conservative.
     fn conditional_numeric_tag(&self, cx: &Cx, expr: &ast::Expr) -> Option<u8> {
         let tag = match expr {
             ast::Expr::Literal(literal) => match literal.token()?.kind() {
+                SyntaxKind::CHAR_LITERAL => b'C',
                 SyntaxKind::INT_LITERAL => b'I',
                 SyntaxKind::LONG_LITERAL => b'J',
                 SyntaxKind::FLOAT_LITERAL => b'F',
@@ -464,21 +465,24 @@ impl Session {
                 _ => return None,
             },
             ast::Expr::ParenExpr(paren) => self.conditional_numeric_tag(cx, &paren.expr()?)?,
-            ast::Expr::UnaryExpr(unary)
-                if matches!(
-                    unary.op_token()?.kind(),
-                    SyntaxKind::PLUS | SyntaxKind::MINUS
-                ) =>
-            {
-                self.conditional_numeric_tag(cx, &unary.operand()?)?
+            ast::Expr::UnaryExpr(unary) => {
+                let op = unary.op_token()?.kind();
+                if !matches!(op, SyntaxKind::PLUS | SyntaxKind::MINUS | SyntaxKind::TILDE) {
+                    return None;
+                }
+                let tag = self.conditional_numeric_tag(cx, &unary.operand()?)?;
+                if matches!(tag, b'B' | b'S' | b'C') {
+                    b'I' // Unary numeric promotion.
+                } else if op == SyntaxKind::TILDE && matches!(tag, b'F' | b'D') {
+                    return None;
+                } else {
+                    tag
+                }
             }
-            ast::Expr::CastExpr(cast) => match cast.ty()?.syntax().text().to_string().as_str() {
-                "int" => b'I',
-                "long" => b'J',
-                "float" => b'F',
-                "double" => b'D',
-                _ => return None,
-            },
+            ast::Expr::CastExpr(cast) => eval::numeric_cast_tag(&cast.ty()?)?,
+            ast::Expr::BinaryExpr(_) => {
+                eval::primitive_tag(&eval::conditional_primitive_constant(expr)?)?
+            }
             ast::Expr::NameExpr(name) if cx.fragment.is_none() => {
                 let name = name.name_ref()?.text();
                 let locals = self.visible_locals(&cx.vm, &cx.frame).ok().flatten()?;
@@ -493,7 +497,7 @@ impl Session {
             }
             _ => return None,
         };
-        matches!(tag, b'I' | b'J' | b'F' | b'D').then_some(tag)
+        matches!(tag, b'B' | b'S' | b'C' | b'I' | b'J' | b'F' | b'D').then_some(tag)
     }
 
     /// 名字指的局部变量或字段。

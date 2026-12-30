@@ -203,7 +203,7 @@ pub fn parse_properties(text: &str, push: &mut impl FnMut(String, String, TextRa
 }
 
 /// YAML 的常见子集：按缩进嵌套的映射、`- ` 列表项（展开成 `key[0]`）、`---` 分隔的多个文档、
-/// `|` / `>` 块标量，以及单行流式映射。锚点、流式列表和多行流式集合不展开。
+/// `|` / `>` 块标量，以及单行流式映射和列表。锚点和多行流式集合不展开。
 pub fn parse_yaml(text: &str, push: &mut impl FnMut(String, String, TextRange)) {
     parse_yaml_impl(text, false, push)
 }
@@ -250,8 +250,15 @@ fn parse_yaml_impl(text: &str, parents: bool, push: &mut impl FnMut(String, Stri
             stack.pop();
         }
         let parent = stack.last().map(|(_, k, _)| k.clone()).unwrap_or_default();
-        if content.starts_with('{') {
-            if let Some(entries) = flow_mapping(content, line_start + indent, &parent, parents) {
+        if content.starts_with(['{', '[']) {
+            let root = if parent.is_empty() && content.starts_with('[') {
+                "document"
+            } else {
+                &parent
+            };
+            if let Some(entries) =
+                flow_collection(content, line_start + indent, root, parents, None)
+            {
                 for (key, value, span) in entries {
                     push(key, value, span);
                 }
@@ -285,14 +292,14 @@ fn parse_yaml_impl(text: &str, parents: bool, push: &mut impl FnMut(String, Stri
             key_start += skipped;
             item_indent = indent + skipped;
             entry = rest.trim_start();
-            if entry.starts_with('{') {
-                if let Some(entries) = flow_mapping(entry, key_start, &prefix, parents) {
+            if entry.starts_with(['{', '[']) {
+                if let Some(entries) = flow_collection(entry, key_start, &prefix, parents, None) {
                     for (key, value, span) in entries {
                         push(key, value, span);
                     }
                 } else {
-                    // An unsupported flow map is one opaque value, never a
-                    // guessed block key beginning with a brace. Do not parse
+                    // An unsupported flow collection is one opaque value, never a
+                    // guessed block key beginning with a bracket. Do not parse
                     // indented continuation lines as standalone block keys.
                     block_indent = Some(indent);
                     push(
@@ -330,12 +337,14 @@ fn parse_yaml_impl(text: &str, parents: bool, push: &mut impl FnMut(String, Stri
         let key_offset = entry.find(key).unwrap_or(0);
         let key_range = range(key_start + key_offset, key_start + key_offset + key.len());
         let raw_value = value.trim_start();
-        if raw_value.starts_with('{') {
+        if raw_value.starts_with(['{', '[']) {
             // Use the raw text: an inline quoted scalar can contain a hash,
             // which is not the start of a comment on the outer mapping.
             let value_start = key_start + entry.len() - raw_value.len();
-            if let Some(entries) = flow_mapping(raw_value, value_start, &full, parents) {
-                if parents {
+            if let Some(entries) =
+                flow_collection(raw_value, value_start, &full, parents, Some(key_range))
+            {
+                if parents && raw_value.starts_with('{') {
                     push(full, String::new(), key_range);
                 }
                 for (key, value, span) in entries {
@@ -362,23 +371,28 @@ fn parse_yaml_impl(text: &str, parents: bool, push: &mut impl FnMut(String, Stri
     }
 }
 
-/// Parse a complete single-line flow mapping as one transaction. Unsupported
+/// Parse a complete single-line flow collection as one transaction. Unsupported
 /// YAML constructs remain opaque; in particular no partially parsed keys are
-/// emitted from incomplete edits, aliases, tags, or flow sequences.
-fn flow_mapping(
+/// emitted from incomplete edits, aliases, or tags.
+fn flow_collection(
     text: &str,
     base: usize,
     parent: &str,
     parents: bool,
+    key_range: Option<TextRange>,
 ) -> Option<Vec<(String, String, TextRange)>> {
-    let mut parser = FlowMapping {
+    let mut parser = FlowCollection {
         text,
         base,
         pos: 0,
         parents,
         entries: Vec::new(),
     };
-    parser.mapping(parent, 0)?;
+    if text.starts_with('[') {
+        parser.sequence(parent, 0, key_range)?;
+    } else {
+        parser.mapping(parent, 0)?;
+    }
     let rest = parser.rest();
     let tail = rest.trim_start_matches([' ', '\t']);
     if !(tail.is_empty() || rest.len() != tail.len() && tail.starts_with('#')) {
@@ -387,7 +401,7 @@ fn flow_mapping(
     Some(parser.entries)
 }
 
-struct FlowMapping<'a> {
+struct FlowCollection<'a> {
     text: &'a str,
     base: usize,
     pos: usize,
@@ -395,7 +409,7 @@ struct FlowMapping<'a> {
     entries: Vec<(String, String, TextRange)>,
 }
 
-impl<'a> FlowMapping<'a> {
+impl<'a> FlowCollection<'a> {
     fn rest(&self) -> &'a str {
         &self.text[self.pos..]
     }
@@ -438,6 +452,8 @@ impl<'a> FlowMapping<'a> {
                     self.entries.push((full.clone(), String::new(), key_range));
                 }
                 self.mapping(&full, depth + 1)?;
+            } else if self.rest().starts_with('[') {
+                self.sequence(&full, depth + 1, Some(key_range))?;
             } else {
                 let value = self.scalar()?;
                 self.entries.push((full, value, key_range));
@@ -454,6 +470,57 @@ impl<'a> FlowMapping<'a> {
             if self.take(b'}') {
                 return Some(());
             }
+        }
+    }
+
+    fn sequence(&mut self, parent: &str, depth: usize, key_range: Option<TextRange>) -> Option<()> {
+        let start = self.pos;
+        if depth >= 32 || !self.take(b'[') {
+            return None;
+        }
+        self.skip_space();
+        if self.take(b']') {
+            // Spring flattens an empty collection to an empty property, unlike
+            // an empty map. Retain the enclosing key range when available.
+            let span = key_range.unwrap_or_else(|| range(self.base + start, self.base + self.pos));
+            self.entries.push((parent.to_owned(), String::new(), span));
+            return Some(());
+        }
+        if let Some(span) = key_range.filter(|_| self.parents) {
+            self.entries.push((parent.to_owned(), String::new(), span));
+        }
+        let mut index = 0;
+        loop {
+            let full = format!("{parent}[{index}]");
+            let start = self.pos;
+            if self.rest().starts_with('{') {
+                self.mapping(&full, depth + 1)?;
+            } else if self.rest().starts_with('[') {
+                self.sequence(&full, depth + 1, None)?;
+            } else {
+                // Consecutive commas and implicit single-entry mappings are
+                // not supported scalar list items. Treat the collection as
+                // opaque rather than publish partial/invented paths.
+                if self.rest().starts_with([',', ']']) {
+                    return None;
+                }
+                let value = self.scalar()?;
+                let end = start + self.text[start..self.pos].trim_end().len();
+                self.entries
+                    .push((full, value, range(self.base + start, self.base + end)));
+            }
+            self.skip_space();
+            if self.take(b']') {
+                return Some(());
+            }
+            if !self.take(b',') {
+                return None;
+            }
+            self.skip_space();
+            if self.take(b']') {
+                return Some(());
+            }
+            index += 1;
         }
     }
 
@@ -526,7 +593,7 @@ impl<'a> FlowMapping<'a> {
             self.pos += end + 1;
             return Some(yaml_scalar(raw));
         }
-        let end = rest.find([',', '}'])?;
+        let end = rest.find([',', '}', ']'])?;
         let raw = rest[..end].trim_end();
         if raw.starts_with(['[', '{', '&', '*', '!', '|', '>', '?', '@', '`'])
             || raw.contains(['[', ']', '{'])
@@ -1123,7 +1190,7 @@ fn yaml_cursor(text: &str, offset: usize) -> Option<ConfigCursor> {
     let entry_col = indent + item_prefix;
     let entry_start = line_start + entry_col;
     let entry = &content[item_prefix..];
-    if entry.starts_with('{') {
+    if entry.starts_with(['{', '[']) {
         return None;
     }
     let dash = if item_prefix > 0 {
@@ -1163,9 +1230,9 @@ fn yaml_cursor(text: &str, offset: usize) -> Option<ConfigCursor> {
         let replacement = format!("{dash}{}: x", &entry[..sep]);
         let key = yaml_key_with_line(text, line_start, line_end, &replacement, entry_start)?;
         let after = &entry[sep + 1..];
-        if after.trim_start().starts_with('{') {
+        if after.trim_start().starts_with(['{', '[']) {
             // The cursor's parent and replacement span are not modeled for
-            // inline mappings. Do not replace the whole map as a scalar.
+            // inline collections. Do not replace a whole collection as a scalar.
             return None;
         }
         let lead = after.len() - after.trim_start().len();
@@ -1403,7 +1470,7 @@ app:
     fn yaml_flow_mapping_does_not_publish_partial_or_unsupported_entries() {
         for value in [
             "{first: ok, broken",
-            "{first: ok, second: [a, b]}",
+            "{first: ok, second: [a,, b]}",
             "{first: &alias value, second: *alias}",
             "{<<: *defaults, first: ok}",
             "{first: ok} trailing",
@@ -1428,7 +1495,7 @@ app:
                 .collect::<Vec<_>>(),
             ["probe", "after"]
         );
-        let text = "app:\n  users:\n    - {first: ok, second: [a, b]}\n    - {first: fine}\n";
+        let text = "app:\n  users:\n    - {first: ok, second: [a,, b]}\n    - {first: fine}\n";
         let got = collect(text, true);
         assert_eq!(
             got.iter()
@@ -1451,6 +1518,136 @@ app:
             config_cursor("application.yml", text, TextSize::from(3)),
             Some(ConfigCursor::Key { .. })
         ));
+    }
+
+    #[test]
+    fn yaml_flow_sequence_flattened_values_and_exact_spans() {
+        // Flattened by Spring Boot 3.5 YamlPropertySourceLoader, including empty lists.
+        let text = r##"app:
+  hosts: [alpha, beta, 'a,b', "#literal", true, YES, null, NuLl]
+  objects: [{name: alice, port: 80}, {name: bob, port: 81}]
+  nested: [[1, 2], [3], []]
+  empty: []
+  map-list: [{items: [a,b]}, {}]
+  mixed: [null, '', {}, [], {name: foo}, [a,b], false]
+  list-list:
+    - [x,y]
+    - [z]
+  after: done
+"##;
+        let got = collect(text, true);
+        let entries: Vec<(&str, &str)> = got
+            .iter()
+            .map(|(k, v, _)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(
+            entries,
+            [
+                ("app.hosts[0]", "alpha"),
+                ("app.hosts[1]", "beta"),
+                ("app.hosts[2]", "a,b"),
+                ("app.hosts[3]", "#literal"),
+                ("app.hosts[4]", "true"),
+                ("app.hosts[5]", "true"),
+                ("app.hosts[6]", ""),
+                ("app.hosts[7]", "NuLl"),
+                ("app.objects[0].name", "alice"),
+                ("app.objects[0].port", "80"),
+                ("app.objects[1].name", "bob"),
+                ("app.objects[1].port", "81"),
+                ("app.nested[0][0]", "1"),
+                ("app.nested[0][1]", "2"),
+                ("app.nested[1][0]", "3"),
+                ("app.nested[2]", ""),
+                ("app.empty", ""),
+                ("app.map-list[0].items[0]", "a"),
+                ("app.map-list[0].items[1]", "b"),
+                ("app.mixed[0]", ""),
+                ("app.mixed[1]", ""),
+                ("app.mixed[3]", ""),
+                ("app.mixed[4].name", "foo"),
+                ("app.mixed[5][0]", "a"),
+                ("app.mixed[5][1]", "b"),
+                ("app.mixed[6]", "false"),
+                ("app.list-list[0][0]", "x"),
+                ("app.list-list[0][1]", "y"),
+                ("app.list-list[1][0]", "z"),
+                ("app.after", "done")
+            ]
+        );
+        assert_eq!(got[2].2, "'a,b'");
+        assert_eq!(got[8].2, "name");
+        assert_eq!(got[15].2, "[]");
+        assert_eq!(got[16].2, "empty");
+        let parents = yaml_keys(text);
+        assert_eq!(
+            parents.iter().filter(|(key, _)| key == "app.empty").count(),
+            1
+        );
+        assert_eq!(
+            parents.iter().filter(|(key, _)| key == "app.hosts").count(),
+            1
+        );
+        let offset = TextSize::from((text.find("name: alice").unwrap() + 2) as u32);
+        assert_eq!(
+            config_key_at("application.yml", text, offset).unwrap().0,
+            "app.objects[0].name"
+        );
+    }
+
+    #[test]
+    fn yaml_flow_sequence_roots_and_opaque_malformed_entries() {
+        for text in ["server:\n  [a, b,]\n", "server: [a,b,]\n"] {
+            let got = collect(text, true);
+            assert_eq!(
+                got.iter()
+                    .map(|(k, v, _)| (k.as_str(), v.as_str()))
+                    .collect::<Vec<_>>(),
+                [("server[0]", "a"), ("server[1]", "b")]
+            );
+        }
+        let root = collect("[a, {name: x}, []]", true);
+        assert_eq!(
+            root.iter()
+                .map(|(k, v, _)| (k.as_str(), v.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("document[0]", "a"),
+                ("document[1].name", "x"),
+                ("document[2]", "")
+            ]
+        );
+        for text in [
+            "probe: [a, &anchor b]\nafter: 1\n",
+            "probe: [a, b,\n  fake: 2\nafter: 1\n",
+            "probe: [a, [bad]\nafter: 1\n",
+            "probe: [a,,b]\nafter: 1\n",
+            "probe: [a, b: c]\nafter: 1\n",
+        ] {
+            assert_eq!(
+                collect(text, true)
+                    .iter()
+                    .map(|(k, _, _)| k.as_str())
+                    .collect::<Vec<_>>(),
+                ["probe", "after"],
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn yaml_flow_sequence_cursor_does_not_replace_entire_inline_value() {
+        for text in [
+            "probe: [alpha, beta]",
+            "app:\n  nested:\n    - [alpha, beta]",
+            "[alpha, beta]",
+        ] {
+            let at = TextSize::from((text.find("alpha").unwrap() + 1) as u32);
+            assert!(
+                config_cursor("application.yml", text, at).is_none(),
+                "{text}"
+            );
+        }
     }
 
     #[test]
