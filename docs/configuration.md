@@ -335,6 +335,11 @@ The server reads configuration from the repository and module roots down to the 
 file's directory. Inner files override outer ones. `+=` and `-=` update inherited
 values, `clear` removes one, and `config.stopBubbling = true` stops lookup above
 that directory. Edits affect files in the corresponding subtree.
+`lombok.noArgsConstructor.extraPrivate = true` also adds the private zero-argument
+constructor for `@Data` and `@Value` classes with an omitted superclass or one
+written as `Object` / `java.lang.Object`, unless a zero-argument constructor
+already exists. Explicit constructor annotations can change Lombok handler order,
+so those cases are left conservative.
 
 ## Import layout with `.editorconfig`
 
