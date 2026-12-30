@@ -774,15 +774,10 @@ fn is_retargetable(arg: &ast::Expr) -> bool {
             && operands
                 .iter()
                 .all(|operand| matches!(operand, ast::Expr::MethodCall(_) | ast::Expr::NewExpr(_)))
-    }) && !arg.syntax().descendants().any(|n| {
-        matches!(
-            n.kind(),
-            SyntaxKind::CLASS_BODY
-                | SyntaxKind::SWITCH_EXPR
-                | SyntaxKind::TYPE_PATTERN
-                | SyntaxKind::RECORD_PATTERN
-        )
-    })
+    }) && !arg
+        .syntax()
+        .descendants()
+        .any(|n| n.kind() == SyntaxKind::CLASS_BODY)
 }
 
 /// The expression without its parentheses: parens do not change poly-ness, `(e)` is a poly
@@ -796,23 +791,96 @@ fn paren_transparent(expr: &ast::Expr) -> Option<ast::Expr> {
 }
 
 /// The generic invocation operands an argument adapts through: the argument itself with
-/// parentheses removed, or — for a reference conditional, which javac types together with
-/// the enclosing call (JLS 15.25) — each operand with parentheses removed. `null`
-/// operands fit any reference target and are left out.
+/// parentheses removed, or — for a poly wrapper, which javac types together with the
+/// enclosing call (a reference conditional, JLS 15.25, a switch expression, JLS 15.28) —
+/// every nested conditional arm and switch result expression with parentheses removed.
+/// `null` operands fit any reference target and are left out.
 fn poly_adapt_operands(arg: &ast::Expr) -> Option<Vec<ast::Expr>> {
-    let top = paren_transparent(arg)?;
-    let ast::Expr::ConditionalExpr(cond) = &top else {
-        return Some(vec![top]);
-    };
     let mut operands = Vec::new();
-    for arm in [cond.then_expr(), cond.else_expr()].into_iter().flatten() {
-        let arm = paren_transparent(&arm)?;
-        if matches!(&arm, ast::Expr::Literal(lit) if lit.kind() == Some(SyntaxKind::NULL_KW)) {
-            continue;
-        }
-        operands.push(arm);
-    }
+    collect_poly_operands(arg, &mut operands)?;
     Some(operands)
+}
+
+fn collect_poly_operands(arg: &ast::Expr, out: &mut Vec<ast::Expr>) -> Option<()> {
+    let top = paren_transparent(arg)?;
+    match &top {
+        ast::Expr::ConditionalExpr(cond) => {
+            for arm in [cond.then_expr(), cond.else_expr()].into_iter().flatten() {
+                collect_poly_operands(&arm, out)?;
+            }
+        }
+        ast::Expr::SwitchExpr(switch) => {
+            for result in switch_result_exprs(switch)? {
+                collect_poly_operands(&result, out)?;
+            }
+        }
+        // `null` fits any reference target (JLS 15.25.3) and adapts trivially
+        _ if !matches!(&top, ast::Expr::Literal(lit) if lit.kind() == Some(SyntaxKind::NULL_KW)) => {
+            out.push(top);
+        }
+        _ => {}
+    }
+    Some(())
+}
+
+/// The result expressions of a switch expression (JLS 15.28): each arrow rule's expression
+/// statement and every `yield`, also nested in a rule's block. A throwing rule provides no
+/// value and is left out. Every rule must complete with a value or a throw — an arrow rule
+/// on its own, a statement group through fall-through — otherwise javac rejects the switch
+/// and the report stands.
+fn switch_result_exprs(switch: &ast::SwitchExpr) -> Option<Vec<ast::Expr>> {
+    let mut results = Vec::new();
+    // A statement group that gives neither value nor throw falls through to the next one;
+    // an obligation still open after the last group means the switch cannot complete
+    let mut falls_through = false;
+    for case in switch.block()?.cases() {
+        let mut gives = false;
+        let mut throws = false;
+        for stmt in case.statements() {
+            match &stmt {
+                ast::Stmt::ExprStmt(it) if case.is_arrow() => {
+                    if let Some(expr) = it.expr() {
+                        results.push(expr);
+                        gives = true;
+                    }
+                }
+                ast::Stmt::YieldStmt(it) => {
+                    if let Some(expr) = it.expr() {
+                        results.push(expr);
+                    }
+                    gives = true;
+                }
+                ast::Stmt::ThrowStmt(_) => throws = true,
+                ast::Stmt::Block(block) => {
+                    for stmt in block.statements() {
+                        match &stmt {
+                            ast::Stmt::YieldStmt(it) => {
+                                if let Some(expr) = it.expr() {
+                                    results.push(expr);
+                                }
+                                gives = true;
+                            }
+                            ast::Stmt::ThrowStmt(_) => throws = true,
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if case.is_arrow() {
+            if !gives && !throws {
+                return None;
+            }
+            falls_through = false;
+        } else {
+            falls_through = !(gives || throws);
+        }
+    }
+    if falls_through {
+        return None;
+    }
+    Some(results)
 }
 
 /// 没有写明类型实参的菱形构造 `new Foo<>(..)`（匿名类除外）。它在调用上下文里是多态
@@ -1946,8 +2014,10 @@ impl InferCtx<'_> {
             }
             ast::Expr::MethodCall(it) => self.infer_method_call(it, expected, declared_target),
             ast::Expr::ExplicitConstructorCall(it) => {
-                if let Some(qualifier) = it.qualified_generic_super_receiver() {
-                    self.infer_expr(&qualifier, None);
+                if let Some(ast::Expr::SuperExpr(target)) = it.target() {
+                    if let Some(qualifier) = target.qualifier() {
+                        self.infer_expr(&qualifier, None);
+                    }
                 }
                 let key = it.target().map(|t| t.syntax().text_range());
                 let ty = if it.is_super() {
@@ -6178,6 +6248,29 @@ impl InferCtx<'_> {
                     continue;
                 }
                 self.poly_call_adapt(&arm, arm_ty, target, depth)?;
+            }
+            return Some(Subst::empty());
+        }
+        // A switch expression in an invocation context is a poly expression too (JLS 15.28):
+        // javac types every result expression against the target, so the argument adapts when
+        // every result does. A switch without any result expression is erroneous (javac
+        // rejects it) and a primitive result keeps the first-pass type
+        if let ast::Expr::SwitchExpr(switch) = &expr {
+            let results = switch_result_exprs(switch)?;
+            if results.is_empty() {
+                return None;
+            }
+            for result in results {
+                let result = paren_transparent(&result)?;
+                let result_ty = self.result.type_of(result.syntax().text_range())?;
+                if result_ty.is_primitive() {
+                    return None;
+                }
+                if matches!(&result, ast::Expr::Literal(lit) if lit.kind() == Some(SyntaxKind::NULL_KW))
+                {
+                    continue;
+                }
+                self.poly_call_adapt(&result, result_ty, target, depth)?;
             }
             return Some(Subst::empty());
         }
