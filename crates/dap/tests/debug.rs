@@ -1309,6 +1309,7 @@ public class Main {
     let (frame, ..) = client.top_frame(thread);
     for (expr, expected) in [
         ("super.hidden", "21"),
+        ("Child.super.hidden", "21"),
         ("super.inherited", "11"),
         ("super.pkg", "22"),
         ("super.stat", "23"),
@@ -1329,7 +1330,6 @@ public class Main {
         "super.ambiguous",
         "super.secret",
         // Valid Java, but deliberately conservative debugger limitations.
-        "Child.super.hidden",
         "super.interfaceOnly",
         // Direct writes still unsupported in expression/fragment contexts.
         "super.hidden = 99",
@@ -1360,6 +1360,103 @@ public class Main {
         "{}",
         client.output
     );
+    client.finish();
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// Qualified enclosing-super reads use the actual enclosing object and the
+/// lexical superclass, not a hidden field in any runtime subclass.
+#[test]
+fn evaluate_qualified_super_field_reads() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("qualified-super-fields");
+    let source = dir.join("src/demo/Main.java");
+    let text = r#"package demo;
+class Base { public int hidden = 11; public static int stat = 12; }
+class Outer extends Base {
+    public int hidden = 21;
+    public static int stat = 22;
+    class Inner extends Base {
+        public int hidden = 31;
+        Inner() { super.hidden = 13; }
+        class Deep {
+            void stop() {
+                System.out.println(Outer.super.hidden + ":" + Inner.super.hidden + ":"
+                    + Outer.super.stat + ":" + Outer.this.hidden); // outer stop
+            }
+        }
+    }
+    static class StaticNested extends Base {
+        void stop() { System.out.println(StaticNested.super.hidden); } // static nested
+    }
+}
+class RuntimeOuter extends Outer { public int hidden = 41; }
+class RuntimeInner extends Outer.Inner {
+    RuntimeInner(Outer outer) { outer.super(); }
+    public int hidden = 51;
+}
+class Foreign extends Base {}
+public class Main {
+    public static void main(String[] args) {
+        Outer outer = new RuntimeOuter();
+        Outer.Inner inner = new RuntimeInner(outer);
+        inner.new Deep().stop();
+        new Outer.StaticNested().stop();
+    }
+}
+"#;
+    write(&source, text);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Main","projectRoot":dir,
+        "classPaths":[out],"javaExec":java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source},"breakpoints":[
+            {"line":line_of(text,"System.out.println(Outer.super.hidden")},
+            {"line":line_of(text,"// static nested")}
+        ]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, ..) = client.top_frame(thread);
+    for (expr, expected) in [
+        ("Outer.super.hidden", "11"),
+        ("Inner.super.hidden", "13"),
+        ("demo.Outer.super.stat", "12"),
+        ("demo.Outer.Inner.super.hidden", "13"),
+    ] {
+        assert_eq!(client.evaluate(frame, expr), expected, "{expr}");
+    }
+    let hover = client.request(
+        "evaluate",
+        json!({"expression":"Outer.super.hidden","frameId":frame,"context":"hover"}),
+    );
+    assert_eq!(hover["result"], json!("11"));
+    for expr in [
+        "Base.super.hidden",
+        "RuntimeOuter.super.hidden",
+        "Foreign.super.hidden",
+        "Outer.super.hidden = 99",
+    ] {
+        assert!(
+            !evaluate_error(&mut client, frame, expr).is_empty(),
+            "{expr}"
+        );
+    }
+    client.request("continue", json!({"threadId":thread}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, ..) = client.top_frame(thread);
+    assert_eq!(client.evaluate(frame, "StaticNested.super.hidden"), "11");
+    assert!(!evaluate_error(&mut client, frame, "Outer.super.hidden").is_empty());
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_event("terminated");
+    assert!(client.output.contains("11:13:12:21"), "{}", client.output);
     client.finish();
     std::fs::remove_dir_all(dir).ok();
 }
@@ -2179,6 +2276,110 @@ fn evaluate_conditional_uses_known_primitive_types_without_evaluating_other_bran
     client.wait_event("terminated");
     client.finish();
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn evaluate_narrow_primitive_conditionals_match_javac_without_running_other_branch() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("conditional-narrow-promotion");
+    let source = dir.join("src/demo/NarrowConditional.java");
+    let out = dir.join("out");
+    let expressions = [
+        "pick(yes ? b : s)",
+        "pick(false ? b : s)",
+        "pick(yes ? c : s)",
+        "pick(false ? c : s)",
+        "pick(yes ? b : c)",
+        r#"("x" + (yes ? c : s)).length()"#,
+        "pick(false ? c : 66)",
+        "pick(yes ? c : 70000)",
+        "pick(false ? b : -128)",
+        "pick(yes ? b : 128)",
+        "pick(false ? s : 0x7fff)",
+        "pick(yes ? s : 32768)",
+        "pick(false ? c : 0)",
+        "pick(yes ? c : -1)",
+        "pick(yes ? c : (long)0)",
+        "pick(yes ? 'A' : 2.0)",
+        "pick(yes ? +b : d)",
+        "pick(yes ? c : (short)touch())",
+        "calls",
+        "pick(false ? c : (short)touch())",
+        "calls",
+        "pick(yes ? b : (int)touch())",
+        "calls",
+        "pick(false ? b : (int)touch())",
+        "calls",
+        "pick(false ? c : (int)66L)",
+        "pick(false ? b : (2 + 3))",
+        "pick(yes ? s : (1 << 16))",
+        "pick(false ? (byte)3 : (byte)4)",
+        "pick(yes ? s : c)",
+        "pick(yes ? i : d)",
+        "pick(false ? c : (short)3)",
+    ];
+    let mut program = r#"package demo;
+public class NarrowConditional {
+    static int calls;
+    static int touch() { calls++; return 9; }
+    static int pick(byte x) { return 1000000 + x; }
+    static int pick(short x) { return 2000000 + x; }
+    static int pick(char x) { return 3000000 + (int)x; }
+    static int pick(int x) { return 4000000 + x; }
+    static int pick(long x) { return 5000000 + (int)x; }
+    static int pick(float x) { return 6000000 + (int)(10*x); }
+    static int pick(double x) { return 7000000 + (int)(10*x); }
+    public static void main(String[] args) {
+        byte b = 5; short s = 7; char c = 'A';
+        int i = 3; double d = 2.0; boolean yes = true;
+        System.out.println("stop"); // stop
+"#
+    .to_owned();
+    let line = line_of(&program, "// stop");
+    for expression in expressions {
+        program.push_str(&format!("System.out.println({expression});\n"));
+    }
+    program.push_str("}\n}\n");
+    write(&source, &program);
+    javac(&jdk, &out, &[&source]);
+    let oracle = Command::new(java(&jdk))
+        .args(["-cp", out.to_str().unwrap(), "demo.NarrowConditional"])
+        .output()
+        .unwrap();
+    assert!(oracle.status.success(), "{:?}", oracle.stderr);
+    let stdout = String::from_utf8(oracle.stdout).unwrap();
+    let expected: Vec<_> = stdout.lines().skip(1).collect();
+    assert_eq!(expected.len(), expressions.len());
+
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass": "demo.NarrowConditional", "projectRoot": dir,
+               "classPaths": [out], "javaExec": java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": source}, "breakpoints": [{"line": line}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    let mut failures = Vec::new();
+    for (expression, expected) in expressions.into_iter().zip(expected) {
+        let response = client.response(
+            "evaluate",
+            json!({"expression": expression, "frameId": frame, "context": "watch"}),
+        );
+        if response["success"] != json!(true) || response["body"]["result"] != json!(expected) {
+            failures.push(format!("{expression}: {response}; javac/JVM: {expected}"));
+        }
+    }
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_event("terminated");
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// 同名的类由两个 ClassLoader 各载入一份：静态字段要读当前对象自己那份，不是 JVM 里同名的第一个。
@@ -6333,6 +6534,97 @@ public class Main {
     }
     client.finish();
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A logpoint's simple super-field assignment selects the lexical superclass,
+/// not a field hidden by the current or runtime class.
+#[test]
+fn logpoint_super_field_assignments() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("logpoint-super-fields");
+    let source = dir.join("src/demo/Main.java");
+    let text = r#"package demo;
+interface Marker { int ambiguous = 90; int interfaceOnly = 91; }
+class Grand extends foreign.Root {
+    public int inherited = 11;
+    public int ambiguous = 12;
+}
+class Base<T> extends Grand implements Marker {
+    public int hidden = 21;
+    public static int stat = 22;
+    int pkg = 23;
+    protected byte small = 24;
+    private int secret = 25;
+    public final int fixed = 26;
+    public String label = "before";
+    public static Object any = "before";
+    public T typed;
+}
+class Child extends Base<String> {
+    public int hidden = 31;
+    public static int stat = 32;
+    public int childOnly = 33;
+    void stop() {
+        System.out.println("fields=" + super.hidden + ":" + super.stat + ":" + super.pkg
+            + ":" + super.small + ":" + super.inherited + ":" + hidden + ":" + stat
+            + ":" + super.fixed + ":" + Main.calls + ":" + super.label
+            + ":" + super.any + ":" + super.typed + ":" + ((Runtime)this).hidden); // instance
+    }
+    static void staticStop() { System.out.println("static=" + Main.calls); } // static
+}
+class Runtime extends Child { public int hidden = 71; }
+public class Main {
+    static int calls;
+    static int touch() { return ++calls + 40; }
+    public static void main(String[] args) { new Runtime().stop(); Child.staticStop(); }
+}
+"#;
+    write(&source, text);
+    let root = dir.join("src/foreign/Root.java");
+    write(
+        &root,
+        "package foreign; public class Root { int foreign = 81; }",
+    );
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source, &root]);
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Main", "projectRoot":dir, "classPaths":[out], "javaExec":java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    // The output statement spans several lines, so use the first executable
+    // line rather than the line with the marker at its end.
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source}, "breakpoints":[
+            {"line":line_of(text,"System.out.println(\"fields="), "logMessage":
+             "writes={super.hidden = Main.touch()}:{super.stat = 52}:{super.pkg = 53}:{super.small = 127}:{super.inherited = 55} refs={super.label = \"done\"}:{super.any = null} invalid={super.small = 128}:{super.label = 99}:{super.typed = Main.touch()}:{super.fixed = Main.touch()}:{super.secret = Main.touch()}:{super.foreign = Main.touch()}:{super.childOnly = Main.touch()}:{super.ambiguous = Main.touch()}:{super.interfaceOnly = Main.touch()}:{Child.super.hidden = Main.touch()}"},
+            {"line":line_of(text,"// static"), "logMessage":"static-error={super.stat = Main.touch()}"}
+        ]}),
+    );
+    client.request("configurationDone", json!({}));
+    client.wait_event("terminated");
+    let output = client.output.replace("\r\n", "\n");
+    for expected in [
+        "writes=41:52:53:127:55",
+        "fields=41:52:53:127:55:31:32:26:1:done:null:null:71",
+        "Incompatible types: int cannot be converted to byte",
+        "Incompatible types: int cannot be converted to java.lang.String",
+        "Generic super field assignment is not supported",
+        "Cannot assign a value to the final field `fixed`",
+        "Private super field access is not supported",
+        "Package-private super field is not accessible",
+        "Superclass has no field `childOnly`",
+        "Super field lookup with an interface candidate is not supported",
+        "Qualified super field assignment is not supported",
+        "There is no super in a static method",
+        "static=1",
+    ] {
+        assert!(output.contains(expected), "{expected}: {output}");
+    }
+    client.finish();
+    std::fs::remove_dir_all(dir).ok();
 }
 
 #[test]
