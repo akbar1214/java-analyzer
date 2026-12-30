@@ -36,9 +36,11 @@ mod cmd {
     pub const RT_METHODS: (u8, u8) = (2, 5);
     pub const RT_GET_VALUES: (u8, u8) = (2, 6);
     pub const RT_SOURCE_FILE: (u8, u8) = (2, 7);
+    pub const RT_NESTED_TYPES: (u8, u8) = (2, 8);
     pub const RT_STATUS: (u8, u8) = (2, 9);
     pub const RT_INTERFACES: (u8, u8) = (2, 10);
     pub const RT_CLASS_OBJECT: (u8, u8) = (2, 11);
+    pub const RT_FIELDS_WITH_GENERIC: (u8, u8) = (2, 14);
     pub const CT_SUPERCLASS: (u8, u8) = (3, 1);
     pub const CT_SET_VALUES: (u8, u8) = (3, 2);
     pub const CT_INVOKE_METHOD: (u8, u8) = (3, 3);
@@ -1040,6 +1042,45 @@ impl Vm {
         let fields = Rc::new(fields);
         self.classes.borrow_mut().entry(class).or_default().fields = Some(fields.clone());
         Ok(fields)
+    }
+
+    /// ReferenceType.FieldsWithGeneric, JDWP 1.5+. Keep this separate from
+    /// ordinary cached field reads, which only need the erased signature.
+    pub(crate) fn field_has_generic_signature(
+        &self,
+        class: u64,
+        field: u64,
+    ) -> anyhow::Result<bool> {
+        let mut w = self.writer();
+        w.ref_type(class);
+        let data = self.send(cmd::RT_FIELDS_WITH_GENERIC, w.finish())?;
+        let mut r = Reader::new(&data, self.sizes);
+        for _ in 0..r.count()? {
+            let id = r.field()?;
+            let _name = r.string()?;
+            let _signature = r.string()?;
+            let generic = r.string()?;
+            let _modifiers = r.i32()?;
+            if id == field {
+                return Ok(!generic.is_empty());
+            }
+        }
+        anyhow::bail!("No generic metadata for resolved field")
+    }
+
+    /// ReferenceType.NestedTypes: proof for a qualified lexical receiver.
+    pub(crate) fn is_directly_nested_type(&self, outer: u64, inner: u64) -> anyhow::Result<bool> {
+        let mut w = self.writer();
+        w.ref_type(outer);
+        let data = self.send(cmd::RT_NESTED_TYPES, w.finish())?;
+        let mut r = Reader::new(&data, self.sizes);
+        for _ in 0..r.count()? {
+            let _tag = r.u8()?;
+            if r.ref_type()? == inner {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// 父类；接口、`java.lang.Object` 和数组类型返回 `None`。

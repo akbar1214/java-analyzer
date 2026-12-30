@@ -20,6 +20,7 @@ use crate::{
     breakpoints::{ExceptionBreakpoint, SourceBreakpoints},
     data_breakpoints::DataBreakpoints,
     decompiled::{outermost, Decompiled},
+    function_breakpoints::FunctionBreakpoints,
     hotswap::ClassFiles,
     jdwp::{
         self, event_kind, signature_to_type_name, simple_name, suspend_policy, Connection, Event,
@@ -227,6 +228,7 @@ pub struct Session {
     pub(crate) columns_start_at1: bool,
     pub(crate) sources: SourceLocator,
     pub(crate) breakpoints: BTreeMap<PathBuf, SourceBreakpoints>,
+    pub(crate) function_breakpoints: FunctionBreakpoints,
     pub(crate) data_breakpoints: DataBreakpoints,
     pub(crate) next_breakpoint_id: i64,
     pub(crate) exception_filters: (bool, bool),
@@ -291,6 +293,7 @@ impl Session {
             columns_start_at1: true,
             sources: SourceLocator::default(),
             breakpoints: BTreeMap::new(),
+            function_breakpoints: FunctionBreakpoints::default(),
             data_breakpoints: DataBreakpoints::default(),
             next_breakpoint_id: 0,
             exception_filters: (false, false),
@@ -395,6 +398,7 @@ impl Session {
             "attach" => self.attach(args),
             "configurationDone" => self.configuration_done(),
             "setBreakpoints" => self.set_breakpoints(args),
+            "setFunctionBreakpoints" => self.set_function_breakpoints(args),
             "dataBreakpointInfo" => self.data_breakpoint_info(args),
             "setDataBreakpoints" => self.set_data_breakpoints(args),
             "setExceptionBreakpoints" => self.set_exception_breakpoints(args),
@@ -451,6 +455,7 @@ impl Session {
         Ok(json!({
             "supportsConfigurationDoneRequest": true,
             "supportsConditionalBreakpoints": true,
+            "supportsFunctionBreakpoints": true,
             "supportsDataBreakpoints": true,
             "supportsHitConditionalBreakpoints": true,
             "supportsLogPoints": true,
@@ -750,6 +755,7 @@ impl Session {
         for path in sources {
             self.install_source(&path);
         }
+        self.install_function_breakpoints(true);
         self.apply_exception_requests()?;
         Ok(())
     }
@@ -843,6 +849,7 @@ impl Session {
         for source in self.breakpoints.values_mut() {
             source.reset();
         }
+        self.function_breakpoints.reset();
         self.data_breakpoints.reset();
         self.exception_request = None;
         for bp in &mut self.exception_breakpoints {
@@ -950,14 +957,19 @@ impl Session {
                     class, signature, ..
                 } => {
                     vm.remember_signature(*class, signature);
-                    self.on_class_prepare(*class, &signature_to_type_name(signature));
+                    let name = signature_to_type_name(signature);
+                    self.on_class_prepare(*class, &name);
+                    self.on_function_class_prepare(*class, &name);
                 }
                 Event::Breakpoint {
                     request,
                     thread,
                     location,
                 } => {
-                    if let Some(hit) = self.on_breakpoint(*request, *thread, location) {
+                    if let Some(hit) = self
+                        .on_breakpoint(*request, *thread, location)
+                        .or_else(|| self.on_function_breakpoint(*request, *thread))
+                    {
                         merge(
                             &mut stop,
                             Stop {
