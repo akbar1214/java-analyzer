@@ -3099,6 +3099,39 @@ fn documents_links_in_comments() {
 }
 
 #[test]
+fn erased_overloads_resolve_to_the_child_declarations() {
+    let text = "class Box<T> {} class Parent { void accept(Box<Box<?>> b) {} }
+class Main extends Parent {
+    void accept(Box b) {}
+    void accept(int n) {}
+    void run(Box<Box<?>> b) { accept(b); accept(1); }
+}";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/Main.java", text),
+    ]);
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("src/Main.java");
+    client.open(&url, text);
+    for (call, decl) in [(3, 1), (4, 2)] {
+        let result = client.request_raw(
+            "textDocument/definition",
+            json!({
+                "textDocument":{"uri":url}, "position":position_of(text, "accept", call, 1)
+            }),
+        );
+        assert_eq!(
+            result,
+            json!([{"uri":url,"range":{
+                "start":position_of(text, "accept", decl, 0),
+                "end":position_of(text, "accept", decl, 6)
+            }}])
+        );
+    }
+    client.shutdown();
+}
+
+#[test]
 fn batched_changes_shift_definition_across_utf16_and_crlf() {
     let text = "class Main {\r\n    int field;\r\n    int get() { return field; }\r\n}";
     let project = TempProject::new(&[
