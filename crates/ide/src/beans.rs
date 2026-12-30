@@ -17,7 +17,7 @@ mod profiles;
 
 use std::{collections::HashMap, sync::Arc};
 
-use base_db::{workspace, Db, FileId, FileKind, ModuleId, SourceFile};
+use base_db::{workspace, Db, FileId, FileKind, ModuleId, Place, SourceFile, WindowGroup};
 use hir::{
     class_data, lower_type, lower_type_ref, source_map, ClassId, Definition, MethodId, Semantics,
     Ty, TypeRef, TypeScope,
@@ -126,9 +126,9 @@ pub(crate) fn location(db: &dyn Db, file_id: FileId) -> (Option<ModuleId>, bool)
 }
 
 fn has_annotation_text(text: &str, names: &[SmolStr]) -> bool {
-    names.iter().any(|name| {
-        text.match_indices('@')
-            .any(|(i, _)| text[i + 1..].starts_with(name.as_str()))
+    text.match_indices('@').any(|(i, _)| {
+        let rest = &text[i + 1..];
+        names.iter().any(|name| rest.starts_with(name.as_str()))
     })
 }
 
@@ -212,12 +212,19 @@ fn file_annotation_types(db: &dyn Db, file: SourceFile) -> Arc<Vec<(SmolStr, Vec
     )
 }
 
-/// `seeds`，加上工作区里（直接或间接）被它们标注的注解（都是简单名）。
-pub(crate) fn composed_annotations(db: &dyn Db, seeds: &[&str]) -> Vec<SmolStr> {
+/// `seeds`，加上 `group` 里（直接或间接）被它们标注的注解（都是简单名）。
+pub(crate) fn composed_annotations(
+    db: &dyn Db,
+    group: WindowGroup,
+    seeds: &[&str],
+) -> Vec<SmolStr> {
     let mut res: Vec<SmolStr> = seeds.iter().map(SmolStr::new).collect();
     let mut decls = Vec::new();
     for (_, file) in workspace(db).files(db).workspace_files() {
         db.unwind_if_revision_cancelled();
+        if !group.has_file(db, file) {
+            continue;
+        }
         decls.extend(file_annotation_types(db, file).iter().cloned());
     }
     loop {
@@ -238,8 +245,20 @@ pub(crate) fn composed_annotations(db: &dyn Db, seeds: &[&str]) -> Vec<SmolStr> 
 /// syntax prefilter; exact Java identity and runtime meta-annotations are
 /// checked in the semantic stage, never by simple name alone.
 #[salsa::tracked(returns(clone))]
-fn custom_qualifier_names(db: &dyn Db) -> Arc<Vec<SmolStr>> {
-    let mut names = composed_annotations(db, &["Qualifier"]);
+fn custom_qualifier_names(db: &dyn Db, _ws: base_db::Workspace, place: Place) -> Arc<Vec<SmolStr>> {
+    // As in [`stereotypes`]
+    base_db::rely_on_edited_sources(db);
+    custom_qualifier_names_in(db, workspace(db), WindowGroup::of(db, &place))
+}
+
+#[salsa::tracked(returns(clone))]
+fn custom_qualifier_names_in(
+    db: &dyn Db,
+    _ws: base_db::Workspace,
+    group: WindowGroup,
+) -> Arc<Vec<SmolStr>> {
+    base_db::rely_on_edited_sources(db);
+    let mut names = composed_annotations(db, group, &["Qualifier"]);
     names.retain(|name| name != "Qualifier");
     Arc::new(names)
 }
@@ -407,7 +426,7 @@ fn qualifier_import_type_accessible(db: &dyn Db, mut owner: ClassId, from: Class
 /// either file is unowned) a descriptor on the file's ancestor source path.
 /// Neither an unrelated module nor another window's loose descriptor counts.
 fn qualifier_wildcard_needs_module_visibility(db: &dyn Db, file: SourceFile) -> bool {
-    if !hir::has_module_info_file(db) {
+    if !hir::has_module_info_file(db, file) {
         return false;
     }
     let module = location(db, file.file_id(db)).0;
@@ -897,8 +916,16 @@ fn bean_type_qualifiers(db: &dyn Db, class: ClassId, names: &[SmolStr]) -> Vec<C
 
 /// 让类成为 Bean 的注解：[`STEREOTYPES`]，加上工作区里（直接或间接）被它们标注的注解。
 #[salsa::tracked(returns(clone))]
-fn stereotypes(db: &dyn Db) -> Arc<Vec<SmolStr>> {
-    Arc::new(composed_annotations(db, STEREOTYPES))
+fn stereotypes(db: &dyn Db, _ws: base_db::Workspace, place: Place) -> Arc<Vec<SmolStr>> {
+    // Otherwise opening the first file of a large workspace outdates the syntax of every bean
+    base_db::rely_on_edited_sources(db);
+    stereotypes_in(db, workspace(db), WindowGroup::of(db, &place))
+}
+
+#[salsa::tracked(returns(clone))]
+fn stereotypes_in(db: &dyn Db, _ws: base_db::Workspace, group: WindowGroup) -> Arc<Vec<SmolStr>> {
+    base_db::rely_on_edited_sources(db);
+    Arc::new(composed_annotations(db, group, STEREOTYPES))
 }
 
 fn is_stereotyped(list: &[(String, ast::Annotation)], stereotypes: &[SmolStr]) -> bool {
@@ -1135,11 +1162,45 @@ fn bean_methods(
     res
 }
 
+/// The top-level types below `root` and their member types, in source order: the declarations that
+/// [`Semantics::binary_name_of_decl`] can name. Does not walk through method bodies.
+fn member_type_decls(root: &SyntaxNode) -> Vec<ast::TypeDecl> {
+    fn collect(parent: &SyntaxNode, res: &mut Vec<ast::TypeDecl>) {
+        for decl in parent.children().filter_map(ast::TypeDecl::cast) {
+            res.push(decl.clone());
+            for body in decl.syntax().children() {
+                if body.kind() == SyntaxKind::CLASS_BODY {
+                    collect(&body, res);
+                }
+            }
+        }
+    }
+    let mut res = Vec::new();
+    collect(root, &mut res);
+    res
+}
+
+/// Whether to call [`warm_bean_syntax`] for the workspace. Asks the sources, not the class path, which
+/// may still lack the libraries when the index is built.
+pub(crate) fn uses_spring(db: &dyn Db, files: &[(FileId, SourceFile)]) -> bool {
+    files.iter().any(|(_, file)| {
+        db.unwind_if_revision_cancelled();
+        file.text(db).contains("org.springframework")
+    })
+}
+
+/// Computes what [`workspace_beans`] and [`workspace_injection_points`] take from the syntax of `file`.
+/// The index calls this while it has the tree, so that the first request does not parse again.
+pub(crate) fn warm_bean_syntax(db: &dyn Db, file: SourceFile) {
+    file_bean_syntax(db, file);
+    file_point_syntax(db, file);
+}
+
 /// 文件里声明 Bean 的类型（含 `@Bean` 方法所在的类型）。
 #[salsa::tracked(returns(clone))]
 fn file_bean_syntax(db: &dyn Db, file: SourceFile) -> Arc<Vec<BeanSyntax>> {
     let text: &str = file.text(db);
-    let stereotypes = stereotypes(db);
+    let stereotypes = stereotypes(db, workspace(db), hir::place_of(db, file));
     let maybe = text.contains("@Bean")
         || text.contains("@FeignClient")
         || text.contains("@Mapper")
@@ -1148,11 +1209,11 @@ fn file_bean_syntax(db: &dyn Db, file: SourceFile) -> Arc<Vec<BeanSyntax>> {
     if !maybe {
         return Arc::default();
     }
-    let qualifier_names = custom_qualifier_names(db);
+    let qualifier_names = custom_qualifier_names(db, workspace(db), hir::place_of(db, file));
     let sema = Semantics::new(db);
-    let root = base_db::parse(db, file).syntax_node();
+    let root = base_db::parse_shared(db, file).syntax_node();
     let mut res = Vec::new();
-    for decl in root.descendants().filter_map(ast::TypeDecl::cast) {
+    for decl in member_type_decls(&root) {
         let Some(binary_name) = sema.binary_name_of_decl(file, &decl) else {
             continue;
         };
@@ -1218,7 +1279,11 @@ fn file_beans(db: &dyn Db, file: SourceFile) -> Arc<Vec<Bean>> {
                 &method.custom_qualifiers,
             );
             if let Some(return_class) = ty.as_class() {
-                let inherited = bean_type_qualifiers(db, return_class, &custom_qualifier_names(db));
+                let inherited = bean_type_qualifiers(
+                    db,
+                    return_class,
+                    &custom_qualifier_names(db, workspace(db), hir::place_of(db, file)),
+                );
                 for qualifier in inherited {
                     if !custom_qualifiers
                         .iter()
@@ -1245,13 +1310,16 @@ fn file_beans(db: &dyn Db, file: SourceFile) -> Arc<Vec<Bean>> {
     Arc::new(res)
 }
 
-/// 工作区里的全部 Bean 定义。
+/// `group` 里的全部 Bean 定义。
 #[salsa::tracked(returns(clone))]
-fn workspace_beans(db: &dyn Db) -> Arc<Vec<Bean>> {
+fn workspace_beans(db: &dyn Db, _ws: base_db::Workspace, group: WindowGroup) -> Arc<Vec<Bean>> {
     let files = workspace(db).files(db);
     let mut res = Vec::new();
     for (file_id, file) in files.workspace_files() {
         db.unwind_if_revision_cancelled();
+        if !group.has_file(db, file) {
+            continue;
+        }
         let found = file_beans(db, file);
         if found.is_empty() {
             continue;
@@ -1269,8 +1337,12 @@ fn workspace_beans(db: &dyn Db) -> Arc<Vec<Bean>> {
 /// 作为 Bean 实例化的类：带 stereotype 的类，以及 `@Bean` 方法声明的返回类型正好是的类。
 /// `@Bean` 方法返回接口时不知道实际的实现类，实现类不算。
 #[salsa::tracked(returns(clone))]
-pub(crate) fn bean_classes(db: &dyn Db) -> Arc<Vec<ClassId>> {
-    let mut classes: Vec<ClassId> = workspace_beans(db)
+pub(crate) fn bean_classes(
+    db: &dyn Db,
+    _ws: base_db::Workspace,
+    group: WindowGroup,
+) -> Arc<Vec<ClassId>> {
+    let mut classes: Vec<ClassId> = workspace_beans(db, workspace(db), group)
         .iter()
         .filter_map(|bean| match &bean.ty {
             Ty::Class(class, _) => Some(*class),
@@ -1473,7 +1545,7 @@ impl PointCollector<'_> {
 #[salsa::tracked(returns(clone))]
 fn file_point_syntax(db: &dyn Db, file: SourceFile) -> Arc<Vec<(SmolStr, Vec<PointSyntax>)>> {
     let text: &str = file.text(db);
-    let stereotypes = stereotypes(db);
+    let stereotypes = stereotypes(db, workspace(db), hir::place_of(db, file));
     let maybe = ["@Autowired", "@Inject", "@Resource", "@Bean"]
         .iter()
         .any(|a| text.contains(a))
@@ -1481,11 +1553,11 @@ fn file_point_syntax(db: &dyn Db, file: SourceFile) -> Arc<Vec<(SmolStr, Vec<Poi
     if !maybe {
         return Arc::default();
     }
-    let qualifier_names = custom_qualifier_names(db);
+    let qualifier_names = custom_qualifier_names(db, workspace(db), hir::place_of(db, file));
     let sema = Semantics::new(db);
-    let root = base_db::parse(db, file).syntax_node();
+    let root = base_db::parse_shared(db, file).syntax_node();
     let mut res = Vec::new();
-    for decl in root.descendants().filter_map(ast::TypeDecl::cast) {
+    for decl in member_type_decls(&root) {
         let Some(binary_name) = sema.binary_name_of_decl(file, &decl) else {
             continue;
         };
@@ -1554,13 +1626,25 @@ fn file_injection_points(db: &dyn Db, file: SourceFile) -> Arc<Vec<InjectionPoin
     Arc::new(res)
 }
 
-/// 工作区里的全部注入点。
+/// 打开文件 `file_id` 的那些窗口。
+pub(crate) fn group_of_id(db: &dyn Db, file_id: FileId) -> WindowGroup {
+    base_db::source_file(db, file_id).map_or(WindowGroup::ALL, |file| hir::window_group(db, file))
+}
+
+/// `group` 里的全部注入点。
 #[salsa::tracked(returns(clone))]
-fn workspace_injection_points(db: &dyn Db) -> Arc<Vec<InjectionPoint>> {
+fn workspace_injection_points(
+    db: &dyn Db,
+    _ws: base_db::Workspace,
+    group: WindowGroup,
+) -> Arc<Vec<InjectionPoint>> {
     let files = workspace(db).files(db);
     let mut res = Vec::new();
     for (file_id, file) in files.workspace_files() {
         db.unwind_if_revision_cancelled();
+        if !group.has_file(db, file) {
+            continue;
+        }
         let found = file_injection_points(db, file);
         if found.is_empty() {
             continue;
@@ -1791,7 +1875,7 @@ fn bean_of(db: &dyn Db, def: &Definition) -> Option<Bean> {
 /// 注入点收到的 Bean 定义（跳转到实现时用）。不是注入点时返回 `None`。
 pub(crate) fn injected_beans(db: &dyn Db, def: &Definition) -> Option<Vec<NavigationTarget>> {
     let point = point_of(db, def)?;
-    let beans = workspace_beans(db);
+    let beans = workspace_beans(db, workspace(db), group_of_id(db, point.file_id));
     Some(
         candidates(db, &point, &beans)
             .into_iter()
@@ -1805,8 +1889,9 @@ pub(crate) fn injection_points_of(db: &dyn Db, def: &Definition) -> Vec<(FileId,
     let Some(bean) = bean_of(db, def) else {
         return Vec::new();
     };
-    let beans = workspace_beans(db);
-    workspace_injection_points(db)
+    let group = group_of_id(db, bean.file_id);
+    let beans = workspace_beans(db, workspace(db), group);
+    workspace_injection_points(db, workspace(db), group)
         .iter()
         .filter(|point| {
             let platform = point_platform(db, point);
@@ -1867,7 +1952,8 @@ pub(crate) fn bean_markers(db: &dyn Db, file: SourceFile) -> Vec<BeanMarker> {
         return Vec::new();
     }
     let (module, test) = location(db, file_id);
-    let beans = workspace_beans(db);
+    let group = hir::window_group(db, file);
+    let beans = workspace_beans(db, workspace(db), group);
     let mut res = Vec::new();
     for point in points.iter() {
         let point = InjectionPoint {
@@ -1918,7 +2004,7 @@ pub(crate) fn bean_markers(db: &dyn Db, file: SourceFile) -> Vec<BeanMarker> {
             .map(|(i, bean)| (&bean.def, i))
             .collect();
         let mut reverse: Vec<Vec<BeanMarkerTarget>> = vec![Vec::new(); own_beans.len()];
-        for point in workspace_injection_points(db).iter() {
+        for point in workspace_injection_points(db, workspace(db), group).iter() {
             db.unwind_if_revision_cancelled();
             if point.derived {
                 continue;
@@ -1980,7 +2066,7 @@ fn label(db: &dyn Db, bean: &Bean) -> String {
 /// 悬停时附加的信息：注入点列出收到的 Bean，Bean 定义显示 Bean 名。
 pub(crate) fn hover_lines(db: &dyn Db, def: &Definition) -> Option<String> {
     if let Some(point) = point_of(db, def) {
-        let beans = workspace_beans(db);
+        let beans = workspace_beans(db, workspace(db), group_of_id(db, point.file_id));
         let found = candidates(db, &point, &beans);
         if found.is_empty() {
             return None;
@@ -2874,6 +2960,7 @@ class Consumer {
             encoding: None,
             replaced_jars: vec![],
             repackaged_jars: vec![],
+            artifact: None,
             spring_active_profiles: profiles,
             transitive_dependencies: false,
         };

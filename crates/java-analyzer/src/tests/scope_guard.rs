@@ -1,5 +1,5 @@
 //! 防止新写的查询忘了窗口的范围（[`base_db::WindowScope`]）：看得到所有窗口内容的调用、每一种请求
-//! 都要写在下面的清单里。清单里"还没有按窗口筛"的部分只能变短。
+//! 都要写在下面的清单里。新加的要先按窗口筛。
 
 use std::{collections::BTreeSet, fs, path::Path};
 
@@ -70,8 +70,10 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "hir-def/index.rs::source_class_index_tracked",
             "hir-def/library_decls.rs::library_source_index_tracked",
             "ide-db/diamond.rs::files_with_diamond_bodies",
+            "ide-db/search.rs::files_naming",
             "ide-db/symbol_index.rs::binary_class_index",
             "ide-db/symbol_index.rs::workspace_source_files",
+            "ide/beans.rs::uses_spring",
             "ide/endpoints.rs::has_inheritable_route",
             "ide/endpoints.rs::module_web_configs",
             "ide/endpoints.rs::related_to_routes",
@@ -86,6 +88,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
         &[
             "hir-def/index.rs::lombok_config_files",
             "hir-def/index.rs::lombok_config_tracked",
+            "hir-def/visibility.rs::modules_using_tracked",
             "hir-def/visibility.rs::named_modules",
             "hir-def/visibility.rs::visibility_index",
             "ide-db/editorconfig.rs::editorconfig_files",
@@ -105,37 +108,18 @@ const ALLOWED: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "还没有按窗口筛：Spring 的 bean 和事件（#968 第 3 个 PR）",
+        "按文件或配置文件所在的窗口组筛（`base_db::WindowGroup`）",
         &[
-            "ide/beans.rs::composed_annotations",
-            "ide/beans.rs::workspace_beans",
-            "ide/beans.rs::workspace_injection_points",
-            "ide/event_markers.rs::workspace_events",
-        ],
-    ),
-    (
-        "还没有按窗口筛：Spring 的 AOP 和配置键（#968 第 4 个 PR）",
-        &[
-            "ide-db/spring.rs::config_resources",
-            "ide-db/spring.rs::workspace_has_spring_config",
-            "ide-db/spring_metadata.rs::resource_metadata",
-            "ide-db/spring_metadata.rs::source_metadata",
-            "ide-diagnostics/spring.rs::unresolved_properties",
-            "ide/aop_markers.rs::workspace_advices",
-            "ide/aop_markers.rs::workspace_join_points",
-            "ide/aop_markers.rs::workspace_pointcuts",
-            "ide/spring_config.rs::workspace_property_uses",
-        ],
-    ),
-    (
-        "还没有按窗口筛：不属于模块的文件、`@NullMarked`、模块图（#968 第 5 个 PR）",
-        &[
-            "hir-def/modules.rs::has_source_modules_tracked",
+            "hir-def/modules.rs::has_module_info_file",
             "hir-def/modules.rs::module_graph_tracked",
             "hir-def/modules.rs::module_import_candidates",
+            "hir-def/modules.rs::source_modules",
             "hir-def/platform.rs::loose_platform",
             "ide-completion/completions.rs::complete_module_name",
             "ide-completion/item.rs::jdk_internal",
+            "ide-db/spring.rs::config_resources",
+            "ide-db/spring_metadata.rs::resource_metadata",
+            "ide-db/spring_metadata.rs::source_metadata",
             "ide-diagnostics/lib.rs::import_diagnostics",
             "ide-diagnostics/lib.rs::module_type_visibility_diagnostics",
             "ide-diagnostics/lib.rs::type_names_checkable",
@@ -144,8 +128,23 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "ide-diagnostics/module_info.rs::declared_package_diagnostics",
             "ide-diagnostics/module_info.rs::module_info_diagnostics",
             "ide-diagnostics/nullness.rs::scope_files",
+            "ide/aop_markers.rs::workspace_advices",
+            "ide/aop_markers.rs::workspace_join_points",
+            "ide/aop_markers.rs::workspace_pointcuts",
+            "ide/beans.rs::composed_annotations",
+            "ide/beans.rs::workspace_beans",
+            "ide/beans.rs::workspace_injection_points",
+            "ide/event_markers.rs::workspace_events",
             "ide/module_names.rs::goto_definition",
             "ide/module_names.rs::hover",
+            "ide/spring_config.rs::workspace_property_uses",
+        ],
+    ),
+    (
+        "只决定要不要做：都没有时不必按窗口再看",
+        &[
+            "ide-db/spring.rs::workspace_has_spring_config",
+            "ide-diagnostics/spring.rs::unresolved_properties",
         ],
     ),
 ];
@@ -236,10 +235,11 @@ fn enumeration_scan_finds_new_sites() {
     assert_eq!(sites.into_iter().collect::<Vec<_>>(), ["a.rs::all"]);
 }
 
-/// 按窗口的范围筛的请求。补全里的 Spring 配置键还没有筛，见 [`ALLOWED`]。
+/// 按窗口的范围筛的请求，包括只按文件所在的窗口组筛的（诊断、Spring 的标记）。
 const WINDOW: &[&str] = &[
     "lsp_ext::ChangeSignature",
     "lsp_ext::ExtractSuperclass",
+    "lsp_ext::FindUsages",
     "lsp_ext::IntroduceParameterObject",
     "lsp_ext::IntroduceParameterObjectInfo",
     "lsp_ext::InvertBoolean",
@@ -249,10 +249,22 @@ const WINDOW: &[&str] = &[
     "lsp_ext::PullUpInfo",
     "lsp_ext::PushDown",
     "lsp_ext::PushDownInfo",
+    "lsp_ext::SpringAopAdvised",
+    "lsp_ext::SpringAopMarkers",
+    "lsp_ext::SpringBeanMarkers",
+    "lsp_ext::SpringConfigAssociations",
+    "lsp_ext::SpringEventMarkers",
     "req::CallHierarchyIncomingCalls",
     "req::CodeActionRequest",
     "req::CodeActionResolveRequest",
+    "req::CodeLensRequest",
+    "req::CodeLensResolve",
     "req::Completion",
+    "req::DocumentDiagnosticRequest",
+    "req::GotoDefinition",
+    "req::GotoImplementation",
+    "req::HoverRequest",
+    "req::References",
     "req::Rename",
     "req::TypeHierarchySubtypes",
     "req::WillRenameFiles",
@@ -306,23 +318,6 @@ const NOT_WINDOW: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// 还和 `main` 一样看得到所有窗口的请求。
-const NOT_YET: &[&str] = &[
-    "lsp_ext::FindUsages",
-    "lsp_ext::SpringAopAdvised",
-    "lsp_ext::SpringAopMarkers",
-    "lsp_ext::SpringBeanMarkers",
-    "lsp_ext::SpringConfigAssociations",
-    "lsp_ext::SpringEventMarkers",
-    "req::CodeLensRequest",
-    "req::CodeLensResolve",
-    "req::DocumentDiagnosticRequest",
-    "req::GotoDefinition",
-    "req::GotoImplementation",
-    "req::HoverRequest",
-    "req::References",
-];
-
 /// `dispatch_now` 里登记的请求。
 fn dispatched_requests(source: &str) -> BTreeSet<&str> {
     // 按行找函数结尾：签出的换行可能是 CRLF
@@ -361,7 +356,6 @@ fn every_request_says_whether_it_depends_on_the_window() {
     let classified: Vec<&str> = WINDOW
         .iter()
         .chain(NOT_WINDOW.iter().flat_map(|(_, requests)| *requests))
-        .chain(NOT_YET)
         .copied()
         .collect();
     let unique: BTreeSet<&str> = classified.iter().copied().collect();

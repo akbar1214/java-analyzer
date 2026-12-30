@@ -27,7 +27,7 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use base_db::{workspace, Db, FileId, SourceFile};
+use base_db::{workspace, Db, FileId, SourceFile, WindowGroup};
 use hir::{
     class_data, expr_constant, field_constant, is_subtype, lookup_class, BodyId, ClassId,
     Definition, MethodId, Semantics, Ty, TypeNs,
@@ -467,11 +467,14 @@ fn file_aspects(db: &dyn Db, file: SourceFile) -> Arc<Vec<Advice>> {
 
 /// 工作区里所有切面的 advice。
 #[salsa::tracked(returns(clone))]
-fn workspace_advices(db: &dyn Db) -> Arc<Vec<Advice>> {
+fn workspace_advices(db: &dyn Db, _ws: base_db::Workspace, group: WindowGroup) -> Arc<Vec<Advice>> {
     let files = workspace(db).files(db);
     let mut res = Vec::new();
     for (_, file) in files.workspace_files() {
         db.unwind_if_revision_cancelled();
+        if !group.has_file(db, file) {
+            continue;
+        }
         res.extend(file_aspects(db, file).iter().cloned());
     }
     Arc::new(res)
@@ -517,11 +520,18 @@ fn file_pointcuts(db: &dyn Db, file: SourceFile) -> Arc<Vec<(String, SmolStr, Po
 
 /// 工作区里全部 `@Pointcut` 定义。
 #[salsa::tracked(returns(clone))]
-fn workspace_pointcuts(db: &dyn Db) -> Arc<Vec<(String, SmolStr, Pointcut)>> {
+fn workspace_pointcuts(
+    db: &dyn Db,
+    _ws: base_db::Workspace,
+    group: WindowGroup,
+) -> Arc<Vec<(String, SmolStr, Pointcut)>> {
     let files = workspace(db).files(db);
     let mut res = Vec::new();
     for (_, file) in files.workspace_files() {
         db.unwind_if_revision_cancelled();
+        if !group.has_file(db, file) {
+            continue;
+        }
         res.extend(file_pointcuts(db, file).iter().cloned());
     }
     Arc::new(res)
@@ -529,14 +539,21 @@ fn workspace_pointcuts(db: &dyn Db) -> Arc<Vec<(String, SmolStr, Pointcut)>> {
 
 /// 展开具名引用之后的 advice；无法解析的整条丢弃。
 #[salsa::tracked(returns(clone))]
-fn workspace_resolved_advices(db: &dyn Db) -> Arc<Vec<(Advice, Pointcut)>> {
-    let advices = workspace_advices(db);
+fn workspace_resolved_advices(
+    db: &dyn Db,
+    _ws: base_db::Workspace,
+    group: WindowGroup,
+) -> Arc<Vec<(Advice, Pointcut)>> {
+    let advices = workspace_advices(db, workspace(db), group);
     if advices.is_empty() {
         return Arc::new(Vec::new());
     }
-    let definitions = workspace_pointcuts(db);
+    let definitions = workspace_pointcuts(db, workspace(db), group);
     // 不是 Bean 的切面（漏了 `@Component`、抽象切面）Spring 不会用
-    let beans: rustc_hash::FxHashSet<ClassId> = bean_classes(db).iter().copied().collect();
+    let beans: rustc_hash::FxHashSet<ClassId> = bean_classes(db, workspace(db), group)
+        .iter()
+        .copied()
+        .collect();
     let mut pointcuts: HashMap<&str, Pointcuts> = HashMap::new();
     let mut res = Vec::new();
     for advice in advices
@@ -678,12 +695,22 @@ fn file_join_points(db: &dyn Db, file: SourceFile) -> Arc<Vec<JoinPoint>> {
 
 /// 工作区里 Spring 会代理的方法连接点：所在的类是 Bean。
 #[salsa::tracked(returns(clone))]
-fn workspace_join_points(db: &dyn Db) -> Arc<Vec<JoinPoint>> {
+fn workspace_join_points(
+    db: &dyn Db,
+    _ws: base_db::Workspace,
+    group: WindowGroup,
+) -> Arc<Vec<JoinPoint>> {
     let files = workspace(db).files(db);
-    let beans: rustc_hash::FxHashSet<ClassId> = bean_classes(db).iter().copied().collect();
+    let beans: rustc_hash::FxHashSet<ClassId> = bean_classes(db, workspace(db), group)
+        .iter()
+        .copied()
+        .collect();
     let mut res = Vec::new();
     for (_, file) in files.workspace_files() {
         db.unwind_if_revision_cancelled();
+        if !group.has_file(db, file) {
+            continue;
+        }
         res.extend(
             file_join_points(db, file)
                 .iter()
@@ -806,7 +833,8 @@ fn advised_target_count(db: &dyn Db, pointcut: &Pointcut, points: &[JoinPoint]) 
 #[salsa::tracked(returns(clone))]
 pub(crate) fn aop_markers(db: &dyn Db, file: SourceFile) -> Arc<Vec<AopMarker>> {
     let file_id = file.file_id(db);
-    let advices = workspace_resolved_advices(db);
+    let group = hir::window_group(db, file);
+    let advices = workspace_resolved_advices(db, workspace(db), group);
     if advices.is_empty() {
         return Arc::new(Vec::new());
     }
@@ -818,7 +846,10 @@ pub(crate) fn aop_markers(db: &dyn Db, file: SourceFile) -> Arc<Vec<AopMarker>> 
             .iter()
             .map(|(advice, _)| (advice.aspect_simple.as_str(), advice.aspect_name.as_str())),
     );
-    let beans: rustc_hash::FxHashSet<ClassId> = bean_classes(db).iter().copied().collect();
+    let beans: rustc_hash::FxHashSet<ClassId> = bean_classes(db, workspace(db), group)
+        .iter()
+        .copied()
+        .collect();
     for point in file_join_points(db, file)
         .iter()
         .filter(|point| beans.contains(&point.class))
@@ -867,7 +898,7 @@ pub(crate) fn aop_markers(db: &dyn Db, file: SourceFile) -> Arc<Vec<AopMarker>> 
         .filter(|(advice, _)| advice.file_id == file_id)
         .collect();
     if !local.is_empty() {
-        let points = workspace_join_points(db);
+        let points = workspace_join_points(db, workspace(db), group);
         for (advice, pointcut) in local {
             // 目标可能多到几万个：不构造标签，只数不同的方法
             let target_count = advised_target_count(db, pointcut, &points);
@@ -900,7 +931,8 @@ pub(crate) fn spring_aop_advised(
 ) -> Arc<Vec<AopMarkerTarget>> {
     let file_id = file.file_id(db);
     let offset = TextSize::from(offset);
-    let advices = workspace_resolved_advices(db);
+    let group = hir::window_group(db, file);
+    let advices = workspace_resolved_advices(db, workspace(db), group);
     let local: Vec<&(Advice, Pointcut)> = advices
         .iter()
         .filter(|(advice, _)| advice.file_id == file_id && advice.range.contains(offset))
@@ -908,7 +940,7 @@ pub(crate) fn spring_aop_advised(
     if local.is_empty() {
         return Arc::new(Vec::new());
     }
-    let points = workspace_join_points(db);
+    let points = workspace_join_points(db, workspace(db), group);
     let type_names = ambiguous_names(
         points
             .iter()

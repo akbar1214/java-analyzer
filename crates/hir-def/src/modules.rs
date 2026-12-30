@@ -4,11 +4,11 @@
 
 use std::sync::Arc;
 
-use base_db::{workspace, Db, SourceFile};
+use base_db::{workspace, Db, Place, SourceFile, WindowGroup};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
 
-use crate::{ClassId, Platform};
+use crate::{place_of, window_group, ClassId, Platform};
 
 /// 一个模块。包名是斜杠形式。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,40 +80,68 @@ impl ModuleGraph {
     }
 }
 
-/// 只查源码声明。普通类路径工程不需要为可见性检查读取每个 jar 的模块描述。
-pub fn has_source_modules(db: &dyn Db) -> bool {
-    has_source_modules_tracked(db, workspace(db))
+/// 文件 `from` 看得到的源码里有没有模块声明。只查源码声明：普通类路径工程不需要为可见性检查
+/// 读取每个 jar 的模块描述。
+pub fn has_source_modules(db: &dyn Db, from: SourceFile) -> bool {
+    !source_modules(db, workspace(db)).is_empty()
+        && sees_source_modules(db, workspace(db), place_of(db, from))
 }
 
 #[salsa::tracked(returns(clone))]
-fn has_source_modules_tracked(db: &dyn Db, _ws: base_db::Workspace) -> bool {
+fn sees_source_modules(db: &dyn Db, _ws: base_db::Workspace, place: Place) -> bool {
+    let group = WindowGroup::of(db, &place);
+    let mut files = source_modules(db, workspace(db)).iter();
+    files.any(|file| group.has_file(db, *file))
+}
+
+/// 工作区里声明了模块的文件。
+#[salsa::tracked(returns(ref))]
+fn source_modules(db: &dyn Db, _ws: base_db::Workspace) -> Vec<SourceFile> {
     base_db::rely_on_edited_sources(db);
-    crate::index::workspace_class_names(db).iter().any(|chunk| {
-        chunk
-            .files
-            .iter()
-            .any(|(_, _, names)| names.module.is_some())
-    })
+    let chunks = crate::index::workspace_class_names(db);
+    let files = chunks.iter().flat_map(|chunk| chunk.files.iter());
+    files
+        .filter(|(_, _, names)| names.module.is_some())
+        .map(|(file, ..)| *file)
+        .collect()
 }
 
-/// 工作区里有没有 `module-info.java`。只看文件名：空的、没写完的也算（[`has_source_modules`] 不算）。
-pub fn has_module_info_file(db: &dyn Db) -> bool {
-    has_module_info_file_tracked(db, workspace(db))
+/// 文件 `from` 看得到的源码里有没有 `module-info.java`。只看文件名：空的、没写完的也算
+/// （[`has_source_modules`] 不算）。
+pub fn has_module_info_file(db: &dyn Db, from: SourceFile) -> bool {
+    let files = module_info_files(db, workspace(db));
+    !files.is_empty() && {
+        let group = window_group(db, from);
+        files.iter().any(|file| group.has_file(db, *file))
+    }
 }
 
-#[salsa::tracked(returns(clone))]
-fn has_module_info_file_tracked(db: &dyn Db, ws: base_db::Workspace) -> bool {
+#[salsa::tracked(returns(ref))]
+fn module_info_files(db: &dyn Db, ws: base_db::Workspace) -> Vec<SourceFile> {
     crate::index::sorted_workspace_files(db, ws)
         .iter()
-        .any(|(file, _)| file.name(db) == "module-info")
+        .map(|(file, _)| *file)
+        .filter(|file| file.name(db) == "module-info")
+        .collect()
 }
 
-pub fn module_graph(db: &dyn Db, platform: Platform) -> Arc<ModuleGraph> {
-    module_graph_tracked(db, workspace(db), platform.index())
+/// 文件 `from` 看得到的模块。
+pub fn module_graph(db: &dyn Db, from: SourceFile) -> Arc<ModuleGraph> {
+    module_graph_at(db, Platform::of_file(db, from).index(), place_of(db, from))
 }
 
 #[salsa::tracked(returns(clone))]
-fn module_graph_tracked(db: &dyn Db, _ws: base_db::Workspace, platform: u32) -> Arc<ModuleGraph> {
+fn module_graph_at(db: &dyn Db, platform: u32, place: Place) -> Arc<ModuleGraph> {
+    module_graph_tracked(db, platform, WindowGroup::of(db, &place))
+}
+
+/// 平台 `platform` 的全部模块，不分窗口。
+pub fn platform_module_graph(db: &dyn Db, platform: Platform) -> Arc<ModuleGraph> {
+    module_graph_tracked(db, platform.index(), WindowGroup::ALL)
+}
+
+#[salsa::tracked(returns(clone))]
+fn module_graph_tracked(db: &dyn Db, platform: u32, group: WindowGroup) -> Arc<ModuleGraph> {
     base_db::rely_on_edited_sources(db);
     let mut graph = ModuleGraph::default();
     // 工作区里的模块声明优先
@@ -123,7 +151,9 @@ fn module_graph_tracked(db: &dyn Db, _ws: base_db::Workspace, platform: u32) -> 
         let Some(module) = &names.module else {
             continue;
         };
-        if Platform::of_kind(db, file, *kind).index() != platform {
+        if Platform::of_kind(db, file, *kind).index() != platform
+            || !group.has_kind(db, file, *kind)
+        {
             continue;
         }
         graph
@@ -139,8 +169,12 @@ fn module_graph_tracked(db: &dyn Db, _ws: base_db::Workspace, platform: u32) -> 
                 automatic: false,
             });
     }
-    let class_path = workspace(db).class_paths(db).view(platform);
-    for module in class_path.modules() {
+    let class_paths = workspace(db).class_paths(db);
+    let class_path = class_paths.view(platform);
+    for (module, container) in class_path.modules() {
+        if !group.has_container(db, class_paths.global(platform, container)) {
+            continue;
+        }
         let name = SmolStr::new(&module.name);
         graph
             .modules
@@ -173,7 +207,9 @@ fn module_graph_tracked(db: &dyn Db, _ws: base_db::Workspace, platform: u32) -> 
                     })
                     .collect(),
                 source: None,
-                container: class_path.module_path(&module.name).map(Into::into),
+                container: class_path
+                    .container_path_at(container as usize)
+                    .map(Into::into),
                 automatic: module.automatic,
             });
     }
@@ -194,7 +230,7 @@ pub fn module_import_candidates(db: &dyn Db, file: SourceFile, name: &str) -> Ve
     if scope.module_imports().is_empty() {
         return Vec::new();
     }
-    let graph = module_graph(db, Platform::of_file(db, file));
+    let graph = module_graph(db, file);
     let mut res: Vec<ClassId> = Vec::new();
     for module in scope.module_imports() {
         let Some(packages) = graph.imported_packages(module) else {

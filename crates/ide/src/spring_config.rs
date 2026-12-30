@@ -8,7 +8,7 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use base_db::{workspace, Db, FileId, FileKind, ModuleId, ResourceFile, SourceFile};
+use base_db::{workspace, Db, FileId, FileKind, ModuleId, ResourceFile, SourceFile, WindowGroup};
 use hir::{Definition, Semantics};
 use ide_db::spring::{self, PropertyUse};
 use ide_db::spring_metadata::{GroupMeta, KeyMatch, MetadataSet, PropertyDecl, PropertyMeta};
@@ -127,7 +127,8 @@ pub fn associations(db: &dyn Db, file_id: FileId) -> SpringConfigAssociations {
 fn config_file_associations(db: &dyn Db, resource: &ResourceFile) -> SpringConfigAssociations {
     let mut properties = Vec::new();
     spring::parse_resource(resource, &mut properties);
-    let uses = workspace_property_uses(db);
+    let group = WindowGroup::of_resource(db, resource);
+    let uses = workspace_property_uses(db, workspace(db), group);
     let mut by_key: HashMap<String, Vec<&ConfigUseSite>> = HashMap::new();
     for site in uses.iter() {
         by_key
@@ -135,7 +136,7 @@ fn config_file_associations(db: &dyn Db, resource: &ResourceFile) -> SpringConfi
             .or_default()
             .push(site);
     }
-    let set = MetadataSet::load(db, hir::Platform::of_resource(db, resource));
+    let set = MetadataSet::load(db, hir::Platform::of_resource(db, resource), group);
     // 和配置键的引用一样，按模块缓存导航范围，包括依赖当前模块的应用提供的配置。
     let mut sees_resource: HashMap<Option<ModuleId>, bool> = HashMap::new();
     let mut keys = Vec::with_capacity(properties.len());
@@ -148,7 +149,7 @@ fn config_file_associations(db: &dyn Db, resource: &ResourceFile) -> SpringConfi
             .filter(|site| {
                 let module = workspace_module(db, site.file_id);
                 *sees_resource.entry(module).or_insert_with(|| {
-                    spring::navigation_resources(db, module)
+                    spring::navigation_resources(db, module, group)
                         .iter()
                         .any(|candidate| candidate.file_id == resource.file_id)
                 })
@@ -181,12 +182,13 @@ fn java_file_associations(db: &dyn Db, file: SourceFile) -> SpringConfigAssociat
         base_db::file_entry(db, file_id).map(|entry| entry.kind),
         Some(FileKind::Workspace { .. })
     );
-    let set = MetadataSet::load(db, hir::Platform::of_file(db, file));
+    let group = hir::window_group(db, file);
+    let set = MetadataSet::load(db, hir::Platform::of_file(db, file), group);
     let mut uses = Vec::new();
     for site in file_property_uses(db, file).iter() {
         let (metadata, declarations) = resolve(db, &set, &site.key);
         let mut definitions: Vec<ConfigDefinition> =
-            spring::matching_properties(db, module, &site.key)
+            spring::matching_properties(db, module, group, &site.key)
                 .into_iter()
                 .map(|property| ConfigDefinition {
                     file_id: property.file_id,
@@ -403,13 +405,20 @@ fn file_property_uses(db: &dyn Db, file: SourceFile) -> Arc<Vec<ConfigUseSite>> 
     Arc::new(out)
 }
 
-/// 工作区 Java 源码里引用配置键的全部位置。
+/// `group` 的 Java 源码里引用配置键的全部位置。
 #[salsa::tracked(returns(clone))]
-pub(crate) fn workspace_property_uses(db: &dyn Db) -> Arc<Vec<ConfigUseSite>> {
+pub(crate) fn workspace_property_uses(
+    db: &dyn Db,
+    _ws: base_db::Workspace,
+    group: WindowGroup,
+) -> Arc<Vec<ConfigUseSite>> {
     let files = workspace(db).files(db);
     let mut out = Vec::new();
     for (_, file) in files.workspace_files() {
         db.unwind_if_revision_cancelled();
+        if !group.has_file(db, file) {
+            continue;
+        }
         out.extend(file_property_uses(db, file).iter().cloned());
     }
     Arc::new(out)
