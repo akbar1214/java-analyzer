@@ -11,7 +11,7 @@
 
 use std::sync::Arc;
 
-use base_db::{workspace, Db};
+use base_db::{workspace, Db, WindowGroup};
 use hir::{ClassId, ClassKind, FieldId, MethodId, Modifiers, Ty};
 use rustc_hash::FxHashMap;
 use syntax::{
@@ -402,14 +402,19 @@ pub fn library_metadata(
     db: &dyn Db,
     ws: base_db::Workspace,
     platform: hir::Platform,
+    group: WindowGroup,
 ) -> Arc<ConfigMetadata> {
-    let class_path = ws.class_paths(db).view(platform.index());
+    let class_paths = ws.class_paths(db);
+    let class_path = class_paths.view(platform.index());
     let mut out = ConfigMetadata::default();
     let mut hints = Vec::new();
-    for (_, bytes) in class_path.read_resources_many(&[
+    for (container, bytes) in class_path.read_resources_many(&[
         &format!("META-INF/{METADATA_FILE}"),
         &format!("META-INF/{ADDITIONAL_METADATA_FILE}"),
     ]) {
+        if !group.has_container(db, class_paths.global(platform.index(), container)) {
+            continue;
+        }
         parse_metadata_json(&String::from_utf8_lossy(&bytes), &mut out, &mut hints);
     }
     apply_hints(&mut out, &hints);
@@ -422,11 +427,13 @@ pub fn resource_metadata(
     db: &dyn Db,
     ws: base_db::Workspace,
     platform: hir::Platform,
+    group: WindowGroup,
 ) -> Arc<ConfigMetadata> {
     let resources = ws.resources(db);
     let mut files: Vec<_> = resources
         .iter()
-        .filter(|r| is_metadata_name(&r.name) && hir::Platform::of_resource(db, r) == platform)
+        .filter(|r| is_metadata_name(&r.name) && group.has_resource(db, r))
+        .filter(|r| hir::Platform::of_resource(db, r) == platform)
         .collect();
     files.sort_by_key(|r| (r.name != METADATA_FILE, r.file_id));
     let mut out = ConfigMetadata::default();
@@ -501,10 +508,11 @@ pub fn source_metadata(
     db: &dyn Db,
     ws: base_db::Workspace,
     platform: hir::Platform,
+    group: WindowGroup,
 ) -> Arc<ConfigMetadata> {
     let mut out = ConfigMetadata::default();
     for (_, file) in ws.files(db).workspace_files() {
-        if hir::Platform::of_file(db, file) != platform {
+        if hir::Platform::of_file(db, file) != platform || !group.has_file(db, file) {
             continue;
         }
         let tree = hir::item_tree(db, file);
@@ -929,20 +937,20 @@ pub enum KeyMatch<'a> {
     },
 }
 
-/// 一个平台的全部来源合在一起：源码 > 工作区的元数据文件 > 依赖 jar。
+/// 一个平台上窗口组 `group` 的全部来源合在一起：源码 > 工作区的元数据文件 > 依赖 jar。
 #[derive(Debug, Clone)]
 pub struct MetadataSet {
     layers: [Arc<ConfigMetadata>; 3],
 }
 
 impl MetadataSet {
-    pub fn load(db: &dyn Db, platform: hir::Platform) -> MetadataSet {
+    pub fn load(db: &dyn Db, platform: hir::Platform, group: WindowGroup) -> MetadataSet {
         let ws = workspace(db);
         MetadataSet {
             layers: [
-                source_metadata(db, ws, platform),
-                resource_metadata(db, ws, platform),
-                library_metadata(db, ws, platform),
+                source_metadata(db, ws, platform, group),
+                resource_metadata(db, ws, platform, group),
+                library_metadata(db, ws, platform, group),
             ],
         }
     }

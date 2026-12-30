@@ -35,10 +35,10 @@ pub(crate) struct ModuleAccess {
 /// 文件所在命名模块的可见性信息，同一个模块的文件共用 `module-info.java` 的那一份。
 #[salsa::tracked(returns(clone))]
 pub(crate) fn module_access(db: &dyn Db, file: SourceFile) -> Option<Arc<ModuleAccess>> {
-    if !hir::has_source_modules(db) {
+    if !hir::has_source_modules(db, file) {
         return None;
     }
-    let graph = hir::module_graph(db, hir::Platform::of_file(db, file));
+    let graph = hir::module_graph(db, file);
     let project_module = main_module_of(db, file)?;
     let info = named_module(db, &graph, project_module)?;
     let source = info.source?;
@@ -82,15 +82,13 @@ pub(crate) fn in_unnamed_module(db: &dyn Db, file: SourceFile) -> bool {
             module: Some(module),
             root: SourceRootKind::Main,
         } => {
-            hir::has_source_modules(db)
-                && hir::module_graph(db, hir::Platform::of_file(db, file))
-                    .iter()
-                    .any(|info| {
-                        info.source
-                            .is_some_and(|source| main_module_of(db, source) == Some(module))
-                    })
+            hir::has_source_modules(db, file)
+                && hir::module_graph(db, file).iter().any(|info| {
+                    info.source
+                        .is_some_and(|source| main_module_of(db, source) == Some(module))
+                })
         }
-        FileKind::Workspace { module: None, .. } => hir::has_source_modules(db),
+        FileKind::Workspace { module: None, .. } => hir::has_source_modules(db, file),
         _ => return false,
     };
     !has_module_info

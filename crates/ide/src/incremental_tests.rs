@@ -784,33 +784,25 @@ fn replacing_libraries_keeps_the_source_symbols() {
     assert_eq!(symbols(&fx.db).count("file_symbols"), 0);
 }
 
-/// 大工程（文件数超过 [`crate::MEDIUM_DURABILITY_FILES`]）里源码导入时是中等耐久度，文件第一次被
-/// 编辑时才降为低耐久度，由它派生的缓存那时要重算（见 [`AnalysisHost::apply_change`]）。
-/// 宿主用 [`Change::opened`] 报告刚打开的文件，耐久度在打开时就降下来：那次重算由打开后的
-/// 第一个请求承担，用户的第一次按键和之后的按键一样快。
-#[test]
-fn opening_a_file_takes_the_first_edit_cost() {
-    let mut text = String::from(MAIN);
+const MAIN_SOURCE: FileKind = FileKind::Workspace {
+    module: None,
+    root: SourceRootKind::Main,
+};
+
+/// fixture 的文件从 FileId(0) 起依次编号，后面补上空类，使文件数超过
+/// [`crate::MEDIUM_DURABILITY_FILES`]：源码以中等耐久度导入。
+fn large_workspace(fixture: &str) -> AnalysisHost {
+    let mut text = String::from(fixture);
     for i in 0..crate::MEDIUM_DURABILITY_FILES {
         text.push_str(&format!("//- /p/filler/F{i}.java\nclass F{i} {{}}\n"));
     }
-    let kind = FileKind::Workspace {
-        module: None,
-        root: SourceRootKind::Main,
-    };
-    let files: Vec<(FileId, Option<FileChange>)> = split_fixture(&text)
+    let files = split_fixture(&text)
         .into_iter()
         .chain(split_fixture(MINICORE))
         .enumerate()
         .map(|(i, (path, content))| {
-            (
-                FileId(i as u32),
-                Some(FileChange::at_path(
-                    &path,
-                    Arc::from(content.as_str()),
-                    kind,
-                )),
-            )
+            let change = FileChange::at_path(&path, Arc::from(content.as_str()), MAIN_SOURCE);
+            (FileId(i as u32), Some(change))
         })
         .collect();
     let mut host = AnalysisHost::new();
@@ -818,6 +810,17 @@ fn opening_a_file_takes_the_first_edit_cost() {
         files,
         ..Change::default()
     });
+    host
+}
+
+/// 大工程（文件数超过 [`crate::MEDIUM_DURABILITY_FILES`]）里源码导入时是中等耐久度，文件第一次被
+/// 编辑时才降为低耐久度，由它派生的缓存那时要重算（见 [`AnalysisHost::apply_change`]）。
+/// 宿主用 [`Change::opened`] 报告刚打开的文件，耐久度在打开时就降下来：那次重算由打开后的
+/// 第一个请求承担，用户的第一次按键和之后的按键一样快。重算只到这个文件所在的那一组为止：
+/// 类名没变，全局类索引不重建。
+#[test]
+fn opening_a_file_takes_the_first_edit_cost() {
+    let mut host = large_workspace(MAIN);
     let (main, other) = (FileId(0), FileId(1));
     let config = DiagnosticsConfig::default();
     for file in [main, other] {
@@ -826,17 +829,24 @@ fn opening_a_file_takes_the_first_edit_cost() {
             .unwrap();
     }
 
-    // 打开：文本不变。耐久度下降引起的重算在这里做掉（类索引重建）
+    // 打开：文本不变。耐久度下降引起的重算在这里做掉
     host.apply_change(Change {
         opened: vec![main],
         ..Change::default()
     });
-    let (_, executed, _) = host
+    let (_, executed, validated) = host
         .analysis(crate::WindowScope::All)
         .record_query_events(|a| a.diagnostics(main, &config));
-    assert!(
-        executed.count("source_class_index_tracked") > 0,
+    assert_eq!(executed.count("class_names_chunk"), 1, "{executed:?}");
+    assert_eq!(
+        executed.count("source_class_index_tracked"),
+        0,
         "{executed:?}"
+    );
+    assert_eq!(
+        validated.count("source_class_index_tracked"),
+        1,
+        "{validated:?}"
     );
     // 内容没变，别的文件的方法体不跟着重新推断
     let (_, executed, _) = host
@@ -844,7 +854,7 @@ fn opening_a_file_takes_the_first_edit_cost() {
         .record_query_events(|a| a.diagnostics(other, &config));
     assert_eq!(executed.count("infer_tracked"), 0, "{executed:?}");
 
-    // 第一次按键：和在编辑过的文件上一样，只重新推断被编辑的那个体，类索引不重建
+    // 第一次按键：和在编辑过的文件上一样，只重新推断被编辑的那个体，类名和类索引都不重算
     let edited: Arc<str> = Arc::from(
         host.analysis(crate::WindowScope::All)
             .file_text(main)
@@ -856,7 +866,7 @@ fn opening_a_file_takes_the_first_edit_cost() {
     host.apply_change(Change {
         files: vec![(
             main,
-            Some(FileChange::at_path("/p/Main.java", edited, kind)),
+            Some(FileChange::at_path("/p/Main.java", edited, MAIN_SOURCE)),
         )],
         ..Change::default()
     });
@@ -864,6 +874,7 @@ fn opening_a_file_takes_the_first_edit_cost() {
         .analysis(crate::WindowScope::All)
         .record_query_events(|a| a.diagnostics(main, &config));
     assert_eq!(executed.count("infer_tracked"), 1, "{executed:?}");
+    assert_eq!(executed.count("class_names_chunk"), 0, "{executed:?}");
     assert_eq!(
         executed.count("source_class_index_tracked"),
         0,
@@ -880,6 +891,64 @@ fn opening_a_file_takes_the_first_edit_cost() {
         .record_query_events(|a| a.diagnostics(main, &config));
     assert_eq!(executed.0.values().sum::<usize>(), 0, "{executed:?}");
     assert_eq!(validated.0.values().sum::<usize>(), 0, "{validated:?}");
+}
+
+/// 大工程里类名真的变了，类索引就跟着变：改名、不保存就关闭（文本回到磁盘上的内容）、
+/// 换包、没打开过的文件在磁盘上被改、新增、删除。
+#[test]
+fn class_index_follows_the_sources_of_a_large_workspace() {
+    let mut host = large_workspace("//- /p/A.java\npackage p;\nclass A {}\n");
+    // F999 和 A 不在同一组，从没打开过
+    let (a, unopened, added) = (FileId(0), FileId(1000), FileId(1_000_000));
+    let classes = |host: &AnalysisHost| {
+        let platform = hir::Platform::of_workspace(&host.db);
+        ["F999", "OnDisk", "p/A", "p/Added", "p/Renamed", "q/A"]
+            .into_iter()
+            .filter(|name| hir::lookup_class(&host.db, platform, name).is_some())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(classes(&host), ["F999", "p/A"]);
+    host.apply_change(Change {
+        opened: vec![a],
+        ..Change::default()
+    });
+    assert_eq!(classes(&host), ["F999", "p/A"]);
+
+    let steps: [(FileId, &str, &str, &[&str]); 5] = [
+        (
+            a,
+            "/p/A.java",
+            "package p; class Renamed {}",
+            &["F999", "p/Renamed"],
+        ),
+        (a, "/p/A.java", "package p;\nclass A {}\n", &["F999", "p/A"]),
+        (a, "/q/A.java", "package q; class A {}", &["F999", "q/A"]),
+        (
+            unopened,
+            "/p/filler/F999.java",
+            "class OnDisk {}",
+            &["OnDisk", "q/A"],
+        ),
+        (
+            added,
+            "/p/Added.java",
+            "package p; class Added {}",
+            &["OnDisk", "p/Added", "q/A"],
+        ),
+    ];
+    for (file, path, text, expected) in steps {
+        let change = FileChange::at_path(path, Arc::from(text), MAIN_SOURCE);
+        host.apply_change(Change {
+            files: vec![(file, Some(change))],
+            ..Change::default()
+        });
+        assert_eq!(classes(&host), expected);
+    }
+    host.apply_change(Change {
+        files: vec![(a, None)],
+        ..Change::default()
+    });
+    assert_eq!(classes(&host), ["OnDisk", "p/Added"]);
 }
 
 /// AOP 标记按文件缓存：两次编辑之间的重复请求不再重新匹配工作区。
@@ -1946,4 +2015,407 @@ fn new_class_does_not_reparse_bean_files() {
     replace(&mut fx.db, plain, "class Fresh {}", "class T0 {}");
     let moved = crate::beans::bean_markers(&fx.db, first);
     assert_eq!(moved.len(), before.len());
+}
+
+/// Spring beans in every shape the summaries read, then `fillers` classes without any.
+fn bean_sources(fillers: usize) -> Vec<(String, String)> {
+    let beans = [
+        ("Repo", "@Service class Repo {}"),
+        ("Clock", "class Clock {}"),
+        ("Domain", "@Service @interface Domain {}"),
+        ("Order", "class Order { @Domain static class Line {} }"),
+        (
+            "Config",
+            "@Configuration class Config { @Bean Clock clock() { class Local { @Bean Repo no() { return null; } } return null; } }",
+        ),
+        (
+            "Use",
+            "@Service class Use { @Autowired Repo repo; @Autowired Clock clock; Use(Order.Line line) {} }",
+        ),
+    ];
+    let mut files: Vec<_> = beans
+        .map(|(name, body)| (format!("/p/{name}.java"), bean_source(body)))
+        .into();
+    files.extend((0..fillers).map(|i| {
+        let body = format!("class Filler{i} {{ int value() {{ return 1; }} }}");
+        (format!("/p/Filler{i}.java"), bean_source(&body))
+    }));
+    files
+}
+
+fn bean_source(body: &str) -> String {
+    format!("package p; import org.springframework.stereotype.*; {body}")
+}
+
+fn bean_files(sources: &[(String, String)]) -> Vec<(FileId, Option<FileChange>)> {
+    let files = sources.iter().enumerate();
+    files
+        .map(|(i, (path, text))| (FileId(i as u32), bean_file(path, text)))
+        .collect()
+}
+
+fn bean_file(path: &str, text: &str) -> Option<FileChange> {
+    let kind = FileKind::Workspace {
+        module: None,
+        root: SourceRootKind::Main,
+    };
+    Some(FileChange::at_path(path, Arc::from(text), kind))
+}
+
+fn bean_host(files: Vec<(FileId, Option<FileChange>)>) -> AnalysisHost {
+    let mut host = AnalysisHost::new();
+    host.apply_change(Change {
+        files,
+        ..Change::default()
+    });
+    host
+}
+
+/// The bean markers of the files that [`bean_sources`] starts with, and what ran to compute them.
+fn bean_markers(host: &AnalysisHost) -> (Vec<Vec<crate::BeanMarker>>, QueryExecutions) {
+    host.analysis(WindowScope::All).record_executions(|a| {
+        (0..6)
+            .map(|i| a.spring_bean_markers(FileId(i)).unwrap())
+            .collect()
+    })
+}
+
+fn prime(host: &AnalysisHost) -> QueryExecutions {
+    let analysis = host.analysis(WindowScope::All);
+    analysis.record_executions(|a| a.prime_caches().unwrap()).1
+}
+
+/// Warms the first `count` files, as an index does before it is cancelled.
+fn warm_first(host: &AnalysisHost, count: usize, workers: usize) -> QueryExecutions {
+    let analysis = host.analysis(WindowScope::All);
+    let warm = |db: &RootDatabase| {
+        let files = base_db::workspace(db).files(db).workspace_files();
+        record_executions(db, || {
+            super::warm_source_declarations(db, &files[..count], workers)
+        })
+        .1
+    };
+    analysis.with_db(warm).unwrap()
+}
+
+#[test]
+fn index_leaves_no_bean_syntax_to_the_first_request() {
+    let files = || bean_files(&bean_sources(100));
+    let (expected, _) = bean_markers(&bean_host(files()));
+    let counts: Vec<usize> = expected.iter().map(Vec::len).collect();
+    assert_eq!(counts, [1, 0, 0, 1, 1, 3], "{expected:?}");
+
+    for workers in [1, 3] {
+        let host = bean_host(files());
+        let index = warm_first(&host, files().len(), workers);
+        if workers == 1 {
+            // The summaries used the tree of the item tree, and left none behind
+            assert_eq!(index.count("file_bean_syntax"), files().len());
+            assert_eq!(index.count("parse"), 0, "{index:?}");
+        }
+        let (markers, executed) = bean_markers(&host);
+        assert_eq!(markers, expected);
+        for query in ["file_bean_syntax", "file_point_syntax"] {
+            assert_eq!(executed.count(query), 0, "{executed:?}");
+        }
+    }
+}
+
+/// 另一个窗口加入，看得到的注解没有变：不重新解析 Bean 的语法。
+#[test]
+fn a_window_that_joins_keeps_the_bean_syntax() {
+    let mut host = bean_host(bean_files(&bean_sources(20)));
+    let (expected, _) = bean_markers(&host);
+    let window = |window: u64, module: u32, root: &str| {
+        let project = base_db::WindowProject {
+            modules: [base_db::ModuleId(module)].into_iter().collect(),
+            ..Default::default()
+        };
+        let files = base_db::WindowFiles {
+            roots: vec![root.into()],
+            ..Default::default()
+        };
+        (window, Arc::new(project), files)
+    };
+    host.set_windows(vec![window(1, 0, ""), window(2, 90, "/elsewhere")]);
+    let groups = base_db::workspace(&host.db).window_groups(&host.db);
+    assert_ne!(*groups, base_db::WindowGroups::default());
+    let (markers, executed) = bean_markers(&host);
+    assert_eq!(markers, expected);
+    for query in ["file_bean_syntax", "file_point_syntax"] {
+        assert_eq!(executed.count(query), 0, "{executed:?}");
+    }
+}
+
+#[test]
+fn index_does_not_look_for_beans_without_spring() {
+    let mut sources = bean_sources(3);
+    for (_, text) in &mut sources {
+        *text = text.replace("import org.springframework.stereotype.*;", "");
+    }
+    let executed = prime(&bean_host(bean_files(&sources)));
+    assert_eq!(executed.count("item_tree_and_map"), sources.len());
+    assert_eq!(executed.count("file_bean_syntax"), 0, "{executed:?}");
+    assert_eq!(executed.count("file_point_syntax"), 0, "{executed:?}");
+}
+
+/// A large workspace is imported with medium durability; opening a file lowers that of its text.
+#[test]
+fn opening_a_file_keeps_the_bean_syntax_of_the_others() {
+    let mut host = bean_host(bean_files(&bean_sources(crate::MEDIUM_DURABILITY_FILES)));
+    prime(&host);
+    host.apply_change(Change {
+        opened: vec![FileId(1)],
+        ..Change::default()
+    });
+    // Repo.java is not the opened file
+    let analysis = host.analysis(WindowScope::All);
+    let (markers, executed) =
+        analysis.record_executions(|a| a.spring_bean_markers(FileId(0)).unwrap());
+    assert_eq!(markers.len(), 1);
+    assert!(executed.count("file_bean_syntax") <= 1, "{executed:?}");
+    assert!(executed.count("file_point_syntax") <= 1, "{executed:?}");
+}
+
+/// The import runs again when Maven has fetched the libraries: another class path, and the sources
+/// as they are on disk by then.
+#[test]
+fn reimport_updates_the_bean_syntax_of_changed_files_only() {
+    let mut files = bean_files(&bean_sources(3));
+    let mut host = bean_host(files.clone());
+    prime(&host);
+    files[5].1 = bean_file(
+        "/p/Use.java",
+        &bean_source("@Service class Use { @Autowired Repo repo; }"),
+    );
+    let class_paths = base_db::ClassPaths::single(classfile::ClassPath::default());
+    host.apply_change(Change {
+        files: files.clone(),
+        class_paths: Some(Arc::new(class_paths)),
+        ..Change::default()
+    });
+    let executed = prime(&host);
+    assert_eq!(executed.count("file_bean_syntax"), 1, "{executed:?}");
+    assert_eq!(executed.count("file_point_syntax"), 1, "{executed:?}");
+    assert_eq!(bean_markers(&host).0, bean_markers(&bean_host(files)).0);
+}
+
+/// Whatever changes after the index, the markers are those of a fresh import.
+#[test]
+fn bean_markers_after_the_index_follow_changes() {
+    /// The files to replace by a class of that name and source, or to delete
+    type Step = &'static [(u32, Option<(&'static str, &'static str)>)];
+    let steps: [Step; 7] = [
+        // Edits of an injection point and of a bean
+        &[(
+            5,
+            Some((
+                "Use",
+                "@Service class Use { @Autowired Repo repo; Use(Order.Line line) {} }",
+            )),
+        )],
+        &[(3, Some(("Order", "class Order { static class Line {} }")))],
+        // A deleted bean, in use by a file that stays as it is; then it is back under another name
+        &[(0, None)],
+        &[(
+            0,
+            Some((
+                "Store",
+                "@Service class Store extends Repo {} class Repo {}",
+            )),
+        )],
+        // An annotation becomes a stereotype, which changes a file that was not edited
+        &[
+            (1, Some(("Clock", "@Mine class Clock {}"))),
+            (
+                5,
+                Some(("Use", "@Service class Use { @Autowired Clock clock; }")),
+            ),
+            (2, Some(("Mine", "@interface Mine {}"))),
+            (4, None),
+        ],
+        &[(2, Some(("Mine", "@Service @interface Mine {}")))],
+        // Another branch
+        &[
+            (0, Some(("Repo", "@Service class Repo {}"))),
+            (1, Some(("Clock", "class Clock {}"))),
+            (2, Some(("Domain", "@Service @interface Domain {}"))),
+            (
+                3,
+                Some(("Order", "class Order { @Domain static class Line {} }")),
+            ),
+            (
+                5,
+                Some((
+                    "Use",
+                    "@Service class Use { @Autowired Repo repo; Use(Order.Line line) {} }",
+                )),
+            ),
+        ],
+    ];
+    let mut files = bean_files(&bean_sources(3));
+    let mut host = bean_host(files.clone());
+    prime(&host);
+    let mut before = bean_markers(&host).0;
+    for step in steps {
+        let mut changed = Vec::new();
+        for &(id, new) in step {
+            let change = new
+                .and_then(|(name, body)| bean_file(&format!("/p/{name}.java"), &bean_source(body)));
+            changed.push((FileId(id), change.clone()));
+            files[id as usize].1 = change;
+        }
+        host.apply_change(Change {
+            files: changed,
+            ..Change::default()
+        });
+        let fresh = files.iter().filter(|(_, file)| file.is_some());
+        let expected = bean_markers(&bean_host(fresh.cloned().collect())).0;
+        assert_ne!(expected, before, "{step:?} changes nothing");
+        assert_eq!(bean_markers(&host).0, expected, "{step:?}");
+        before = expected;
+    }
+}
+
+/// Opening or editing a file cancels the index, which then starts again.
+#[test]
+fn bean_markers_are_right_after_a_cancelled_index() {
+    let mut files = bean_files(&bean_sources(20));
+    // Stops before Config.java and Use.java, or after them
+    for done in [4, 10] {
+        let mut host = bean_host(files.clone());
+        warm_first(&host, done, 1);
+        files[5].1 = bean_file(
+            "/p/Use.java",
+            &bean_source("@Service class Use { @Autowired Repo repo; }"),
+        );
+        host.apply_change(Change {
+            files: vec![files[5].clone()],
+            opened: vec![FileId(0)],
+            ..Change::default()
+        });
+        let executed = prime(&host);
+        let left = files.len() - done + usize::from(done > 5);
+        assert_eq!(executed.count("file_bean_syntax"), left, "{executed:?}");
+        assert_eq!(
+            bean_markers(&host).0,
+            bean_markers(&bean_host(files.clone())).0
+        );
+        files = bean_files(&bean_sources(20));
+    }
+}
+
+#[test]
+fn shared_parse_is_of_one_text_and_ends_with_the_call() {
+    let mut fx = fixture("\n//- /p/A.java\nclass A {}\n//- /p/B.java\nclass B {}\n");
+    let (a, b) = (source(&fx, "/p/A.java"), source(&fx, "/p/B.java"));
+    let same =
+        |x: &syntax::Parse<_>, y: &syntax::Parse<_>| std::ptr::eq(&**x.green(), &**y.green());
+    base_db::sharing_parse(a, || {
+        let first = base_db::parse_uncached(&fx.db, a);
+        assert!(same(&first, &base_db::parse_shared(&fx.db, a)));
+        base_db::sharing_parse(b, || {
+            let inner = base_db::parse_shared(&fx.db, b);
+            assert!(inner.syntax_node().text().to_string().contains("class B"));
+            assert!(same(&inner, &base_db::parse_uncached(&fx.db, b)));
+        });
+        assert!(same(&first, &base_db::parse_shared(&fx.db, a)));
+
+        replace(&mut fx.db, a, "class A", "class C");
+        let edited = base_db::parse_shared(&fx.db, a);
+        assert!(edited.syntax_node().text().to_string().contains("class C"));
+    });
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        base_db::sharing_parse(a, || {
+            base_db::parse_shared(&fx.db, a);
+            panic!("cancelled")
+        })
+    }));
+    assert!(unwound.is_err());
+    let first = base_db::parse_uncached(&fx.db, a);
+    assert!(!same(&first, &base_db::parse_uncached(&fx.db, a)));
+}
+
+/// 查成员绑定的配置键：结果和键的写法、依赖库里有没有同名配置项无关，也不去读依赖库和元数据文件里的配置项。
+#[test]
+fn config_keys_of_a_member_only_read_source_metadata() {
+    const METADATA: &str = r#"{"properties": [{"name": "db.max-pool-size", "type": "java.lang.Integer"}, {"name": "db.min-idle", "type": "java.lang.Integer"}]}"#;
+    struct Jar;
+    impl classfile::ClassContainer for Jar {
+        fn display_name(&self) -> String {
+            "db.jar".into()
+        }
+        fn path(&self) -> &std::path::Path {
+            std::path::Path::new("/nonexistent/db.jar")
+        }
+        fn class_names(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn read_class(&self, _: &str) -> Option<Vec<u8>> {
+            None
+        }
+        fn read_resource(&self, name: &str) -> Option<Vec<u8>> {
+            (name == "META-INF/spring-configuration-metadata.json").then(|| METADATA.into())
+        }
+    }
+
+    let mut fx = fixture(
+        r#"
+//- /p/DbProperties.java
+package p;
+@ConfigurationProperties(prefix = "db")
+class DbProperties {
+    private Integer maxPoolSize;
+    public void setMaxPoolSize(Integer value) { maxPoolSize = value; }
+}
+@interface ConfigurationProperties { String prefix(); }
+"#,
+    );
+    let file = source(&fx, "/p/DbProperties.java");
+    base_db::workspace(&fx.db)
+        .set_class_paths(&mut fx.db)
+        .to(Arc::new(base_db::ClassPaths::single(
+            classfile::ClassPath::build(vec![Arc::new(Jar)]),
+        )));
+    let config = "db.max-pool-size=1\ndb.maxPoolSize=2\ndb.max_pool_size=3\nDB.MAXPOOLSIZE=4\ndb.min-idle=5\n";
+    set_resources(
+        &mut fx.db,
+        &[
+            ("/p", "application.properties", config),
+            ("/p", "spring-configuration-metadata.json", METADATA),
+        ],
+    );
+    let keys = |db: &RootDatabase, member: &str| -> Vec<&str> {
+        let position = crate::FilePosition {
+            file_id: file.file_id(db),
+            offset: syntax::TextSize::from(file.text(db).find(member).unwrap() as u32),
+        };
+        crate::references::config_keys_of(db, WindowScope::All, position)
+            .into_iter()
+            .map(|key| &config[key.range])
+            .collect()
+    };
+    let spellings = [
+        "db.max-pool-size",
+        "db.maxPoolSize",
+        "db.max_pool_size",
+        "DB.MAXPOOLSIZE",
+    ];
+    let (found, executions) = record_executions(&fx.db, || keys(&fx.db, "maxPoolSize"));
+    assert_eq!(found, spellings);
+    assert_eq!(executions.count("library_metadata"), 0, "{executions:?}");
+    assert_eq!(executions.count("resource_metadata"), 0, "{executions:?}");
+    assert_eq!(keys(&fx.db, "setMaxPoolSize"), spellings);
+
+    // 源码里的键改了：结果跟着变
+    replace(&mut fx.db, file, "Integer maxPoolSize", "Integer minIdle");
+    replace(
+        &mut fx.db,
+        file,
+        "setMaxPoolSize(Integer value) { maxPoolSize",
+        "setMinIdle(Integer value) { minIdle",
+    );
+    assert_eq!(keys(&fx.db, "minIdle"), ["db.min-idle"]);
+    replace(&mut fx.db, file, "prefix = \"db\"", "prefix = \"other\"");
+    assert!(keys(&fx.db, "minIdle").is_empty());
 }

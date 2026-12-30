@@ -15,17 +15,23 @@
 //! JDK 模块里的包也不会从类路径上读），依赖 jar 里带的同名类（`xml-apis` 里旧版的
 //! `org.w3c.dom`）遮不住 JDK 的。jar 里放错路径的类 javac 读不到，只有看不到别的时才用。
 
-use std::{path::Path, sync::Arc};
+use std::{
+    hash::BuildHasher,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use base_db::{
-    workspace, Db, DependencyTarget, FileKind, ModuleId, Scope, SourceFile, SourceRootKind,
-    Workspace,
+    workspace, ClassPaths, Db, DependencyTarget, FileKind, ModuleId, Place, Scope, SourceFile,
+    SourceRootKind, WindowGroup, Workspace,
 };
-use rustc_hash::{FxHashMap, FxHashSet};
+use classfile::ClassContainer;
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
 use crate::{
-    class_header, class_in_origin, file_scope, has_copies, lookup_any_class, package_classes,
-    package_exists, source_class_index, ClassId, ClassOrigin, Name, Platform, Visibility,
+    class_header, class_in_origin, class_origin, file_scope, has_copies, lookup_any_class,
+    package_classes, package_exists, source_class_index, ClassId, ClassOrigin, Name, Platform,
+    SourceClassIndex, Visibility,
 };
 
 /// 定长位集，下标是模块号或类路径容器号。
@@ -76,8 +82,8 @@ struct Sight {
     module_ranks: FxHashMap<(u32, bool), u32>,
     /// 依赖库的类路径容器 → 它在依赖列表里的位置
     container_ranks: FxHashMap<u32, u32>,
-    /// [`base_db::ModuleData::replaced_jars`] 的（类路径容器，是不是另一个版本），按依赖列表的顺序
-    replaced: Vec<(u32, bool)>,
+    /// [`base_db::ModuleData::replaced_jars`] 的（类路径容器，是不是另一个版本，版本不明时为 `None`），按依赖列表的顺序
+    replaced: Vec<(u32, Option<bool>)>,
 }
 
 /// 同名类各副本的先后：本模块的测试代码、本模块的主代码、JDK、依赖（按列表顺序）、散落文件、
@@ -116,6 +122,7 @@ fn visibility_index(db: &dyn Db, ws: Workspace) -> Arc<VisibilityIndex> {
     let repackaged = project.modules.iter().flat_map(|m| &m.repackaged_jars);
     let library_jars: FxHashSet<&Path> = (project.libraries.iter().map(|l| l.jar.as_path()))
         .chain(repackaged.map(|(jar, _)| jar.as_path()))
+        .chain(project.modules.iter().filter_map(|m| m.artifact.as_deref()))
         .collect();
     let mut shared = BitSet::with_len(container_count);
     for idx in 0..container_count {
@@ -199,6 +206,7 @@ fn visibility_index(db: &dyn Db, ws: Workspace) -> Arc<VisibilityIndex> {
             if test {
                 sight.tests.insert(idx);
             }
+            let mut bundled: Vec<(usize, u32)> = Vec::new();
             for (pos, dep) in module.dependencies.iter().enumerate() {
                 // 主代码的编译类路径不含 test / runtime scope 的依赖
                 if !test && matches!(dep.scope, Scope::Test | Scope::Runtime) {
@@ -209,6 +217,18 @@ fn visibility_index(db: &dyn Db, ws: Workspace) -> Arc<VisibilityIndex> {
                     DependencyTarget::Module(id) => {
                         sight.main.insert(id.0 as usize);
                         sight.module_ranks.entry((id.0, false)).or_insert(pos);
+                        let artifact = project.artifact_for(module, id);
+                        for container in artifact.into_iter().flat_map(containers_at) {
+                            // Listed as a library elsewhere: it has the classes of the module too
+                            if !class_path.is_repackaged_container(container as u32) {
+                                continue;
+                            }
+                            let pos = REPACKAGED_POSITION + pos;
+                            bundled.push((container, pos));
+                            let libraries = class_path.bundled_libraries(container as u32);
+                            let libraries = libraries.iter().flat_map(|jar| containers_at(jar));
+                            bundled.extend(libraries.map(|c| (c, pos)));
+                        }
                     }
                     DependencyTarget::ModuleTests(id) => {
                         sight.tests.insert(id.0 as usize);
@@ -221,6 +241,11 @@ fn visibility_index(db: &dyn Db, ws: Workspace) -> Arc<VisibilityIndex> {
                         }
                     }
                 }
+            }
+            // After the libraries that the module itself depends on
+            for (container, pos) in bundled {
+                sight.containers.insert(container);
+                sight.container_ranks.entry(container as u32).or_insert(pos);
             }
             for (pos, (jar, scope)) in module.repackaged_jars.iter().enumerate() {
                 if !test && matches!(scope, Scope::Test | Scope::Runtime) {
@@ -251,20 +276,43 @@ pub(crate) fn file_kind_of(db: &dyn Db, file: SourceFile) -> Option<FileKind> {
         .map(|e| e.kind)
 }
 
-/// 文件能看到的范围：模块号和是不是测试代码。散落文件、库源码文件，以及能看到全部类的文件为 `None`。
+/// 决定文件属于哪一组窗口的位置，见 [`Place`]。
+pub fn place_of(db: &dyn Db, file: SourceFile) -> Place {
+    file_kind_of(db, file).map_or(Place::Library, |kind| Place::new(db, file, kind))
+}
+
+/// 打开文件 `file` 的那些窗口。
+pub fn window_group(db: &dyn Db, file: SourceFile) -> WindowGroup {
+    WindowGroup::of(db, &place_of(db, file))
+}
+
+/// 文件能看到的范围。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileSight {
+    /// 模块号和是不是测试代码
+    Module(ModuleId, bool),
+    /// 散落文件：打开它所在的根的那些窗口
+    Loose(WindowGroup),
+}
+
+/// 库源码文件，以及能看到全部类的文件为 `None`。
 /// 按文件缓存：最常见的"什么都看得到"只要一次查询就能确定。
 #[salsa::tracked(returns(clone))]
-fn file_sight(db: &dyn Db, file: SourceFile) -> Option<(ModuleId, bool)> {
+fn file_sight(db: &dyn Db, file: SourceFile) -> Option<FileSight> {
     let (module, test) = match file_kind_of(db, file)? {
         FileKind::Workspace {
             module: Some(module),
             root,
         } => (module, root.is_test()),
-        _ => return None,
+        FileKind::Workspace { module: None, .. } => {
+            let group = window_group(db, file);
+            return (!group.is_all(db)).then_some(FileSight::Loose(group));
+        }
+        FileKind::Library { .. } => return None,
     };
     let index = visibility_index(db, workspace(db));
     let sight = index.modules.get(module.0 as usize)?;
-    (!sight[test as usize].all).then_some((module, test))
+    (!sight[test as usize].all).then_some(FileSight::Module(module, test))
 }
 
 /// 文件所在的模块和是不是测试代码。散落文件、库源码文件为 `None`。
@@ -278,8 +326,24 @@ fn file_place(db: &dyn Db, file: SourceFile) -> Option<(ModuleId, bool)> {
     }
 }
 
+/// Whether a build file says what `file` is compiled with. It does not see what only an open library file
+/// declares then; other files, which have no such list, do.
+pub(crate) fn has_known_class_path(db: &dyn Db, file: SourceFile) -> bool {
+    file_place(db, file).is_some_and(|(module, test)| {
+        let project = workspace(db).project(db);
+        let module = project.modules.get(module.0 as usize);
+        // The classes of the class directories are not in the index of the class path
+        module.is_none_or(|module| {
+            let compilation = &module.compilations[test as usize];
+            !compilation.without_build && compilation.class_dirs.is_empty()
+        })
+    })
+}
+
 fn with_sight<R>(db: &dyn Db, from: SourceFile, f: impl FnOnce(&Sight) -> R) -> Option<R> {
-    let (module, test) = file_sight(db, from)?;
+    let FileSight::Module(module, test) = file_sight(db, from)? else {
+        return None;
+    };
     let index = visibility_index(db, workspace(db));
     let sight = index.modules.get(module.0 as usize)?;
     Some(f(&sight[test as usize]))
@@ -290,7 +354,26 @@ pub fn is_visible_from(db: &dyn Db, from: Option<SourceFile>, class: ClassId) ->
     let Some(from) = from else {
         return true;
     };
-    with_sight(db, from, |sight| sight.sees(db, class)).unwrap_or(true)
+    match file_sight(db, from) {
+        None => true,
+        Some(FileSight::Module(module, test)) => visibility_index(db, workspace(db))
+            .modules
+            .get(module.0 as usize)
+            .is_none_or(|sight| sight[test as usize].sees(db, class)),
+        Some(FileSight::Loose(group)) => {
+            class_origin(db, class).is_none_or(|origin| group_has(db, group, origin))
+        }
+    }
+}
+
+/// 类的这一份在不在窗口组 `group` 里。
+fn group_has(db: &dyn Db, group: WindowGroup, origin: ClassOrigin) -> bool {
+    match origin {
+        ClassOrigin::Source { file, .. } => {
+            file_kind_of(db, file).is_none_or(|kind| group.has_kind(db, file, kind))
+        }
+        ClassOrigin::Binary { container } => group.has_container(db, container),
+    }
 }
 
 /// 包 `package`（斜杠形式）在文件 `from` 里是否存在：包里至少有一个这个文件看得到的顶层类。
@@ -331,9 +414,10 @@ pub fn lookup_class_from(
     let source = index.get_with_kind(binary_name);
     let in_class_path = class_path.contains(binary_name);
     if source.is_none() && !in_class_path {
-        // 只出现在打开的库源码文件里的类不受限制
+        // Only an open library file can declare it
         return crate::library_decls::library_source_index(db, platform)
             .get(binary_name)
+            .filter(|_| !from.is_some_and(|from| has_known_class_path(db, from)))
             .map(|_| ClassId::primary(db, platform, binary_name));
     }
     let primary = ClassId::primary(db, platform, binary_name);
@@ -358,7 +442,20 @@ pub fn lookup_class_from(
                 .or_else(|| crate::binary_class(db, platform, binary_name)),
             _ => None,
         };
-        return Some(declared.or_else(library).unwrap_or(primary));
+        if let Some(class) = declared.or_else(library) {
+            return Some(class);
+        }
+        let Some(FileSight::Loose(group)) = file_sight(db, from) else {
+            return Some(primary);
+        };
+        let mut origins = origins(&index, class_paths, platform, binary_name)
+            .filter(|origin| group_has(db, group, *origin));
+        let first = origins.next()?;
+        let mut all = std::iter::once(first).chain(origins);
+        let best = all
+            .find(|origin| !is_misplaced(class_paths, *origin, binary_name))
+            .unwrap_or(first);
+        return class_in_origin(db, binary_name, best);
     };
     // 最常见的情况：主副本就在本模块里，而且没有更靠前的副本
     if let Some((
@@ -377,23 +474,35 @@ pub fn lookup_class_from(
     }
     let visibility = visibility_index(db, workspace(db));
     let sight = &visibility.modules.get(module.0 as usize)?[test as usize];
-    let origins = index
+    let (_, best) = origins(&index, class_paths, platform, binary_name)
+        .filter_map(|origin| Some((sight.rank(db, module, test, origin)?, origin)))
+        .min_by_key(|(rank, origin)| (is_misplaced(class_paths, *origin, binary_name), *rank))?;
+    class_in_origin(db, binary_name, best)
+}
+
+/// 名为 `binary_name` 的类在平台 `platform` 上的各份：先源码，再按类路径的顺序。
+fn origins<'a>(
+    index: &'a SourceClassIndex,
+    class_paths: &'a ClassPaths,
+    platform: Platform,
+    binary_name: &'a str,
+) -> impl Iterator<Item = ClassOrigin> + 'a {
+    index
         .declarations(binary_name)
         .map(|(file, idx)| ClassOrigin::Source { file, idx })
         .chain(
             class_paths
                 .containers_of(platform.index(), binary_name)
                 .map(|container| ClassOrigin::Binary { container }),
-        );
-    // 编译器读不到放错路径的，只有这样的一份时才用它
-    let misplaced = |origin| match origin {
+        )
+}
+
+/// 编译器读不到放错路径的，只有这样的一份时才用它。
+fn is_misplaced(class_paths: &ClassPaths, origin: ClassOrigin, binary_name: &str) -> bool {
+    match origin {
         ClassOrigin::Binary { container } => !class_paths.is_at_own_path(container, binary_name),
         ClassOrigin::Source { .. } => false,
-    };
-    let (_, best) = origins
-        .filter_map(|origin| Some((sight.rank(db, module, test, origin)?, origin)))
-        .min_by_key(|(rank, origin)| (misplaced(*origin), *rank))?;
-    class_in_origin(db, binary_name, best)
+    }
 }
 
 /// 二进制名为 `binary_name` 的顶层类和 `from` 一起编译，或者由它依赖的模块编译（见
@@ -557,16 +666,24 @@ fn named_modules(db: &dyn Db, _ws: Workspace) -> Vec<ModuleId> {
 ///
 /// 只能用来不报"不存在"，不能拿来推断类型：它的签名里的类在工作区里是另一个版本。
 pub fn class_in_replaced_jar(db: &dyn Db, from: SourceFile, segments: &[Name]) -> bool {
-    let Some((module, test)) = file_place(db, from) else {
-        return false;
-    };
+    replaced_jar_top_level(db, from, segments, false).is_some()
+}
+
+/// For the additional explicit-import fallback, only use the first actual
+/// classpath copy, and only when its open checkout is a different version.
+/// Same-version source deletions must continue to be diagnosed.
+fn replaced_jar_top_level(
+    db: &dyn Db,
+    from: SourceFile,
+    segments: &[Name],
+    different_version_only: bool,
+) -> Option<(ClassId, u32)> {
+    let (module, test) = file_place(db, from)?;
     let visibility = visibility_index(db, workspace(db));
-    let Some(sights) = visibility.modules.get(module.0 as usize) else {
-        return false;
-    };
+    let sights = visibility.modules.get(module.0 as usize)?;
     let replaced = &sights[test as usize].replaced;
     if replaced.is_empty() {
-        return false;
+        return None;
     }
     let name = segments.join("/");
     let platform = Platform::of_file(db, from).index();
@@ -575,26 +692,152 @@ pub fn class_in_replaced_jar(db: &dyn Db, from: SourceFile, segments: &[Name]) -
     let copies: Vec<(u32, bool)> = replaced
         .iter()
         .filter(|(container, _)| containers.contains(container))
-        .copied()
+        .filter_map(|(container, other_version)| Some((*container, (*other_version)?)))
         .collect();
     let accessible = |container| {
-        class_in_origin(db, &name, ClassOrigin::Binary { container })
-            .and_then(|class| class_header(db, class))
-            .is_some_and(|data| {
-                // `A$B` 是 `A.B` 的二进制名，源码里不能这样写
-                data.outer.is_none()
-                    && segments.last() == Some(&data.name)
-                    && (data.flags.visibility() == Visibility::Public
-                        || data.package() == file_scope(db, from).package())
+        let class = class_in_origin(db, &name, ClassOrigin::Binary { container })?;
+        let data = class_header(db, class)?;
+        // A nested class binary name is not a canonical source-level name.
+        (data.outer.is_none()
+            && segments.last() == Some(&data.name)
+            && (data.flags.visibility() == Visibility::Public
+                || data.package() == file_scope(db, from).package()))
+        .then_some((class, container))
+    };
+    let chosen = if different_version_only {
+        let (container, other_version) = copies.first().copied()?;
+        other_version.then(|| accessible(container)).flatten()
+    } else {
+        // Preserve the original top-level-only selection policy.
+        copies
+            .iter()
+            .find(|(_, other_version)| *other_version)
+            .and_then(|(container, _)| accessible(*container))
+            .or_else(|| {
+                let (container, _) = copies.first()?;
+                has_source_in_another_module(db, module, &name)
+                    .then(|| accessible(*container))
+                    .flatten()
             })
     };
-    // 另一个版本的只看其中第一份，同版本的只看类路径上的第一份，它不能访问时不往后找
-    let other_version = copies.iter().find(|(_, other_version)| *other_version);
-    (other_version.is_some_and(|(container, _)| accessible(*container))
-        || copies.first().is_some_and(|(container, _)| {
-            has_source_in_another_module(db, module, &name) && accessible(*container)
-        }))
-        && !is_named_module(db, module)
+    chosen.filter(|_| !is_named_module(db, module))
+}
+
+/// Look for an accessible, directly declared nested type in the *same jar*
+/// as its owner. Never use member_type(): it would follow a mixed source and
+/// binary hierarchy and could pick another version or a test-only copy.
+fn replaced_jar_nested_type(
+    db: &dyn Db,
+    file: SourceFile,
+    owner: ClassId,
+    container: u32,
+    member: &Name,
+) -> Option<ClassId> {
+    let parent = class_header(db, owner)?;
+    if !parent.nested.contains(member) {
+        return None;
+    }
+    let binary = format!("{}${member}", parent.binary_name);
+    let class = class_in_origin(db, &binary, ClassOrigin::Binary { container })?;
+    let data = class_header(db, class)?;
+    let accessible = match data.flags.visibility() {
+        Visibility::Public => true,
+        Visibility::Private => false,
+        _ => data.package() == file_scope(db, file).package(),
+    };
+    (data.outer.as_ref() == Some(&parent.binary_name) && &data.name == member && accessible)
+        .then_some(class)
+}
+
+/// Return the direct accessible class denoted by a canonical import path in
+/// a replaced jar of a different version. A visible outer class fixes normal
+/// source resolution; do not supplement its members from an installed jar.
+fn replaced_jar_qualified_type(
+    db: &dyn Db,
+    file: SourceFile,
+    segments: &[Name],
+) -> Option<(ClassId, u32)> {
+    for pos in 1..segments.len() {
+        let prefix = &segments[..=pos];
+        if lookup_class_from(db, Some(file), &prefix.join("/")).is_some() {
+            return None;
+        }
+        if let Some((mut class, container)) = replaced_jar_top_level(db, file, prefix, true) {
+            for member in &segments[pos + 1..] {
+                class = replaced_jar_nested_type(db, file, class, container, member)?;
+            }
+            return Some((class, container));
+        }
+    }
+    None
+}
+
+/// Existence-only diagnostic fallback for a single nested type import or a
+/// single static member import from a replaced Maven jar. Some(true) means
+/// the imported name denotes a type, Some(false) a field/method only. None
+/// means the import cannot be proven. No signature from this jar is used
+/// for inference or navigation.
+pub fn explicit_import_in_replaced_jar(
+    db: &dyn Db,
+    file: SourceFile,
+    segments: &[Name],
+    is_static: bool,
+) -> Option<bool> {
+    // Almost all ordinary workspaces have no replaced dependency jars.
+    // Avoid probing qualified paths (and their visibility dependencies) there.
+    let has_replaced = with_sight(db, file, |sight| {
+        sight
+            .replaced
+            .iter()
+            .any(|(_, other_version)| *other_version == Some(true))
+    });
+    if has_replaced != Some(true) {
+        return None;
+    }
+    if !is_static {
+        // Top-level imports already use class_in_replaced_jar's existing
+        // same-version and different-version policy.
+        if segments.len() < 3 {
+            return None;
+        }
+        return replaced_jar_qualified_type(db, file, segments).map(|_| true);
+    }
+    let (member, qualifier) = segments.split_last()?;
+    let (owner, container) = replaced_jar_qualified_type(db, file, qualifier)?;
+    if replaced_jar_nested_type(db, file, owner, container, member)
+        .and_then(|class| class_header(db, class))
+        .is_some_and(|data| data.flags.is_static())
+    {
+        return Some(true);
+    }
+    let data = crate::class_data(db, owner)?;
+    // A field/method named X may coexist with an inherited member type X.
+    // Only prove value-only names in an owner with no non-Object ancestors.
+    if !data.interfaces.is_empty()
+        || data.superclass.as_ref().is_some_and(|ty| {
+            !matches!(ty, crate::TypeRef::Class { name, args }
+                if name == "java/lang/Object" && args.is_empty())
+        })
+        || data.nested.contains(member)
+    {
+        return None;
+    }
+    let usable = |flags: crate::Modifiers| {
+        flags.is_static()
+            && match flags.visibility() {
+                Visibility::Public => true,
+                Visibility::Private => false,
+                _ => data.package() == file_scope(db, file).package(),
+            }
+    };
+    let found =
+        data.fields
+            .iter()
+            .any(|field| &field.name == member && usable(field.flags))
+            || data.methods.iter().any(|method| {
+                !method.is_constructor && &method.name == member && usable(method.flags)
+            });
+    found.then_some(false)
 }
 
 fn has_source_in_another_module(db: &dyn Db, module: ModuleId, binary_name: &str) -> bool {
@@ -674,4 +917,168 @@ pub fn is_preferred_from(db: &dyn Db, from: SourceFile, class: ClassId) -> bool 
         return is_visible_from(db, Some(from), class);
     }
     lookup_class_from(db, Some(from), &name) == Some(class)
+}
+
+/// What [`modules_using`] looks up for every class, by the index of the module.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ModuleLinks {
+    /// The modules that depend on each module, in any scope
+    dependents: Vec<Vec<usize>>,
+    /// The directories with the sources of the modules, without links
+    source_dirs: Vec<(PathBuf, usize)>,
+    /// The class directories, which are not indexed
+    class_dirs: FxHashMap<PathBuf, Vec<usize>>,
+    /// The hashes of the class names in each of the [`base_db::ModuleData::repackaged_jars`]. The
+    /// index leaves out those with a source in the workspace
+    repackaged: Vec<(FxHashSet<u64>, Vec<usize>)>,
+}
+
+#[salsa::tracked(returns(ref))]
+fn module_links(db: &dyn Db, ws: Workspace) -> ModuleLinks {
+    // They are set again when a build rewrites a repackaged jar
+    ws.class_paths(db);
+    let modules = &ws.project(db).modules;
+    let mut links = ModuleLinks {
+        dependents: vec![Vec::new(); modules.len()],
+        ..Default::default()
+    };
+    let mut repackaged: FxHashMap<&Path, Vec<usize>> = FxHashMap::default();
+    for (idx, module) in modules.iter().enumerate() {
+        for dep in &module.dependencies {
+            if let DependencyTarget::Module(id) | DependencyTarget::ModuleTests(id) = dep.target {
+                if let Some(dependents) = links.dependents.get_mut(id.0 as usize) {
+                    dependents.push(idx);
+                }
+            }
+        }
+        let compiled = module.compilations.iter().flat_map(|c| &c.sources);
+        let roots = module.source_roots.iter().map(|root| &root.path);
+        let dirs = roots.chain(compiled.map(|dir| &dir.path));
+        links
+            .source_dirs
+            .extend(dirs.map(|dir| (real_path(dir), idx)));
+        for dir in module.compilations.iter().flat_map(|c| &c.class_dirs) {
+            links.class_dirs.entry(dir.clone()).or_default().push(idx);
+        }
+        for (jar, _) in &module.repackaged_jars {
+            repackaged.entry(jar).or_default().push(idx);
+        }
+    }
+    links.source_dirs.sort();
+    links.source_dirs.dedup();
+    links.repackaged = repackaged
+        .into_iter()
+        .map(|(jar, users)| {
+            let listed = classfile::JarContainer::new(jar.to_owned()).class_names();
+            let (unlisted, _) = classfile::unlisted_classes(jar);
+            let names = listed.iter().chain(&unlisted);
+            (names.map(|name| name_hash(name)).collect(), users)
+        })
+        .collect();
+    links
+}
+
+fn real_path(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_owned())
+}
+
+fn name_hash(name: &str) -> u64 {
+    FxBuildHasher.hash_one(name)
+}
+
+/// Which workspace modules (by index) may contain code that uses a member of `class`: the ones that
+/// depend on its module, directly or not and in any scope, and the ones that see another copy of it.
+/// `None` when any file may use it: it is not a source class of a module, or a jar has it for some
+/// Java versions only.
+pub fn modules_using(db: &dyn Db, class: ClassId) -> Option<Arc<Vec<bool>>> {
+    let Some(ClassOrigin::Source { file, .. }) = crate::class_origin(db, class) else {
+        return None;
+    };
+    let name = class.binary_name(db).to_string();
+    modules_using_tracked(db, workspace(db), file, name)
+}
+
+#[salsa::tracked(returns(clone))]
+fn modules_using_tracked(
+    db: &dyn Db,
+    ws: Workspace,
+    file: SourceFile,
+    name: String,
+) -> Option<Arc<Vec<bool>>> {
+    file_place(db, file)?;
+    let class_paths = ws.class_paths(db);
+    let platforms = || 0..class_paths.platform_count() as u32;
+    let is_versioned = |platform| class_paths.view(platform).has_versioned_class(&name);
+    if platforms().any(is_versioned) {
+        return None;
+    }
+    let links = module_links(db, ws);
+    // A signature in a jar that names a copy of the class resolves to this one, so every module
+    // that compiles some copy, or against one, counts
+    let mut pending: Vec<usize> = Vec::new();
+    let copies: Vec<u32> = platforms()
+        .flat_map(|platform| class_paths.containers_of(platform, &name))
+        .collect();
+    if !copies.is_empty() {
+        // Test code sees the dependencies of every scope
+        for (idx, [_, tests]) in visibility_index(db, ws).modules.iter().enumerate() {
+            let replaced = |c| tests.replaced.iter().any(|(jar, _)| *jar == c);
+            let sees = |c: &u32| tests.containers.contains(*c as usize) || replaced(*c);
+            if tests.all || copies.iter().any(sees) {
+                pending.push(idx);
+            }
+        }
+    }
+    let hash = name_hash(&name);
+    let jars = links.repackaged.iter();
+    pending.extend(
+        jars.filter(|(names, _)| names.contains(&hash))
+            .flat_map(|(_, users)| users),
+    );
+    let entry = format!("{name}.class");
+    let class_dirs = links.class_dirs.iter();
+    pending.extend(
+        class_dirs
+            .filter(|(dir, _)| dir.join(&entry).is_file())
+            .flat_map(|(_, users)| users),
+    );
+    let modules = &ws.project(db).modules;
+    for platform in Platform::all(db) {
+        for (source, _) in source_class_index(db, platform).declarations(&name) {
+            pending.extend(file_place(db, source).map(|(owner, _)| owner.0 as usize));
+            let (dir, file_name) = (source.dir(db), format!("{}.java", source.name(db)));
+            let real_dir = real_path(Path::new(dir));
+            for (root, idx) in &links.source_dirs {
+                if real_dir.starts_with(root) {
+                    pending.push(*idx);
+                }
+            }
+            for (idx, module) in modules.iter().enumerate() {
+                let mut sources = module.compilations.iter().flat_map(|c| &c.sources);
+                if sources.any(|source| source.compiled_as(dir, &file_name).is_some()) {
+                    pending.push(idx);
+                }
+            }
+        }
+    }
+    let mut res = vec![false; links.dependents.len()];
+    while let Some(idx) = pending.pop() {
+        if !std::mem::replace(res.get_mut(idx)?, true) {
+            pending.extend(&links.dependents[idx]);
+        }
+    }
+    Some(Arc::new(res))
+}
+
+/// Whether `file` has an `import static a.B.name;`, which names the member even when the module
+/// of `file` does not depend on the one of `a.B`.
+pub fn imports_static_member(db: &dyn Db, file: SourceFile, name: &str) -> bool {
+    crate::item_tree(db, file).imports.iter().any(|import| {
+        import.is_static
+            && !import.is_on_demand
+            && import
+                .segments
+                .last()
+                .is_some_and(|last| last.as_str() == name)
+    })
 }

@@ -547,6 +547,7 @@ fn manual_graph(root: &Path, config: &ManualConfig, messages: &mut Vec<String>) 
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
             spring_active_profiles: None,
+            artifact: None,
             transitive_dependencies: false,
         });
     }
@@ -650,7 +651,10 @@ fn plain_graph(root: &Path) -> ProjectGraph {
                 .unwrap_or_else(|| "root".to_owned()),
             root: root.to_path_buf(),
             source_roots,
-            compilations: Default::default(),
+            compilations: [(); 2].map(|()| base_db::Compilation {
+                without_build: true,
+                ..Default::default()
+            }),
             language_level: None,
             api_release: None,
             test_language_level: None,
@@ -661,6 +665,7 @@ fn plain_graph(root: &Path) -> ProjectGraph {
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
             spring_active_profiles: None,
+            artifact: None,
             transitive_dependencies: false,
         }],
         libraries: Vec::new(),
@@ -1581,13 +1586,13 @@ fn link_modules_by_coordinates(
                     if *target != module_id {
                         let own = &module_versions[target.0 as usize];
                         let wanted = &library_versions[lib.0 as usize];
-                        if own.is_some() && wanted.is_some() {
-                            module.replaced_jars.push(base_db::ReplacedJar {
-                                jar: *dependency,
-                                other_version: own != wanted,
-                                window: window_of(module_id),
-                            });
-                        }
+                        let versions = own.as_ref().zip(wanted.as_ref());
+                        module.replaced_jars.push(base_db::ReplacedJar {
+                            jar: *dependency,
+                            module: *target,
+                            other_version: versions.map(|(own, wanted)| own != wanted),
+                            window: window_of(module_id),
+                        });
                         dependency.target = if library_is_tests[lib.0 as usize] {
                             DependencyTarget::ModuleTests(*target)
                         } else {
@@ -1756,7 +1761,8 @@ fn is_imported(
 /// 合并后的图里每个库、每个模块的编号，按路径查。逐个比较路径的话，次数是库数的平方
 struct MergedPaths {
     libraries: FxHashMap<PathBuf, u32>,
-    modules: FxHashMap<PathBuf, u32>,
+    /// 手动配置的几个模块可以共用一个根目录
+    modules: FxHashMap<PathBuf, Vec<u32>>,
 }
 
 impl MergedPaths {
@@ -1770,10 +1776,8 @@ impl MergedPaths {
             paths.libraries.entry(lib.jar.clone()).or_insert(idx as u32);
         }
         for (idx, module) in graph.modules.iter().enumerate() {
-            paths
-                .modules
-                .entry(module.root.clone())
-                .or_insert(idx as u32);
+            let same_root = paths.modules.entry(module.root.clone()).or_default();
+            same_root.push(idx as u32);
         }
         paths
     }
@@ -1806,7 +1810,11 @@ fn merge_graph(
         .modules
         .into_iter()
         .map(|module| {
-            if let Some(&idx) = paths.modules.get(&module.root) {
+            // 这张图自己的几个模块可以共用一个根目录，不算重复；有几个可选时取同名的
+            let same_root = paths.modules.entry(module.root.clone()).or_default();
+            let earlier = || same_root.iter().filter(|idx| **idx < module_offset as u32);
+            let same_name = earlier().find(|idx| into.modules[**idx as usize].name == module.name);
+            if let Some(&idx) = same_name.or_else(|| earlier().next()) {
                 let existing = &mut into.modules[idx as usize];
                 if existing.spring_active_profiles != module.spring_active_profiles {
                     existing.spring_active_profiles = None;
@@ -1814,7 +1822,7 @@ fn merge_graph(
                 return base_db::ModuleId(idx);
             }
             let idx = into.modules.len() as u32;
-            paths.modules.insert(module.root.clone(), idx);
+            same_root.push(idx);
             into.modules.push(module);
             base_db::ModuleId(idx)
         })
@@ -1894,7 +1902,8 @@ fn platform_containers(graph: &ProjectGraph, plan: &PlatformPlan) -> (Vec<Contai
     for on in &mut used {
         on[0] |= !on.contains(&true);
     }
-    let repackaged: FxHashMap<&Path, _> = repackaged_jars(graph).into_iter().collect();
+    let mut repackaged: FxHashMap<&Path, _> = repackaged_jars(graph).into_iter().collect();
+    repackaged.extend(artifacts(graph));
     // The slots after the libraries: jars that are no library anywhere
     let mut jars: Vec<&Path> = graph
         .libraries
@@ -1921,8 +1930,10 @@ fn platform_containers(graph: &ProjectGraph, plan: &PlatformPlan) -> (Vec<Contai
                 .filter(|(idx, _)| {
                     plan.module_platform(base_db::ModuleId(*idx as u32)) == platform as u32
                 })
-                .flat_map(|(_, module)| &module.repackaged_jars)
-                .map(|(jar, _)| jar.as_path())
+                .flat_map(|(_, module)| {
+                    let jars = module.repackaged_jars.iter().map(|(jar, _)| jar.as_path());
+                    jars.chain(graph.artifacts_used_by(module))
+                })
                 .collect();
             let container = |(slot, jar): (usize, &&Path)| {
                 let library = libraries.get(slot).filter(|_| used[slot][platform]);
@@ -1980,6 +1991,7 @@ fn class_path_containers(graph: &ProjectGraph) -> Containers {
         .map(|lib| lib.jar.as_path())
         .collect();
     let mut repackaged = repackaged_jars(graph);
+    repackaged.extend(artifacts(graph));
     repackaged.retain(|(jar, _)| !libraries.contains(jar));
     containers.extend(repackaged.into_iter().map(|(_, container)| container));
     if let Some(jdk) = &graph.jdk {
@@ -2008,24 +2020,11 @@ fn repackaged_jars(graph: &ProjectGraph) -> Vec<(&Path, Arc<dyn ClassContainer>)
         .filter(|dir| dir.is_dir())
         .collect();
     let roots = roots.into_iter().cloned().collect();
-    let mut dirs = FxHashMap::from_iter([(String::new(), roots)]);
-    let mut compiled: FxHashMap<String, FxHashSet<String>> = FxHashMap::default();
-    let mut is_foreign = |name: &str| {
-        let (package, class) = name.rsplit_once('/').unwrap_or(("", name));
-        if !compiled.contains_key(package) {
-            find_package(&mut dirs, package);
-            let names = dirs[package].iter().flat_map(|dir| file_classes(dir));
-            compiled.insert(package.to_owned(), names.collect());
-        }
-        // A nested class goes with its top level class. That may have a `$` in its own name
-        let compiled = &compiled[package];
-        let mut ends = class.match_indices('$').map(|(end, _)| end);
-        !compiled.contains(class) && !ends.any(|end| compiled.contains(&class[..end]))
-    };
+    let mut compiled = PackageClasses::new(roots);
     jars.into_iter()
         .filter_map(|jar| {
             let mut classes = JarContainer::new(jar.to_owned()).class_names();
-            classes.retain(|name| is_foreign(name));
+            classes.retain(|name| !compiled.has(name));
             if classes.is_empty() {
                 return None;
             }
@@ -2033,6 +2032,137 @@ fn repackaged_jars(graph: &ProjectGraph) -> Vec<(&Path, Arc<dyn ClassContainer>)
             Some((jar, Arc::new(container) as Arc<dyn ClassContainer>))
         })
         .collect()
+}
+
+/// The [`ModuleData::artifact`] jars that give the modules using them more than the sources and
+/// libraries they already see, with only those classes.
+fn artifacts(graph: &ProjectGraph) -> Vec<(&Path, Arc<dyn ClassContainer>)> {
+    let library_set = |module: &ModuleData, without: &[Scope]| {
+        let mut set = vec![0u64; graph.libraries.len() / 64 + 1];
+        for dependency in &module.dependencies {
+            if let (DependencyTarget::Library(id), false) =
+                (dependency.target, without.contains(&dependency.scope))
+            {
+                set[id.0 as usize / 64] |= 1 << (id.0 % 64);
+            }
+        }
+        set
+    };
+    // Module -> the libraries that some user of it lacks
+    let mut lacking: std::collections::BTreeMap<usize, Vec<u64>> =
+        std::collections::BTreeMap::new();
+    for module in &graph.modules {
+        let seen = library_set(module, &[Scope::Test, Scope::Runtime]);
+        for dependency in &module.dependencies {
+            let DependencyTarget::Module(id) = dependency.target else {
+                continue;
+            };
+            if graph.artifact_for(module, id).is_some() {
+                let set = lacking.entry(id.0 as usize);
+                let set = set.or_insert_with(|| vec![0; seen.len()]);
+                for (word, seen) in set.iter_mut().zip(&seen) {
+                    *word |= !seen;
+                }
+            }
+        }
+    }
+    let modules: Vec<&ModuleData> = lacking.keys().map(|id| &graph.modules[*id]).collect();
+    let jars: Vec<(&ModuleData, classfile::PackagedJar)> = modules
+        .into_iter()
+        .zip(lacking.values())
+        .filter_map(|(module, lacking)| {
+            let path = module.artifact.as_deref().filter(|jar| jar.is_file())?;
+            let libraries = module.dependencies.iter().filter_map(|d| match d.target {
+                DependencyTarget::Library(id) if d.scope != Scope::Test => {
+                    let lacking = lacking[id.0 as usize / 64] & (1 << (id.0 % 64)) != 0;
+                    Some((graph.library(id).jar.as_path(), lacking))
+                }
+                _ => None,
+            });
+            let libraries = libraries.collect();
+            Some((module, classfile::PackagedJar { path, libraries }))
+        })
+        .collect();
+    if jars.is_empty() {
+        return Vec::new();
+    }
+    let (modules, jars): (Vec<_>, Vec<_>) = jars.into_iter().unzip();
+
+    // What can be in the jar and has a source: the module and the ones that it depends on
+    let sources = |module: &&ModuleData| {
+        let packaged = module.dependencies.iter().filter_map(|d| match d.target {
+            DependencyTarget::Module(id) if d.scope != Scope::Test => Some(graph.module(id)),
+            _ => None,
+        });
+        let roots = packaged.chain([*module]).flat_map(|m| &m.source_roots);
+        let roots = roots.filter(|root| root.kind != SourceRootKind::Test && root.path.is_dir());
+        PackageClasses::new(roots.map(|root| root.path.clone()).collect())
+    };
+    let mut sources: Vec<PackageClasses> = modules.iter().map(sources).collect();
+    let bundled = classfile::bundled(&jars, |jar, name| sources[jar].has(name));
+    let mut containers: Vec<(&Path, Arc<dyn ClassContainer>)> = Vec::new();
+    let jars = modules.into_iter().zip(jars).zip(&mut sources);
+    for (((module, jar), sources), bundled) in jars.zip(bundled) {
+        // A package that the module compiles itself: the class was deleted since, or its source has
+        // another name
+        let mut own: FxHashMap<String, bool> = FxHashMap::default();
+        let mut is_own = |name: &str| {
+            let package = name.rsplit_once('/').map_or("", |(package, _)| package);
+            if let Some(own) = own.get(package) {
+                return *own;
+            }
+            let mut dirs = module.output_dirs.iter().chain(&module.source_roots);
+            let is_own = dirs.any(|dir| !file_classes(&dir.path.join(package)).is_empty());
+            own.insert(package.to_owned(), is_own);
+            is_own
+        };
+        let mut classes: FxHashSet<String> = FxHashSet::default();
+        for name in bundled.added {
+            if !is_own(&name) && !sources.has(&name) {
+                classes.insert(name);
+            }
+        }
+        classes.extend(bundled.copied);
+        let libraries = bundled.libraries.iter();
+        let libraries: Vec<PathBuf> = libraries
+            .filter_map(|idx| Some(jar.libraries.get(*idx as usize)?.0.to_owned()))
+            .collect();
+        if classes.is_empty() && libraries.is_empty() {
+            continue;
+        }
+        let container = JarContainer::repackaged(jar.path.to_owned(), classes);
+        let container = container.with_bundled(libraries, bundled.contents);
+        containers.push((jar.path, Arc::new(container)));
+    }
+    containers
+}
+
+/// The classes that files below some directories declare, read a package at a time.
+struct PackageClasses {
+    dirs: FxHashMap<String, Vec<PathBuf>>,
+    classes: FxHashMap<String, FxHashSet<String>>,
+}
+
+impl PackageClasses {
+    fn new(roots: Vec<PathBuf>) -> PackageClasses {
+        PackageClasses {
+            dirs: FxHashMap::from_iter([(String::new(), roots)]),
+            classes: FxHashMap::default(),
+        }
+    }
+
+    /// A nested class goes with its top level class. That may have a `$` in its own name
+    fn has(&mut self, name: &str) -> bool {
+        let (package, class) = name.rsplit_once('/').unwrap_or(("", name));
+        if !self.classes.contains_key(package) {
+            find_package(&mut self.dirs, package);
+            let names = self.dirs[package].iter().flat_map(|dir| file_classes(dir));
+            self.classes.insert(package.to_owned(), names.collect());
+        }
+        let classes = &self.classes[package];
+        let mut ends = class.match_indices('$').map(|(end, _)| end);
+        classes.contains(class) || ends.any(|end| classes.contains(&class[..end]))
+    }
 }
 
 /// Fills `dirs[package]` with the directories of `package` below the roots, `dirs[""]`. Goes down from
@@ -2123,6 +2253,7 @@ mod tests {
                 target: DependencyTarget::Library(LibraryId(0)),
                 scope: Scope::Compile,
             }],
+            artifact: None,
             output_dirs: vec![root("out")],
             encoding: None,
             replaced_jars: Vec::new(),
@@ -2338,6 +2469,7 @@ mod tests {
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
             spring_active_profiles: None,
+            artifact: None,
             transitive_dependencies: false,
         };
         let jar = |name: &str| LibraryData {
@@ -2512,6 +2644,7 @@ active_profiles = \"dev\"",
             output_dirs: vec![],
             encoding: None,
             spring_active_profiles: Some(vec![profile.into()]),
+            artifact: None,
             transitive_dependencies: false,
         };
         let graph = |profile: &str| ProjectGraph {
@@ -2631,6 +2764,7 @@ active_profiles = \"dev\"",
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
             spring_active_profiles: None,
+            artifact: None,
             transitive_dependencies: false,
         };
         let graph = |modules| ProjectGraph {
@@ -2729,6 +2863,7 @@ active_profiles = \"dev\"",
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
             spring_active_profiles: None,
+            artifact: None,
             transitive_dependencies: false,
         };
         let dep = |target| Dependency {
@@ -2807,6 +2942,23 @@ active_profiles = \"dev\"",
                 dep(DependencyTarget::ModuleTests(base_db::ModuleId(4))),
             ]
         );
+
+        // 共用一个根目录的两个模块都留着；再导入一次时各自对上同名的那个
+        let shared = || {
+            let named = |name: &str| ModuleData {
+                name: name.to_owned(),
+                ..module("/c", Vec::new())
+            };
+            ProjectGraph {
+                modules: vec![named("lib"), named("app")],
+                libraries: Vec::new(),
+                jdk: None,
+            }
+        };
+        let ids = [5, 6].map(base_db::ModuleId);
+        assert_eq!(merge_graph(&mut first, &mut paths, shared()).0, ids);
+        assert_eq!(merge_graph(&mut first, &mut paths, shared()).0, ids);
+        assert_eq!(first.modules.len(), 7);
     }
 
     #[test]
@@ -2826,6 +2978,7 @@ active_profiles = \"dev\"",
             replaced_jars: Vec::new(),
             repackaged_jars: Vec::new(),
             spring_active_profiles: None,
+            artifact: None,
             transitive_dependencies: false,
         };
         let dep = |target| Dependency {
@@ -2863,8 +3016,7 @@ active_profiles = \"dev\"",
             "lib".to_owned(),
         )];
         let windows = vec![vec![0], vec![0]];
-        // 两边的版本都知道时才记下换掉的 jar
-        for (version, replaced) in [
+        for (version, other_version) in [
             (None, None),
             (Some("${revision}"), None),
             (Some("1.0-SNAPSHOT"), Some(false)),
@@ -2876,14 +3028,19 @@ active_profiles = \"dev\"",
             let versions = versions.into_iter().collect();
             link_modules_by_coordinates(&mut graph, &coordinates, &[], &versions, &windows);
             let jar = dep(DependencyTarget::Library(LibraryId(0)));
-            let expected = replaced.map(|other_version| base_db::ReplacedJar {
+            let expected = base_db::ReplacedJar {
                 jar,
+                module: base_db::ModuleId(0),
                 other_version,
                 window: None,
-            });
+            };
+            assert_eq!(graph.modules[1].replaced_jars, [expected], "{version:?}");
+            // The jar of another version is not what the module is built with
+            graph.modules[0].artifact = Some(PathBuf::from("/lib/target/lib.jar"));
+            let artifact = graph.artifact_for(&graph.modules[1], base_db::ModuleId(0));
             assert_eq!(
-                graph.modules[1].replaced_jars,
-                Vec::from_iter(expected),
+                artifact.is_none(),
+                other_version == Some(true),
                 "{version:?}"
             );
         }
@@ -2904,6 +3061,7 @@ active_profiles = \"dev\"",
         );
 
         // A matching checkout must win over an earlier different/unknown version.
+        graph.modules[1].replaced_jars.clear();
         graph.modules[1].dependencies[0].target = DependencyTarget::Library(LibraryId(0));
         graph.modules.push(module("/lib-exact", Vec::new()));
         graph.modules.push(module("/lib-unknown", Vec::new()));
@@ -2942,7 +3100,7 @@ active_profiles = \"dev\"",
                 assert!(!graph.modules[1]
                     .replaced_jars
                     .iter()
-                    .any(|jar| jar.other_version));
+                    .any(|jar| jar.other_version == Some(true)));
             }
         }
         // An exact checkout outside this window cannot affect legacy fallback.
@@ -2957,7 +3115,8 @@ active_profiles = \"dev\"",
             outside.modules[1].replaced_jars,
             [base_db::ReplacedJar {
                 jar: dep(DependencyTarget::Library(LibraryId(0))),
-                other_version: true,
+                module: base_db::ModuleId(0),
+                other_version: Some(true),
                 window: Some([base_db::ModuleId(0), base_db::ModuleId(1)].into()),
             }]
         );
@@ -2990,7 +3149,7 @@ active_profiles = \"dev\"",
         assert!(!graph.modules[1]
             .replaced_jars
             .iter()
-            .any(|jar| jar.other_version));
+            .any(|jar| jar.other_version == Some(true)));
     }
 
     fn module_deps(graph: &ProjectGraph, name: &str) -> Vec<String> {

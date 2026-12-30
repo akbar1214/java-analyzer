@@ -27,10 +27,11 @@ pub(crate) fn unresolved_properties(db: &dyn Db, file: SourceFile, out: &mut Vec
         Some(base_db::FileKind::Workspace { module, .. }) => module,
         _ => return,
     };
-    if spring::visible_resources(db, module).is_empty() {
+    let group = hir::window_group(db, file);
+    if spring::visible_resources(db, module, group).is_empty() {
         return;
     }
-    let defined: rustc_hash::FxHashSet<String> = spring::config_properties(db, module)
+    let defined: rustc_hash::FxHashSet<String> = spring::config_properties(db, module, group)
         .iter()
         .map(|p| spring::canonical(&p.key))
         .collect();
@@ -78,7 +79,8 @@ pub fn config_file_diagnostics(db: &dyn Db, resource: &base_db::ResourceFile) ->
     if !spring::is_config_name(&resource.name) {
         return out;
     }
-    let set = MetadataSet::load(db, hir::Platform::of_resource(db, resource));
+    let group = base_db::WindowGroup::of_resource(db, resource);
+    let set = MetadataSet::load(db, hir::Platform::of_resource(db, resource), group);
     if set.is_empty() {
         return out;
     }

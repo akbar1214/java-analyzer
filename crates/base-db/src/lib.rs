@@ -35,7 +35,9 @@ pub use crate::{
         ModuleData, ModuleId, PathFilter, ProjectGraph, ReplacedJar, Scope, SourceRoot,
         SourceRootKind,
     },
-    window_scope::{ScopeContents, WindowFiles, WindowProject, WindowScope},
+    window_scope::{
+        Place, ScopeContents, WindowFiles, WindowGroup, WindowGroups, WindowProject, WindowScope,
+    },
 };
 
 #[salsa::db]
@@ -216,6 +218,9 @@ pub struct Workspace {
     /// 只用来判断生成的构造器是否确定
     #[returns(ref)]
     pub lombok_configs: Arc<Vec<Arc<str>>>,
+    /// 哪些窗口打开了各个模块、目录。名字解析、类型推断里只有说不准属于谁的内容才读它
+    #[returns(ref)]
+    pub window_groups: WindowGroups,
     /// 从不改变，只有耐久度有意义，见 [`rely_on_edited_sources`]
     pub edited_sources: (),
 }
@@ -258,6 +263,7 @@ pub fn init_workspace(db: &dyn Db) -> Workspace {
             Arc::new(Vec::new()),
             PlatformPlan::default().modules(),
             Arc::new(Vec::new()),
+            WindowGroups::default(),
             (),
         )
         .durability(salsa::Durability::MEDIUM)
@@ -318,7 +324,49 @@ pub fn parse_uncached(db: &dyn Db, file: SourceFile) -> Parse<ast::CompilationUn
     if db.parse_cache().contains(file.file_id(db)) {
         return parse(db, file);
     }
-    ast::CompilationUnit::parse(file.text(db))
+    shared_parse(db, file).unwrap_or_else(|| ast::CompilationUnit::parse(file.text(db)))
+}
+
+type SharedParse = (SourceFile, Option<(Arc<str>, Parse<ast::CompilationUnit>)>);
+
+thread_local! {
+    static SHARED: std::cell::RefCell<Option<SharedParse>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f`, in which [`parse_uncached`] and [`parse_shared`] parse `file` at most once on this
+/// thread. The tree is dropped afterwards, and not built when nothing in `f` needs it.
+pub fn sharing_parse<T>(file: SourceFile, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<SharedParse>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SHARED.set(self.0.take());
+        }
+    }
+    let _restore = Restore(SHARED.replace(Some((file, None))));
+    f()
+}
+
+/// The tree shared by [`sharing_parse`] if it is for `file`, else [`parse`].
+pub fn parse_shared(db: &dyn Db, file: SourceFile) -> Parse<ast::CompilationUnit> {
+    if db.parse_cache().contains(file.file_id(db)) {
+        return parse(db, file);
+    }
+    shared_parse(db, file).unwrap_or_else(|| parse(db, file))
+}
+
+fn shared_parse(db: &dyn Db, file: SourceFile) -> Option<Parse<ast::CompilationUnit>> {
+    // Read by every caller, so that a query served from the shared tree still depends on the text
+    let text = file.text(db);
+    SHARED.with_borrow_mut(|shared| {
+        let (_, tree) = shared.as_mut().filter(|(of, _)| *of == file)?;
+        // A tree of another text, after an edit or from another database, is of no use
+        if let Some((_, parse)) = tree.as_ref().filter(|(of, _)| Arc::ptr_eq(of, text)) {
+            return Some(parse.clone());
+        }
+        let parse = ast::CompilationUnit::parse(text);
+        *tree = Some((text.clone(), parse.clone()));
+        Some(parse)
+    })
 }
 
 #[salsa::tracked(returns(clone))]

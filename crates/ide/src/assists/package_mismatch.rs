@@ -119,7 +119,7 @@ fn preserves_module_packages(
     cu: &ast::CompilationUnit,
     expected: &str,
 ) -> bool {
-    if !hir::has_source_modules(ctx.db) || cu.type_decls().next().is_none() {
+    if !hir::has_source_modules(ctx.db, ctx.file) || cu.type_decls().next().is_none() {
         return true;
     }
     let Some(entry) = base_db::file_entry(ctx.db, ctx.file_id) else {
@@ -134,7 +134,7 @@ fn preserves_module_packages(
     ) {
         return true;
     }
-    let graph = hir::module_graph(ctx.db, ctx.platform());
+    let graph = hir::module_graph(ctx.db, ctx.file);
     let mut descriptors = graph
         .iter()
         .filter(|info| {

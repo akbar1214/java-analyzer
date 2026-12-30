@@ -1,7 +1,7 @@
 //! Spring Boot 配置文件（`application*.properties` / `.yml`）里的补全：
 //! 键（properties 里是完整的点分键，YAML 支持嵌套键）和值（布尔、枚举、提示里的值）。
 
-use base_db::{Db, ResourceFile};
+use base_db::{Db, ResourceFile, WindowGroup};
 use ide_db::{
     fuzzy::fuzzy_score,
     spring::{self, canonical, ConfigCursor},
@@ -40,7 +40,9 @@ fn candidates<'a>(
         });
     }
     // 别的配置文件（其他 profile）里写过、元数据里没有的键
-    for property in spring::config_properties(db, resource.module) {
+    for property in
+        spring::config_properties(db, resource.module, WindowGroup::of_resource(db, resource))
+    {
         if property.file_id == resource.file_id || property.key.contains('[') {
             continue;
         }
@@ -79,7 +81,7 @@ pub(crate) fn complete(
     let Some(cursor) = spring::config_cursor(&resource.name, &resource.text, offset) else {
         return CompletionList::default();
     };
-    let set = MetadataSet::load(db, platform);
+    let set = MetadataSet::load(db, platform, WindowGroup::of_resource(db, resource));
     let yaml = !resource.name.ends_with(".properties");
     match cursor {
         ConfigCursor::Key {
