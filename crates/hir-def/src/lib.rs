@@ -23,8 +23,9 @@ mod visibility;
 pub use crate::{
     binary::lower_class_file,
     binary_nullness::{
-        binary_module_annotations, binary_null_annotations, binary_package_annotations,
-        BinaryAnnotation, BinaryMethodAnnotations, BinaryNullAnnotations,
+        binary_field_annotation_names, binary_module_annotations, binary_null_annotations,
+        binary_package_annotations, BinaryAnnotation, BinaryMethodAnnotations,
+        BinaryNullAnnotations,
     },
     data::{
         AnnotationTargets, ClassData, ClassId, ClassKind, CopyOrigin, DeclIdx, FieldConstant,
@@ -43,7 +44,7 @@ pub use crate::{
         ItemTreeChunk, SourceClassIndex,
     },
     keys::{release_class_keys, ClassKey, ClassRef, SourceClass},
-    library_decls::library_file_owner,
+    library_decls::{library_accessors, library_file_owner},
     library_source::{
         library_class_source, library_method_source, method_param_names, LibraryClassSource,
         LibraryMethodSource,
