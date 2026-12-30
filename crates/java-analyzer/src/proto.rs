@@ -37,6 +37,21 @@ pub struct Doc {
     pub encoding: PositionEncoding,
 }
 
+pub(crate) fn offset(
+    text: &str,
+    index: &LineIndex,
+    encoding: PositionEncoding,
+    position: Position,
+) -> TextSize {
+    let found = match encoding {
+        PositionEncoding::Utf8 => {
+            index.offset_utf8_clamped(text, position.line, position.character)
+        }
+        PositionEncoding::Utf16 => index.offset_utf16(text, position.line, position.character),
+    };
+    found.unwrap_or_else(|| TextSize::of(text))
+}
+
 impl Doc {
     pub fn new(text: Arc<str>, encoding: PositionEncoding) -> Doc {
         let index = Arc::new(LineIndex::new(&text));
@@ -57,17 +72,7 @@ impl Doc {
 
     /// LSP 位置 → 偏移。超出文件末尾的位置收敛到末尾（客户端的文本可能比我们新）。
     pub fn offset(&self, position: Position) -> TextSize {
-        let found = match self.encoding {
-            PositionEncoding::Utf8 => {
-                self.index
-                    .offset_utf8_clamped(&self.text, position.line, position.character)
-            }
-            PositionEncoding::Utf16 => {
-                self.index
-                    .offset_utf16(&self.text, position.line, position.character)
-            }
-        };
-        found.unwrap_or_else(|| TextSize::of(&*self.text))
+        offset(&self.text, &self.index, self.encoding, position)
     }
 
     pub fn text_range(&self, range: Range) -> TextRange {

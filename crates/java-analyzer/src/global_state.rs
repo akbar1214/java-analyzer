@@ -35,6 +35,71 @@ use crate::{
     transport::{ClientId, ClientMap, Inbound},
 };
 
+/// 每个范围都相对于前一处修改后的文本。只为下一处修改更新行索引和语法树。
+fn apply_content_changes(
+    current: &Arc<str>,
+    mut changes: Vec<lsp_types::TextDocumentContentChangeEvent>,
+    encoding: crate::config::PositionEncoding,
+    mut tracker: Option<&mut ide::SignatureTracker>,
+    analysis: &Analysis,
+    file_id: FileId,
+) -> String {
+    // 最后一次全量替换会清空签名记录，之前的修改可以跳过。
+    let reset = changes.iter().rposition(|c| c.range.is_none());
+    let mut text = if let Some(last) = reset {
+        if let Some(tracker) = tracker.as_deref_mut() {
+            tracker.clear();
+        }
+        changes.drain(..=last).next_back().unwrap().text
+    } else {
+        current.to_string()
+    };
+    if changes.is_empty() {
+        return text;
+    }
+    let in_db = reset.is_none()
+        && analysis
+            .file_text(file_id)
+            .ok()
+            .flatten()
+            .is_some_and(|old| Arc::ptr_eq(&old, current) || old == *current);
+    let mut index = if in_db {
+        analysis.line_index(file_id).ok().flatten()
+    } else {
+        None
+    }
+    .unwrap_or_else(|| Arc::new(ide::LineIndex::new(&text)));
+    let mut parsed = if in_db && tracker.is_some() {
+        analysis.parse_for_edits(file_id).ok().flatten()
+    } else {
+        None
+    };
+    let mut changes = changes.into_iter();
+    while let Some(change) = changes.next() {
+        let range = change.range.unwrap();
+        let offset = |pos| proto::offset(&text, &index, encoding, pos);
+        let start = offset(range.start);
+        let range = syntax::TextRange::new(start, offset(range.end).max(start));
+        if let Some(tracker) = tracker.as_deref_mut() {
+            let tree = parsed.get_or_insert_with(|| syntax::ast::CompilationUnit::parse(&text));
+            tracker.record_edit(
+                &tree.syntax_node(),
+                range,
+                syntax::TextSize::of(change.text.as_str()),
+            );
+        }
+        text.replace_range(
+            usize::from(range.start())..usize::from(range.end()),
+            &change.text,
+        );
+        if changes.len() != 0 {
+            Arc::make_mut(&mut index).apply_edit(range, &text);
+            parsed = parsed.and_then(|tree| tree.reparse(range, &text));
+        }
+    }
+    text
+}
+
 /// 工作线程送回主线程的结果。
 pub enum Task {
     Response(ClientId, Response),
@@ -2484,43 +2549,16 @@ impl GlobalState {
                 let Some(current) = vfs.file_contents(file_id).cloned() else {
                     return;
                 };
-                let mut text = current.to_string();
-                // 数据库里还是编辑之前的文本：第一处修改直接用它的语法树记录签名
                 let analysis = self.host.analysis(self.scope_of(self.current_client));
-                let in_db = analysis
-                    .file_text(file_id)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|db_text| db_text == current);
                 let mut signatures = self.signatures.write().unwrap_or_else(|e| e.into_inner());
-                let mut tracker = signatures.get_mut(&file_id);
-                for (idx, change) in p.content_changes.into_iter().enumerate() {
-                    match change.range {
-                        None => {
-                            text = change.text;
-                            if let Some(tracker) = tracker.as_deref_mut() {
-                                tracker.clear();
-                            }
-                        }
-                        Some(range) => {
-                            let doc = Doc::new(Arc::from(text.as_str()), encoding);
-                            let range = doc.text_range(range);
-                            if let Some(tracker) = tracker.as_deref_mut() {
-                                let len = syntax::TextSize::from(change.text.len() as u32);
-                                if idx == 0 && in_db {
-                                    let _ = analysis
-                                        .record_signature_edit(tracker, file_id, range, len);
-                                } else {
-                                    tracker.record_edit_in_text(&text, range, len);
-                                }
-                            }
-                            text.replace_range(
-                                usize::from(range.start())..usize::from(range.end()),
-                                &change.text,
-                            );
-                        }
-                    }
-                }
+                let text = apply_content_changes(
+                    &current,
+                    p.content_changes,
+                    encoding,
+                    signatures.get_mut(&file_id),
+                    &analysis,
+                    file_id,
+                );
                 drop(signatures);
                 drop(analysis);
                 vfs.set_overlay(&path, Some(text));
@@ -4334,6 +4372,42 @@ mod tests {
     use vfs::{ChangeKind, Vfs};
 
     use super::*;
+
+    #[test]
+    fn batched_edits_use_intermediate_text_and_signatures() {
+        use crate::config::PositionEncoding;
+        let host = AnalysisHost::new();
+        let analysis = host.analysis(WindowScope::All);
+        for (encoding, column) in [(PositionEncoding::Utf8, 15), (PositionEncoding::Utf16, 13)] {
+            let changes = serde_json::from_value(serde_json::json!([
+                {"text": "class A {\r\nvoid f(){/*😀*/}\r\nvoid g(){}\r\n}"},
+                {"range":{"start":{"line":1,"character":column},"end":{"line":1,"character":column}}, "text":"!"},
+                {"range":{"start":{"line":1,"character":9},"end":{"line":1,"character":9}}, "text":"\n"},
+                {"range":{"start":{"line":3,"character":7},"end":{"line":3,"character":7}}, "text":"int n"},
+                {"range":{"start":{"line":3,"character":12},"end":{"line":3,"character":12}}, "text":", int m"}
+            ])).unwrap();
+            let mut tracker = ide::SignatureTracker::new();
+            let text = apply_content_changes(
+                &Arc::from("class Old {}"),
+                changes,
+                encoding,
+                Some(&mut tracker),
+                &analysis,
+                FileId(0),
+            );
+            assert_eq!(
+                text,
+                "class A {\r\nvoid f(){\n/*😀!*/}\r\nvoid g(int n, int m){}\r\n}"
+            );
+            assert_eq!(tracker.entries().len(), 1);
+            let entry = &tracker.entries()[0];
+            assert_eq!(entry.old_header, "void g()");
+            assert_eq!(
+                &text[usize::from(entry.range.start())..usize::from(entry.range.end())],
+                "void g(int n, int m)"
+            );
+        }
+    }
 
     #[test]
     fn maven_config_is_a_build_file_only_under_dot_mvn() {

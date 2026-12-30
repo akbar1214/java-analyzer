@@ -48,6 +48,30 @@ impl LineIndex {
         }
     }
 
+    /// 将普通行索引更新到替换 edit 后的文本。两侧各多看一行，处理 CRLF 的拆分和合并。
+    pub fn apply_edit(&mut self, edit: TextRange, text: &str) {
+        let first = self.line_col(edit.start()).line.saturating_sub(1) as usize;
+        let after = self.line_col(edit.end()).line as usize + 2;
+        let start = self.line_starts[first];
+        let len = TextSize::of(text);
+        let inserted = len - (self.len - edit.len());
+        let shift = |offset: TextSize| offset - edit.len() + inserted;
+        let end = self.line_starts.get(after).copied().map_or(len, shift);
+        let local = Self::new(&text[usize::from(start)..usize::from(end)]);
+        // 局部索引包含末尾换行之后的行首，替换时连同原来的这个行首一起换掉。
+        let stop = (after + 1).min(self.line_starts.len());
+        if inserted != edit.len() {
+            for offset in &mut self.line_starts[stop..] {
+                *offset = shift(*offset);
+            }
+        }
+        self.line_starts.splice(
+            first..stop,
+            local.line_starts.into_iter().map(|offset| start + offset),
+        );
+        self.len = len;
+    }
+
     /// 第一行的列从开头的 BOM 之后算起。调用方保证文本以 BOM 开头。
     pub fn after_bom(&self) -> LineIndex {
         let mut index = self.clone();
@@ -146,6 +170,25 @@ impl LineIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incremental_index_matches_rebuild_across_line_endings() {
+        let old = "a\r\n水\n\r😀\rb\nc\n";
+        for start in (0..=old.len()).filter(|&i| old.is_char_boundary(i)) {
+            for end in (start..=old.len()).filter(|&i| old.is_char_boundary(i)) {
+                for insert in ["", "\n", "\r", "\r\n", "😀\r水\n"] {
+                    let mut index = LineIndex::new(old);
+                    let mut text = old.to_owned();
+                    text.replace_range(start..end, insert);
+                    index.apply_edit(
+                        TextRange::new((start as u32).into(), (end as u32).into()),
+                        &text,
+                    );
+                    assert_eq!(index, LineIndex::new(&text), "{start}..{end} {insert:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn columns_after_a_byte_order_mark() {

@@ -2893,6 +2893,39 @@ fn documents_links_in_comments() {
 }
 
 #[test]
+fn batched_changes_shift_definition_across_utf16_and_crlf() {
+    let text = "class Main {\r\n    int field;\r\n    int get() { return field; }\r\n}";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/Main.java", text),
+    ]);
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("src/Main.java");
+    client.open(&url, text);
+    client.notify_raw("textDocument/didChange", json!({
+        "textDocument":{"uri":url,"version":2},
+        "contentChanges":[
+            {"range":{"start":{"line":1,"character":0},"end":{"line":1,"character":0}},"text":"\r\n/*😀*/"},
+            {"range":{"start":{"line":2,"character":14},"end":{"line":2,"character":19}},"text":"renamed"},
+            {"range":{"start":{"line":3,"character":23},"end":{"line":3,"character":28}},"text":"renamed"}
+        ]
+    }));
+    let result = client.request_raw(
+        "textDocument/definition",
+        json!({
+            "textDocument":{"uri":url},"position":{"line":3,"character":24}
+        }),
+    );
+    assert_eq!(
+        result,
+        json!([{"uri":url, "range":{
+            "start":{"line":2,"character":14}, "end":{"line":2,"character":21}
+        }}])
+    );
+    client.shutdown();
+}
+
+#[test]
 fn edited_signature_offers_to_update_usages() {
     const UPDATE: &str = "Update usages to the new signature";
     let project = manual_project();
