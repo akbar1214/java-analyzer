@@ -410,6 +410,30 @@ class User {
 }
 
 #[test]
+fn reference_receiver_scopes_preserve_shadowing() {
+    let fx = fixture(
+        r#"
+class A { void ping() {} }
+class B { void ping() {} }
+class Use {
+    void f(A first, B second) {
+        { A target = first;
+          target.ping(); // A
+        }
+        { B target = second;
+          target.ping(); // B
+        }
+    }
+}
+"#,
+    );
+    assert_eq!(
+        reference_lines(&fx, "ping() {}", false),
+        ["target.ping(); // A"]
+    );
+}
+
+#[test]
 fn unicode_escaped_identifiers_are_semantic_references() {
     let fx = fixture(
         r#"
