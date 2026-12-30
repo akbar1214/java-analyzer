@@ -51,7 +51,7 @@ pub(crate) fn module_info_diagnostics(db: &dyn Db, file: SourceFile, out: &mut V
     let Some(body) = module.body() else {
         return;
     };
-    let graph = hir::module_graph(db, hir::Platform::of_file(db, file));
+    let graph = hir::module_graph(db, file);
     let own = module.name().map(|name| name.text());
     let mut required: FxHashSet<String> = FxHashSet::default();
     for requires in body.requires() {
@@ -279,7 +279,7 @@ pub(crate) fn declared_package_diagnostics(
     let Some(access) = crate::module_access::module_access(db, file) else {
         return;
     };
-    let graph = hir::module_graph(db, hir::Platform::of_file(db, file));
+    let graph = hir::module_graph(db, file);
     let own = access.own();
     for info in graph.iter() {
         if info.name == own || !access.reads(&info.name) || !access.can_check_split_package(info) {
@@ -329,8 +329,10 @@ fn reaches(graph: &ModuleGraph, from: &str, target: &str) -> bool {
 fn resolve_type(db: &dyn Db, file: SourceFile, name: &ast::QualifiedName) -> Option<ClassId> {
     let platform = hir::Platform::of_file(db, file);
     let segments = name.segments();
-    hir::resolve_qualified_class_visible(db, file, &segments)
-        .or_else(|| hir::resolve_qualified_class(db, platform, &segments))
+    hir::resolve_qualified_class_visible(db, file, &segments).or_else(|| {
+        hir::resolve_qualified_class(db, platform, &segments)
+            .filter(|&class| !hir::only_in_library_file(db, file, class))
+    })
 }
 
 fn unresolved_type(name: &ast::QualifiedName, out: &mut Vec<Diagnostic>) {

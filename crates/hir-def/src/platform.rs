@@ -10,7 +10,9 @@
 
 use std::path::Path;
 
-use base_db::{workspace, Db, FileKind, ModuleId, ResourceFile, SourceFile, WindowScope};
+use base_db::{
+    workspace, Db, FileKind, ModuleId, Place, ResourceFile, SourceFile, WindowGroup, WindowScope,
+};
 use smol_str::SmolStr;
 
 use crate::{
@@ -162,9 +164,13 @@ fn containers_on<'a>(
 #[salsa::tracked(returns(clone))]
 fn loose_platform(db: &dyn Db, ws: base_db::Workspace, dir: SmolStr) -> u32 {
     let platforms = ws.platforms(db);
+    let group = WindowGroup::of(db, &Place::Loose(dir.clone()));
     let dir = Path::new(dir.as_str());
     let mut nearest = (0, 0);
     for (idx, module) in ws.project(db).modules.iter().enumerate() {
+        if !group.has_module(db, ModuleId(idx as u32)) {
+            continue;
+        }
         let platform = platforms.platform(ModuleId(idx as u32));
         let common = dir
             .components()

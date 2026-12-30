@@ -39,6 +39,8 @@ mod move_refactoring;
 #[cfg(test)]
 mod move_refactoring_tests;
 mod navigation;
+#[cfg(test)]
+mod reference_receiver_tests;
 mod references;
 mod rename;
 mod signature_help;
@@ -61,7 +63,8 @@ use std::{
 
 use base_db::{
     salsa::{self, Setter},
-    workspace, Db, FileEntry, ProjectGraph, ScopeContents, SourceFile, WindowFiles, WindowProject,
+    workspace, Db, FileEntry, ProjectGraph, ScopeContents, SourceFile, WindowFiles, WindowGroup,
+    WindowGroups, WindowProject,
 };
 use ide_db::RootDatabase;
 use rayon::prelude::*;
@@ -272,6 +275,17 @@ impl AnalysisHost {
                 scope.project(&host.db) == project && **scope.files(&host.db) == *files
             })
         };
+        let contents: Vec<_> = windows
+            .iter()
+            .map(|(_, project, files)| (&**project, &files.roots[..]))
+            .collect();
+        let groups = WindowGroups::new(&contents);
+        let ws = workspace(&self.db);
+        if *ws.window_groups(&self.db) != groups {
+            ws.set_window_groups(&mut self.db)
+                .with_durability(salsa::Durability::MEDIUM)
+                .to(groups);
+        }
         let previous = std::mem::take(&mut self.windows);
         // 先定下内容没变的，免得它们的范围被别的窗口改写
         let mut changed = Vec::new();
@@ -661,10 +675,16 @@ fn source_warmup_workers(file_count: usize) -> usize {
 }
 
 fn warm_source_declarations(db: &RootDatabase, files: &[(FileId, SourceFile)], workers: usize) {
+    let spring = beans::uses_spring(db, files);
     let warm = |db: &RootDatabase, files: &[(FileId, SourceFile)]| {
-        for (_, file) in files {
+        for &(_, file) in files {
             salsa::Database::unwind_if_revision_cancelled(db);
-            hir::item_tree(db, *file);
+            base_db::sharing_parse(file, || {
+                hir::item_tree(db, file);
+                if spring {
+                    beans::warm_bean_syntax(db, file);
+                }
+            });
         }
     };
     if workers == 1 {
@@ -773,7 +793,9 @@ impl Analysis {
             // 工作区在这里先加载，第一个 `springConfigAssociations` 请求就不用再等
             if ide_db::spring::workspace_has_spring_config(db) {
                 for platform in hir::Platform::all(db) {
-                    let _ = ide_db::spring_metadata::MetadataSet::load(db, platform);
+                    for group in WindowGroup::every(db) {
+                        let _ = ide_db::spring_metadata::MetadataSet::load(db, platform, group);
+                    }
                 }
             }
             (files.len(), symbols)
@@ -882,10 +904,16 @@ impl Analysis {
         from: Option<FileId>,
     ) -> Cancellable<Option<HoverResult>> {
         self.with_db(|db| {
-            let from = key_platform(db, from);
             if let DefKey::ConfigKey { key } = key {
-                return config_file::resolve_key(db, from, key);
+                let resource = from.and_then(|file| base_db::resource_file(db, file));
+                let group = match (resource, from) {
+                    (Some(resource), _) => WindowGroup::of_resource(db, &resource),
+                    (None, Some(file)) => beans::group_of_id(db, file),
+                    (None, None) => WindowGroup::ALL,
+                };
+                return config_file::resolve_key(db, key_platform(db, from), group, key);
             }
+            let from = key_platform(db, from);
             let def = ide_completion::resolve_definition(db, from, key)?;
             Some(hover::hover_for_definition(db, &def))
         })
@@ -947,6 +975,7 @@ impl Analysis {
                 &self.usages,
                 position,
                 include_declaration,
+                false,
             )
             .map(|mut refs| {
                 refs.extend(references::config_keys_of(db, self.scope, position));
@@ -971,11 +1000,13 @@ impl Analysis {
     }
 
     /// 语义查找用法（#181）：访问方式和用法种类，`scope` 可以排除打开的库源码。
+    /// `skip_unrelated_modules`: see [`ide_db::search::find_usages`]
     pub fn find_usages(
         &self,
         position: FilePosition,
         scope: UsagesScope,
         include_declaration: bool,
+        skip_unrelated_modules: bool,
     ) -> Cancellable<Option<FindUsages>> {
         self.with_db(|db| match Self::config_file(db, position.file_id) {
             Some(r) => config_file::find_all_refs(db, &r, position.offset, include_declaration)
@@ -990,6 +1021,7 @@ impl Analysis {
                 position,
                 scope,
                 include_declaration,
+                skip_unrelated_modules,
             )
             .map(|mut found| {
                 found
@@ -1583,7 +1615,8 @@ impl Analysis {
         })
     }
 
-    /// 一个 code lens 的数量。
+    /// 一个 code lens 的数量。The list of [`Self::find_all_refs`] can be longer: this one leaves out the
+    /// modules that cannot use the declaration.
     pub fn code_lens_count(
         &self,
         position: FilePosition,

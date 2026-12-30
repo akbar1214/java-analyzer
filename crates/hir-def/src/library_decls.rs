@@ -6,7 +6,8 @@
 //! - class 文件里的成员按名字和形参对到源码里的声明上，记进 `decl`，于是方法体可以推断、
 //!   声明处可以查引用；
 //! - 源码里有、class 文件里没有的成员（`ct.sym` 只保留公开 API，私有方法都被去掉了）补在末尾；
-//! - 只出现在库源码里的类（私有嵌套类、包私有的辅助类）也能按二进制名找到。
+//! - 只出现在库源码里的类（私有嵌套类、包私有的辅助类）也能按二进制名找到，但类路径已知的模块里的文件看不到它们：
+//!   打开一个文件不能让类路径多出一个类（见 [`only_in_library_file`]）。
 //!
 //! 库源码只读：这些类的 `is_source` 始终为 `false`，不参与工作区的类索引和诊断。
 
@@ -268,4 +269,140 @@ pub(crate) fn library_only_class(source: &ClassData) -> ClassData {
         is_source: false,
         ..source.clone()
     }
+}
+
+pub fn library_accessors(
+    db: &dyn Db,
+    class: ClassId,
+) -> Vec<(crate::MethodId, crate::FieldId, crate::AccessorKind)> {
+    let ClassKey::Library(class) = ClassKey::new(db, class) else {
+        return Vec::new();
+    };
+    library_accessors_tracked(db, class)
+}
+
+#[salsa::tracked(returns(clone))]
+fn library_accessors_tracked(
+    db: &dyn Db,
+    class: ClassRef,
+) -> Vec<(crate::MethodId, crate::FieldId, crate::AccessorKind)> {
+    let class = class.id(db);
+    if !matches!(
+        crate::class_origin(db, class),
+        Some(crate::ClassOrigin::Binary { .. })
+    ) {
+        return Vec::new();
+    }
+    let Some(data) = crate::class_data(db, class) else {
+        return Vec::new();
+    };
+    let Some((file, idx)) = open_library_source(db, class) else {
+        return Vec::new();
+    };
+    let tree = item_tree(db, file);
+    let Some(source) = tree.classes.get(idx as usize) else {
+        return Vec::new();
+    };
+    binary_accessor_pairs(&data, source)
+        .into_iter()
+        .map(|(method, field, kind)| {
+            (
+                crate::MethodId { class, idx: method },
+                crate::FieldId { class, idx: field },
+                kind,
+            )
+        })
+        .collect()
+}
+
+fn binary_accessor_pairs(
+    data: &ClassData,
+    source: &ClassData,
+) -> Vec<(u32, u32, crate::AccessorKind)> {
+    use crate::AccessorKind;
+
+    let mut pairs = Vec::new();
+    for (field_idx, field) in data.fields.iter().enumerate() {
+        let Some(source_field) = source.fields.iter().find(|candidate| {
+            candidate.name == field.name
+                && candidate.decl.is_some()
+                && !candidate.flags.contains(Modifiers::SYNTHETIC)
+        }) else {
+            continue;
+        };
+        let Some(source_type) = type_key(&source_field.ty) else {
+            continue;
+        };
+        if type_key(&field.ty).as_ref() != Some(&source_type)
+            || field.flags.is_static() != source_field.flags.is_static()
+        {
+            continue;
+        }
+        for (method_idx, method) in data.methods.iter().enumerate() {
+            let Some(generated) = source.methods.iter().find(|candidate| {
+                !candidate.is_constructor
+                    && candidate.flags.contains(Modifiers::SYNTHETIC)
+                    && candidate.decl == source_field.decl
+                    && candidate.name == method.name
+                    && params_match(&method.params, &candidate.params)
+            }) else {
+                continue;
+            };
+            if method.is_constructor
+                || method.flags.is_static() != field.flags.is_static()
+                || generated.flags.is_static() != source_field.flags.is_static()
+            {
+                continue;
+            }
+            let kind = if method.params.is_empty() && method.ret == field.ty {
+                AccessorKind::Getter
+            } else if method.params.len() == 1
+                && method.params[0].ty == field.ty
+                && !field.flags.is_final()
+                && !source_field.flags.is_final()
+                && (method.ret == TypeRef::Void
+                    || matches!(&method.ret, TypeRef::Class { name, .. } if name == &data.binary_name))
+            {
+                if AccessorKind::of(source_field, generated) == Some(AccessorKind::Wither) {
+                    AccessorKind::Wither
+                } else if method.ret == TypeRef::Void
+                    || generated.name.starts_with("set")
+                    || source.methods.iter().any(|getter| {
+                        getter.flags.contains(Modifiers::SYNTHETIC)
+                            && getter.decl == generated.decl
+                            && getter.name == generated.name
+                            && getter.params.is_empty()
+                    })
+                {
+                    AccessorKind::Setter
+                } else {
+                    continue;
+                }
+            } else {
+                continue;
+            };
+            pairs.push((method_idx as u32, field_idx as u32, kind));
+        }
+    }
+    pairs
+}
+
+/// Whether `from` cannot use `class` because only an open library file declares it: `from` is compiled
+/// with a known class path, and the class is neither there nor in the sources of the workspace.
+/// [`crate::lookup_class`] finds such a class whoever asks, so a diagnostic that asks whether a class
+/// exists has to leave it out. A nested class goes with its outermost class, as it does in an import.
+pub fn only_in_library_file(db: &dyn Db, from: SourceFile, class: ClassId) -> bool {
+    let platform = Platform::of_class(db, class);
+    let name = crate::outermost_class(db, class).binary_name(db);
+    !workspace(db)
+        .class_paths(db)
+        .view(platform.index())
+        .contains(&name)
+        && source_class_index(db, platform)
+            .get_with_kind(&name)
+            .is_none()
+        && library_source_index(db, platform)
+            .get(name.as_str())
+            .is_some()
+        && crate::visibility::has_known_class_path(db, from)
 }

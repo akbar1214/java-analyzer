@@ -9,7 +9,8 @@ use crate::{CompletionItem, CompletionItemKind, CompletionList};
 pub(crate) fn complete(db: &dyn Db, file: SourceFile, offset: TextSize) -> Option<CompletionList> {
     let (placeholder, module) = spring::property_at(db, file, offset)?;
     let mut items: Vec<CompletionItem> = Vec::new();
-    for property in spring::config_properties(db, module) {
+    let group = hir::window_group(db, file);
+    for property in spring::config_properties(db, module, group) {
         if let Some(existing) = items.iter_mut().find(|i| i.label == property.key) {
             // 多个配置文件（profile）里都有：说明里列出文件名
             if let Some(detail) = &mut existing.detail {
@@ -39,7 +40,7 @@ pub(crate) fn complete(db: &dyn Db, file: SourceFile, offset: TextSize) -> Optio
     }
     items.sort_by(|a, b| a.label.cmp(&b.label));
     // 配置元数据里已知、配置文件里还没写的键（有默认值或由框架提供），排在写过的键后面
-    let set = spring_metadata::MetadataSet::load(db, hir::Platform::of_file(db, file));
+    let set = spring_metadata::MetadataSet::load(db, hir::Platform::of_file(db, file), group);
     let written: rustc_hash::FxHashSet<String> =
         items.iter().map(|i| spring::canonical(&i.label)).collect();
     let mut known = Vec::new();

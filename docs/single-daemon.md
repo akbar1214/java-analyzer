@@ -125,9 +125,16 @@ A refactoring only changes files of the window that asked. If a project that use
 declaration is open only in another window, its files are left alone, as with a process per
 window. If the declaration itself is in such a project, the refactoring is refused.
 
-Not per window yet; these still see the projects of every window: Spring beans, events, AOP
-and configuration keys, the `@NullMarked` defaults behind null diagnostics, the resolution of
-files outside every module, and the module graph (`module-info.java`).
+Diagnostics and Spring navigation follow the file instead of the request, because their results
+are cached per file and shared by the windows: a file sees what the windows that have its module
+open have open (`base_db::WindowGroup`). This covers Spring beans, events, AOP and configuration
+keys, the `@NullMarked` defaults behind null diagnostics, the module graph
+(`module-info.java`), and the resolution of files outside every module, which belong to the
+windows whose roots contain them. If two windows share a module and one of them has more
+projects open, the shared module sees those too. A file outside every root still sees the
+projects of all windows. When source directories of two windows overlap, a file in both
+belongs to only one of them here.
+
 `crates/java-analyzer/src/tests/scope_guard.rs` lists every request, and the enumerations of
 the whole database that it recognises, with their state, and fails when a new one is missing.
 
