@@ -385,7 +385,7 @@ impl Session {
                 let promotion = eval::conditional_literal_promotion(&then, &other).or_else(|| {
                     let a = self.conditional_numeric_tag(cx, &then)?;
                     let b = self.conditional_numeric_tag(cx, &other)?;
-                    (a != b).then(|| if eval::widens_to(a, b) { b } else { a })
+                    eval::conditional_primitive_promotion(&then, a, &other, b)
                 });
                 let value = self.eval(cx, chosen)?;
                 match (promotion, value) {
@@ -449,14 +449,15 @@ impl Session {
         }
     }
 
-    /// For a conditional expression, obtain a definite primitive static
-    /// type without evaluating the branch. Restrict this to int/long/float/
-    /// double; narrow integral and boxed types have additional JLS rules.
-    /// Locals use their debug metadata; unknowns and fragment-local shadowing
-    /// stay conservative. No method or field value is read here.
+    /// Obtain a definite numeric primitive static type without evaluating
+    /// the branch. Literals, explicit primitive casts, primitive stack-frame
+    /// local metadata and pure primitive constant expressions are sufficient
+    /// for the conditional rules. Boxed types, unknown field/method results
+    /// and fragment-local shadowing stay conservative.
     fn conditional_numeric_tag(&self, cx: &Cx, expr: &ast::Expr) -> Option<u8> {
         let tag = match expr {
             ast::Expr::Literal(literal) => match literal.token()?.kind() {
+                SyntaxKind::CHAR_LITERAL => b'C',
                 SyntaxKind::INT_LITERAL => b'I',
                 SyntaxKind::LONG_LITERAL => b'J',
                 SyntaxKind::FLOAT_LITERAL => b'F',
@@ -464,21 +465,24 @@ impl Session {
                 _ => return None,
             },
             ast::Expr::ParenExpr(paren) => self.conditional_numeric_tag(cx, &paren.expr()?)?,
-            ast::Expr::UnaryExpr(unary)
-                if matches!(
-                    unary.op_token()?.kind(),
-                    SyntaxKind::PLUS | SyntaxKind::MINUS
-                ) =>
-            {
-                self.conditional_numeric_tag(cx, &unary.operand()?)?
+            ast::Expr::UnaryExpr(unary) => {
+                let op = unary.op_token()?.kind();
+                if !matches!(op, SyntaxKind::PLUS | SyntaxKind::MINUS | SyntaxKind::TILDE) {
+                    return None;
+                }
+                let tag = self.conditional_numeric_tag(cx, &unary.operand()?)?;
+                if matches!(tag, b'B' | b'S' | b'C') {
+                    b'I' // Unary numeric promotion.
+                } else if op == SyntaxKind::TILDE && matches!(tag, b'F' | b'D') {
+                    return None;
+                } else {
+                    tag
+                }
             }
-            ast::Expr::CastExpr(cast) => match cast.ty()?.syntax().text().to_string().as_str() {
-                "int" => b'I',
-                "long" => b'J',
-                "float" => b'F',
-                "double" => b'D',
-                _ => return None,
-            },
+            ast::Expr::CastExpr(cast) => eval::numeric_cast_tag(&cast.ty()?)?,
+            ast::Expr::BinaryExpr(_) => {
+                eval::primitive_tag(&eval::conditional_primitive_constant(expr)?)?
+            }
             ast::Expr::NameExpr(name) if cx.fragment.is_none() => {
                 let name = name.name_ref()?.text();
                 let locals = self.visible_locals(&cx.vm, &cx.frame).ok().flatten()?;
@@ -493,7 +497,7 @@ impl Session {
             }
             _ => return None,
         };
-        matches!(tag, b'I' | b'J' | b'F' | b'D').then_some(tag)
+        matches!(tag, b'B' | b'S' | b'C' | b'I' | b'J' | b'F' | b'D').then_some(tag)
     }
 
     /// 名字指的局部变量或字段。
@@ -838,31 +842,122 @@ impl Session {
     }
 
     fn eval_field_access(&mut self, cx: &mut Cx, access: &ast::FieldAccess) -> anyhow::Result<Val> {
-        if let Some(ast::Expr::SuperExpr(receiver)) = access.receiver() {
-            // Super field reads are lexical, unlike ordinary debugger
-            // field access which may fall back to the runtime class.
-            anyhow::ensure!(
-                receiver.qualifier().is_none(),
-                trs!(
-                    "不支持限定的 super 字段访问",
-                    "Qualified super field access is not supported"
-                )
-            );
-            let name = access.name_ref().context(incomplete())?.text();
-            return self.read_super_field(cx, &name);
-        }
         match self.field_access(cx, access, false)? {
             Access::Place(place) => self.read_place(cx, &place),
             Access::Val(val) => Ok(val),
         }
     }
 
-    /// Resolve an unqualified super field strictly in the lexical
+    /// Prove the named lexical enclosing receiver without invoking code in
+    /// the debuggee. Require a direct JDWP nested-type identity and a unique
+    /// synthetic outer reference at each hop, not just a binary-name prefix.
+    fn qualified_super_field_receiver(
+        &mut self,
+        cx: &mut Cx,
+        mut object: u64,
+        qualifier: &ast::Expr,
+    ) -> anyhow::Result<(u64, u64)> {
+        fn name_path(expr: &ast::Expr, out: &mut Vec<String>) -> Option<()> {
+            match expr {
+                ast::Expr::NameExpr(name) => out.push(name.name_ref()?.text().to_string()),
+                ast::Expr::FieldAccess(field) => {
+                    name_path(&field.receiver()?, out)?;
+                    out.push(field.name_ref()?.text().to_string());
+                }
+                _ => return None,
+            }
+            Some(())
+        }
+        let unsupported = || {
+            trs!(
+                "找不到可验证的限定 super 字段接收者",
+                "Cannot prove the enclosing receiver of qualified super field access"
+            )
+        };
+        let mut segments = Vec::new();
+        name_path(qualifier, &mut segments).with_context(unsupported)?;
+        let (first, rest) = segments.split_first().context(incomplete())?;
+        let vm = cx.vm.clone();
+        let previous = std::mem::replace(&mut cx.allow_invoke, false);
+        let resolved = self.resolve_simple_type_in_scope(cx, first, false);
+        cx.allow_invoke = previous;
+        let resolved = match resolved? {
+            Some(found) if rest.is_empty() => Some(found),
+            Some((_, signature)) => self.loaded_class_by_name(
+                &vm,
+                &format!(
+                    "{}{}{}",
+                    signature_to_type_name(&signature),
+                    '$',
+                    rest.join("$")
+                ),
+            )?,
+            None if !rest.is_empty() => self.loaded_class_by_name(&vm, &segments.join("."))?,
+            None => None,
+        };
+        let (target, _) = resolved.context(unsupported())?;
+        anyhow::ensure!(!vm.is_interface(target)?, unsupported());
+        let mut lexical = cx.frame.location.class;
+        for _ in 0..16 {
+            if lexical == target {
+                return Ok((lexical, object));
+            }
+            let signature = vm.class_signature(lexical)?;
+            let (outer_name, member_name) = signature
+                .strip_suffix(';')
+                .and_then(|name| name.rsplit_once('$'))
+                .context(unsupported())?;
+            anyhow::ensure!(
+                !member_name.is_empty() && !member_name.starts_with(|ch: char| ch.is_ascii_digit()),
+                unsupported()
+            );
+            let outer_signature = format!("{outer_name};");
+            let loader = vm.class_loader(lexical)?;
+            let mut outer = None;
+            for (_, candidate, status) in vm.classes_by_signature(&outer_signature)? {
+                if status & jdwp::CLASS_STATUS_PREPARED != 0
+                    && vm.class_loader(candidate)? == loader
+                    && vm.is_directly_nested_type(candidate, lexical)?
+                {
+                    anyhow::ensure!(outer.replace(candidate).is_none(), unsupported());
+                }
+            }
+            let outer = outer.context(unsupported())?;
+            let fields = vm.fields(lexical)?;
+            let mut references = fields.iter().filter(|field| {
+                field.name.starts_with("this$")
+                    && field.is_synthetic()
+                    && field.is_final()
+                    && !field.is_static()
+                    && field.signature == outer_signature
+            });
+            let field = references.next().context(unsupported())?;
+            anyhow::ensure!(references.next().is_none(), unsupported());
+            let values = vm.object_values(object, &[field.id])?;
+            object = values
+                .first()
+                .and_then(Value::object_id)
+                .context(unsupported())?;
+            anyhow::ensure!(
+                has_supertype_id(&vm, vm.object_type(object)?, outer)?,
+                unsupported()
+            );
+            lexical = outer;
+        }
+        bail!(unsupported())
+    }
+
+    /// Resolve a super field strictly in the lexical
     /// superclass chain. Interface candidates require a full Java member
     /// lookup and can conflict with inherited class members; do not guess.
-    /// Keep this on the read path rather than enabling super-field writes.
-    fn read_super_field(&self, cx: &Cx, name: &str) -> anyhow::Result<Val> {
-        let vm = &cx.vm;
+    /// Return the same lexical place for reads and explicit logpoint writes.
+    fn super_field_place(
+        &mut self,
+        cx: &mut Cx,
+        name: &str,
+        qualifier: Option<ast::Expr>,
+    ) -> anyhow::Result<Place> {
+        let vm = cx.vm.clone();
         let this = vm
             .this_object(cx.frame.thread, cx.frame.frame)?
             .object_id()
@@ -870,7 +965,10 @@ impl Session {
                 "静态方法里没有 super",
                 "There is no super in a static method"
             ))?;
-        let lexical = cx.frame.location.class;
+        let (lexical, this) = match qualifier {
+            Some(qualifier) => self.qualified_super_field_receiver(cx, this, &qualifier)?,
+            None => (cx.frame.location.class, this),
+        };
         let superclass = vm.superclass(lexical)?.context(trs!(
             "当前类没有父类",
             "The current class has no superclass"
@@ -913,7 +1011,11 @@ impl Session {
                 }
                 // The instance already exists. Reading the field through
                 // JDWP needs no method call or extra class initialization.
-                return field_value(vm, class, field.clone(), this);
+                return Ok(Place::Field {
+                    declaring: class,
+                    field: field.clone(),
+                    object: this,
+                });
             }
             // Before continuing to a more distant class, prove that no
             // nearer interface can contribute a competing field.
@@ -946,6 +1048,40 @@ impl Session {
     ) -> anyhow::Result<Access> {
         let name = access.name_ref().context(incomplete())?.text();
         let receiver_expr = operand(access.receiver())?;
+        if let ast::Expr::SuperExpr(receiver) = &receiver_expr {
+            // Never fall back to the receiver's runtime class for super.
+            anyhow::ensure!(
+                !defer_null_check || receiver.qualifier().is_none(),
+                trs!(
+                    "不支持限定的 super 字段赋值",
+                    "Qualified super field assignment is not supported"
+                )
+            );
+            let place = self.super_field_place(cx, &name, receiver.qualifier())?;
+            if defer_null_check {
+                let Place::Field {
+                    declaring, field, ..
+                } = &place
+                else {
+                    unreachable!("super lookup always returns a field");
+                };
+                // Erasure is sufficient for reading a field value but not
+                // for proving assignment compatibility to e.g. Base<T>.value.
+                // Query generic metadata only for new reference writes, not
+                // the existing hot read path. Final fields are rejected by
+                // assign_in_program before evaluating their RHS.
+                if !field.is_final() && !is_primitive_signature(&field.signature) {
+                    anyhow::ensure!(
+                        !cx.vm.field_has_generic_signature(*declaring, field.id)?,
+                        trs!(
+                            "不支持给泛型 super 字段赋值",
+                            "Generic super field assignment is not supported"
+                        )
+                    );
+                }
+            }
+            return Ok(Access::Place(place));
+        }
         let receiver = self.eval(cx, &receiver_expr)?;
         let vm = cx.vm.clone();
         match receiver {

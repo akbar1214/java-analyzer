@@ -543,6 +543,8 @@ pub struct LombokConfig {
     pub default_final: bool,
     /// `lombok.fieldDefaults.defaultPrivate`：没写 `@FieldDefaults(level = ...)` 时包级访问的实例字段是私有的
     pub default_private: bool,
+    /// `lombok.noArgsConstructor.extraPrivate`: add an extra private no-args constructor.
+    pub extra_private_no_args: bool,
     /// 工作区里（或源码根往上的目录里）某个 `lombok.config` 可能改变生成的构造器
     pub unknown_constructors: bool,
     /// 同上，可能改变生成的其他成员
@@ -570,12 +572,14 @@ impl LombokConfig {
                 continue;
             }
             // Imported config files may override inherited values. Until imports
-            // are resolved, do not infer an instance logger from an older file.
+            // are resolved, do not infer an instance logger or an extra
+            // private constructor from an older file.
             if line
                 .strip_prefix("import")
                 .is_some_and(|rest| rest.starts_with(char::is_whitespace))
             {
                 self.log_field_is_instance = false;
+                self.extra_private_no_args = false;
                 continue;
             }
             let cleared = line.strip_prefix("clear");
@@ -593,6 +597,7 @@ impl LombokConfig {
                     "lombok.fieldnameconstants.uppercase" => self.uppercase_constants = false,
                     "lombok.fielddefaults.defaultfinal" => self.default_final = false,
                     "lombok.fielddefaults.defaultprivate" => self.default_private = false,
+                    "lombok.noargsconstructor.extraprivate" => self.extra_private_no_args = false,
                     _ => {}
                 }
                 continue;
@@ -648,6 +653,9 @@ impl LombokConfig {
                 ("lombok.fielddefaults.defaultprivate", '=') => {
                     self.default_private = raw.eq_ignore_ascii_case("true")
                 }
+                ("lombok.noargsconstructor.extraprivate", '=') => {
+                    self.extra_private_no_args = raw.eq_ignore_ascii_case("true")
+                }
                 _ => {}
             }
         }
@@ -688,6 +696,8 @@ pub(crate) fn config_key(key: &str) -> String {
 /// 降级时收集的、`ClassData` 里没有而 Lombok 需要的信息。
 #[derive(Default)]
 pub(crate) struct LombokInput {
+    /// Config enabled and superclass spelled as Object, java.lang.Object, or omitted.
+    pub(crate) extra_private_no_args: bool,
     pub(crate) class: Vec<SmolStr>,
     pub(crate) fields: Vec<FieldExtra>,
     pub(crate) builder_methods: Vec<BuilderMethod>,
@@ -2051,6 +2061,18 @@ pub(crate) fn apply(
         if class_builder && implied {
             add_constructor(data, to_params(&builder_args), Level::Package, None);
         }
+        // Lombok can add a private zero-argument constructor even if another
+        // constructor is handwritten or synthesized. An already present
+        // zero-argument constructor keeps its own visibility. Explicit
+        // constructor annotations can make the result depend on handler order;
+        // do not guess those cases.
+        if data.kind == ClassKind::Class
+            && input.extra_private_no_args
+            && (is_data ^ is_value)
+            && !ctor_annotation
+        {
+            add_constructor(data, Vec::new(), Level::Private, None);
+        }
 
         // `@StandardException`：异常的四个标准构造器
         if data.kind == ClassKind::Class && has(&class_ann, "StandardException") {
@@ -2994,6 +3016,126 @@ mod tests {
             tree.classes.iter().filter(|c| c.name == "KBuilder").count(),
             1
         );
+    }
+
+    #[test]
+    fn configured_extra_private_no_args_constructors() {
+        let source = r#"
+            @lombok.Data class DataFinal { final int x; }
+            @lombok.Value class ValueFinal { String x; }
+            @lombok.Data class DataMutable { String x; }
+            @lombok.Value class Empty {}
+            @lombok.Data class Explicit { final int x; Explicit(int x) { this.x = x; } }
+            @lombok.Data class ExplicitZero { final int x; ExplicitZero() { x = 1; } }
+            @lombok.Data @lombok.NoArgsConstructor(force = true) class ExplicitNoArgs { final int x; }
+            @lombok.Data @lombok.RequiredArgsConstructor class Required { final int x; }
+            @lombok.Value @lombok.AllArgsConstructor class AllNonzero { String x; }
+            @lombok.Data @lombok.NoArgsConstructor(access = lombok.AccessLevel.NONE)
+            class DisabledNoArgs { final int x; DisabledNoArgs(int x) { this.x = x; } }
+            @lombok.Value @lombok.Builder class ValueBuilder { String x; }
+            @lombok.Data @lombok.Builder class EmptyBuilder {}
+            @lombok.Data @lombok.experimental.SuperBuilder class SuperBuilt { final int x; }
+            class Base {}
+            @lombok.Data class Sub extends Base { final int x; }
+            @lombok.Data class SimpleObject extends Object { final int x; }
+            @lombok.Data class ExplicitObject extends java.lang.Object { final int x; }
+            @lombok.Getter class GetterOnly { final int x; GetterOnly(int x) { this.x = x; } }
+            @lombok.Data(staticConstructor = "of") class StaticFactory { final int x; }
+            @lombok.Data class Varargs { final int x; Varargs(int... xs) { x = xs.length; } }
+        "#;
+        let lower = |config: &super::LombokConfig| {
+            let root = CompilationUnit::parse(source).tree();
+            let (tree, _) = crate::lower::lower_file_with(&root, || "A.java".into(), config);
+            tree
+        };
+        // Compare visibility and arity to Lombok 1.18.48's actual class files.
+        use Visibility::{Package, Private, Protected, Public};
+        type ConstructorCase = (&'static str, &'static [(usize, Visibility)], bool);
+        let cases: &[ConstructorCase] = &[
+            ("DataFinal", &[(1, Public)], true),
+            ("ValueFinal", &[(1, Public)], true),
+            ("DataMutable", &[(0, Public)], false),
+            ("Empty", &[(0, Public)], false),
+            ("Explicit", &[(1, Package)], true),
+            ("ExplicitZero", &[(0, Package)], false),
+            ("ExplicitNoArgs", &[(0, Public)], false),
+            ("Required", &[(1, Public)], false),
+            ("AllNonzero", &[(1, Public)], false),
+            ("DisabledNoArgs", &[(1, Package)], false),
+            ("ValueBuilder", &[(1, Package)], true),
+            ("EmptyBuilder", &[(0, Package)], false),
+            ("SuperBuilt", &[(1, Protected)], true),
+            ("Sub", &[(1, Public)], false),
+            ("SimpleObject", &[(1, Public)], true),
+            ("ExplicitObject", &[(1, Public)], true),
+            ("GetterOnly", &[(1, Package)], false),
+            ("StaticFactory", &[(1, Private)], true),
+            ("Varargs", &[(1, Package)], true),
+        ];
+        let check = |config: &super::LombokConfig, enabled: bool| {
+            let tree = lower(config);
+            for (name, ordinary, extra) in cases {
+                let class = tree.classes.iter().find(|c| c.name == *name).unwrap();
+                let mut actual: Vec<_> = class
+                    .methods
+                    .iter()
+                    .filter(|m| m.is_constructor)
+                    .map(|m| (m.params.len(), m.flags.visibility()))
+                    .collect();
+                let mut expected = ordinary.to_vec();
+                if enabled && *extra {
+                    expected.push((0, Private));
+                }
+                actual.sort_by_key(|v| v.0);
+                expected.sort_by_key(|v| v.0);
+                assert_eq!(actual, expected, "{name}");
+            }
+        };
+        let mut config = super::LombokConfig::default();
+        check(&config, false);
+        config.apply_file("lombok.noArgsConstructor.extraPrivate = true");
+        check(&config, true);
+        config.apply_file("LOMBOK.NOARGSCONSTRUCTOR.EXTRAPRIVATE = FaLsE");
+        check(&config, false);
+        config.apply_file("LOMBOK.NOARGSCONSTRUCTOR.EXTRAPRIVATE = TRUE");
+        check(&config, true);
+        config.apply_file("clear lombok.noArgsConstructor.extraPrivate");
+        check(&config, false);
+        config.apply_file(r#"lombok.noArgsConstructor.extraPrivate = "true""#);
+        check(&config, false);
+        config.apply_file("lombok.noArgsConstructor.extraPrivate = true");
+        config.apply_file("import unknown.config");
+        check(&config, false);
+        config.apply_file("import unknown.config\nlombok.noArgsConstructor.extraPrivate = true");
+        check(&config, true);
+    }
+
+    #[test]
+    fn extra_private_no_args_requires_plain_object_superclass() {
+        let source = r#"
+            @lombok.Data class Qualified extends java /* comment */ .lang.Object { final int x; }
+            @lombok.Data class Annotated extends @T Object { final int x; }
+            @lombok.Data class OtherObject extends other.Object { final int x; }
+        "#;
+        let mut config = super::LombokConfig::default();
+        config.apply_file("lombok.noArgsConstructor.extraPrivate = true");
+        let root = CompilationUnit::parse(source).tree();
+        let (tree, _) = crate::lower::lower_file_with(&root, || "A.java".into(), &config);
+        for (name, expected) in [
+            ("Qualified", true),
+            ("Annotated", false),
+            ("OtherObject", false),
+        ] {
+            let class = tree.classes.iter().find(|c| c.name == name).unwrap();
+            assert_eq!(
+                class
+                    .methods
+                    .iter()
+                    .any(|m| m.is_constructor && m.params.is_empty()),
+                expected,
+                "{name}"
+            );
+        }
     }
 
     #[test]
