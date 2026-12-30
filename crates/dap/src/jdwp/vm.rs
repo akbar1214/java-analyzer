@@ -40,6 +40,7 @@ mod cmd {
     pub const RT_STATUS: (u8, u8) = (2, 9);
     pub const RT_INTERFACES: (u8, u8) = (2, 10);
     pub const RT_CLASS_OBJECT: (u8, u8) = (2, 11);
+    pub const RT_SIGNATURE_WITH_GENERIC: (u8, u8) = (2, 13);
     pub const RT_FIELDS_WITH_GENERIC: (u8, u8) = (2, 14);
     pub const CT_SUPERCLASS: (u8, u8) = (3, 1);
     pub const CT_SET_VALUES: (u8, u8) = (3, 2);
@@ -49,6 +50,7 @@ mod cmd {
     pub const IT_INVOKE_METHOD: (u8, u8) = (5, 1);
     pub const M_LINE_TABLE: (u8, u8) = (6, 1);
     pub const M_VARIABLE_TABLE: (u8, u8) = (6, 2);
+    pub const M_VARIABLE_TABLE_WITH_GENERIC: (u8, u8) = (6, 5);
     pub const OR_REFERENCE_TYPE: (u8, u8) = (9, 1);
     pub const OR_GET_VALUES: (u8, u8) = (9, 2);
     pub const OR_SET_VALUES: (u8, u8) = (9, 3);
@@ -1424,6 +1426,43 @@ impl Vm {
             .borrow_mut()
             .insert((class, method), vars.clone());
         Ok(vars)
+    }
+
+    /// 局部变量的泛型签名：`(代码下标, 槽, 签名)`。类型里没有泛型的变量不在里面。
+    pub fn generic_variables(
+        &self,
+        class: u64,
+        method: u64,
+    ) -> anyhow::Result<Vec<(u64, i32, String)>> {
+        let mut w = self.writer();
+        w.ref_type(class).method(method);
+        let data = self.send(cmd::M_VARIABLE_TABLE_WITH_GENERIC, w.finish())?;
+        let mut r = Reader::new(&data, self.sizes);
+        let _arg_count = r.i32()?;
+        let n = r.count()?;
+        let mut variables = Vec::new();
+        for _ in 0..n {
+            let index = r.u64()?;
+            let _name = r.string()?;
+            let _signature = r.string()?;
+            let generic = r.string()?;
+            let _length = r.i32()?;
+            let slot = r.i32()?;
+            if !generic.is_empty() {
+                variables.push((index, slot, generic));
+            }
+        }
+        Ok(variables)
+    }
+
+    /// 类的泛型签名；不是泛型、父类型也没有类型实参时为空。
+    pub fn class_generic_signature(&self, class: u64) -> anyhow::Result<String> {
+        let mut w = self.writer();
+        w.ref_type(class);
+        let data = self.send(cmd::RT_SIGNATURE_WITH_GENERIC, w.finish())?;
+        let mut r = Reader::new(&data, self.sizes);
+        let _signature = r.string()?;
+        r.string()
     }
 
     pub fn static_values(&self, class: u64, fields: &[u64]) -> anyhow::Result<Vec<Value>> {

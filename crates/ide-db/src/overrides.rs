@@ -190,20 +190,37 @@ pub fn overridden_methods_of(db: &dyn Db, src: &OverrideSource<'_>) -> Overridde
                     let erased = sup.erasure(db, platform);
                     !erased.contains_unknown() && same_ty(db, platform, own, &erased)
                 });
-            // 原始类型只擦除泛型类自己的成员（javac `Types.memberType`）：非泛型顶层类的非泛型方法
-            // 经由原始类型继承时签名照原样，`new Raw() { void decode(List<Object> out) }` 仍覆写它。
+            // 原始类型只擦除泛型类自己的成员（javac `Types.memberType`）：非泛型类型的方法经由原始类型
+            // 继承时签名照原样，`new Raw() { void decode(List<Object> out) }` 仍覆写它。泛型方法还要
+            // 类型参数按位置的上界相同。
             // 只补上覆写关系；返回类型等后续检查仍按擦除后的签名，和以前一样宽松。
-            let unerased =
-                !exact
-                    && !by_erasure
-                    && erase
-                    && !own_generic
-                    && candidate.type_params.is_empty()
-                    && owner_data.type_params.is_empty()
-                    && owner_data.outer.is_none()
-                    && src.params.iter().zip(&super_sig.params).all(|(own, sup)| {
-                        !sup.contains_unknown() && same_ty(db, platform, own, sup)
-                    });
+            let same_bounds = || {
+                let Some(method) = src.method.filter(|_| own_generic) else {
+                    return !own_generic;
+                };
+                (0..src.n_type_params as u32).all(|idx| {
+                    let bounds = |method| {
+                        let owner = GenericOwner::Method(method);
+                        hir::type_param_bounds(db, hir::TypeParamId { owner, idx })
+                    };
+                    let (own, sup) = (bounds(method), bounds(candidate_id));
+                    own.len() == sup.len()
+                        && own
+                            .iter()
+                            .zip(sup.iter())
+                            .all(|(own, sup)| same_ty(db, platform, own, &sup.subst(&subst)))
+                })
+            };
+            let unerased = !exact
+                && !by_erasure
+                && erase
+                && candidate.type_params.len() == src.n_type_params
+                && owner_data.type_params.is_empty()
+                && (owner_data.outer.is_none() || owner_data.is_interface())
+                && src.params.iter().zip(&super_sig.params).all(|(own, sup)| {
+                    !sup.contains_unknown() && same_ty(db, platform, own, &sup.subst(&subst))
+                })
+                && same_bounds();
             if exact || by_erasure || unerased {
                 res.methods.push(OverriddenMethod {
                     method: candidate_id,

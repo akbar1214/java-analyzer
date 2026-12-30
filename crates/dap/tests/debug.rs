@@ -7523,9 +7523,6 @@ fn unsupported_fragments_are_rejected_before_running() {
         ),
         ("final int k = 1; k++;", "final variable `k`"),
         ("for (final int n : nums) n++;", "final variable `n`"),
-        ("Runnable r = () -> touch();", "lambdas"),
-        ("list.forEach(x -> touch());", "lambdas"),
-        ("Runnable r = Main::touch;", "method references"),
         ("Object o = new Object() { };", "anonymous classes"),
         ("switch (count) { case 3: touch(); }", "`switch`"),
         ("int x = switch (count) { default -> 1; };", "`switch`"),
@@ -7999,7 +7996,7 @@ fn only_evaluate_requests_run_fragments() {
             "Assignment is not supported (change variables in the Variables view)",
         ),
         ("count++", "Increment and decrement are not supported"),
-        ("() -> 1", "Lambdas and method references are not supported"),
+        ("() -> 1", "Compilation failed: "),
         (
             "switch (count) { default -> 1; }",
             "Switch expressions are not supported",
@@ -10121,4 +10118,312 @@ public class ZonedTimes {
         client.finish();
     }
     std::fs::remove_dir_all(&dir).ok();
+}
+
+const LAMBDA_JAVA: &str = r#"package demo;
+
+import java.util.*;
+import java.util.function.*;
+import static java.util.stream.Collectors.joining;
+
+public class Shop<T> {
+    private final List<Item> items = new ArrayList<>();
+    private int limit = 2;
+    static int calls;
+    T extra;
+
+    private boolean big(Item item) { return item.count > limit; }
+    private static String tag(String text) { return "<" + text + ">"; }
+    String scopeMethod() { return "scope"; }
+    static void touch() { calls++; }
+    static int spin() { while (true) { } }
+
+    private static class Item {
+        private final String name;
+        private int count;
+        Item(String name, int count) { this.name = name; this.count = count; }
+        private String label() { return name + count; }
+    }
+
+    public static class Open {
+        public final int size;
+        public Open(int size) { this.size = size; }
+        public int size() { return size; }
+    }
+
+    class Counter {
+        int base = 10;
+        void run(int step) {
+            System.out.println(step + limit); // inner
+        }
+    }
+
+    void sell(Map<String, List<Integer>> orders, String prefix) {
+        List<Open> open = Arrays.asList(new Open(1), new Open(5));
+        List<T> extras = new ArrayList<>();
+        int[] numbers = {3, 1, 2};
+        System.out.println(prefix); // method
+        Runnable later = () -> {
+            System.out.println(prefix + limit); // lambda
+        };
+        later.run();
+        new Counter().run(4);
+    }
+
+    public static void main(String[] args) {
+        Shop<String> shop = new Shop<>();
+        shop.items.add(new Item("pen", 1));
+        shop.items.add(new Item("ink", 5));
+        Map<String, List<Integer>> orders = new TreeMap<>();
+        orders.put("a", Arrays.asList(1, 2));
+        orders.put("b", Arrays.asList(3));
+        shop.sell(orders, "p");
+        System.out.println("done"); // static
+        System.out.println("last line");
+    }
+}
+"#;
+
+/// `evaluate` 请求（监视）的结果。
+fn watch(client: &mut Client, frame: i64, expression: &str) -> String {
+    let response = client.response(
+        "evaluate",
+        json!({"expression": expression, "frameId": frame, "context": "watch"}),
+    );
+    match response["body"]["result"].as_str() {
+        Some(result) if response["success"] == json!(true) => result.to_owned(),
+        _ => format!(
+            "error: {}",
+            response["message"].as_str().unwrap_or_default()
+        ),
+    }
+}
+
+fn stop_at_lambda_test(jdk: &Path, name: &str) -> (Client, PathBuf, i64) {
+    let dir = temp_dir(name);
+    let source = dir.join("src/demo/Shop.java");
+    write(&source, LAMBDA_JAVA);
+    let out = dir.join("out");
+    javac(jdk, &out, &[&source]);
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({
+            "mainClass": "demo.Shop",
+            "projectRoot": dir,
+            "sourcePaths": [dir.join("src")],
+            "classPaths": [out],
+            "javaExec": java(jdk),
+        }),
+    );
+    client.wait_event("initialized");
+    let lines: Vec<Value> = ["// method", "// lambda", "// inner", "// static"]
+        .iter()
+        .map(|mark| json!({"line": line_of(LAMBDA_JAVA, mark)}))
+        .collect();
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": source}, "breakpoints": lines}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    (client, dir, thread)
+}
+
+#[test]
+fn lambdas_and_method_references_are_compiled() {
+    let jdk = require_jdk!();
+    let nestmates = jdk_version(&jdk) >= 15;
+    let (mut client, dir, thread) = stop_at_lambda_test(&jdk, "lambda_evaluate");
+    let (frame, ..) = client.top_frame(thread);
+    for (expression, expected) in [
+        // 局部变量带着泛型
+        ("orders.values().stream().mapToInt(v -> v.size()).sum()", "3"),
+        ("orders.entrySet().stream().map(e -> e.getKey() + e.getValue().get(0)).collect(joining(\",\"))", "\"a1,b3\""),
+        ("open.stream().filter(o -> o.size > 2).count()", "1"),
+        ("open.stream().mapToInt(Open::size).max().getAsInt()", "5"),
+        ("Arrays.stream(numbers).map(n -> n * 2).sum()", "12"),
+        ("extras.stream().filter(e -> e != null).count()", "0"),
+        // 接收者是变量或 this 的方法引用
+        ("Function<String, String> f = prefix::concat; f.apply(\"q\")", "\"pq\""),
+        ("Supplier<String> s = this::scopeMethod; s.get()", "\"scope\""),
+        // 片段里的名字遮蔽外面的
+        ("int total = 0; for (int n : numbers) total += n; int sum = total; Supplier<Integer> s = () -> sum; return s.get();", "6"),
+        ("Function<Integer, Integer> f = limit -> limit + 1; f.apply(1)", "2"),
+        // 最后调用的是 void 方法，或者没有值
+        ("Runnable r = Shop::touch; r.run();", "void"),
+        ("calls", "1"),
+        ("Runnable r = () -> touch(); r.run(); calls", "2"),
+        ("Supplier<Object> s = () -> null; s.get()", "null"),
+    ] {
+        assert_eq!(watch(&mut client, frame, expression), expected, "{expression}");
+    }
+    let private = [
+        (
+            "items.stream().filter(i -> big(i)).map(i -> tag(i.label())).collect(joining())",
+            "\"<ink5>\"",
+        ),
+        (
+            "items.stream().map(Item::label).collect(joining(\"-\"))",
+            "\"pen1-ink5\"",
+        ),
+        ("Supplier<Integer> s = () -> this.limit; s.get()", "2"),
+    ];
+    for (expression, expected) in private {
+        let result = watch(&mut client, frame, expression);
+        if nestmates {
+            assert_eq!(result, expected, "{expression}");
+        } else {
+            assert!(result.contains("private"), "{expression}: {result}");
+        }
+    }
+    for (expression, expected) in [
+        ("open.stream().map(o -> o.missing).count()", "Compilation failed: cannot find symbol: variable missing"),
+        ("Runnable r = () -> { }; prefix = \"x\"; r.run();", "Compilation failed: final parameter prefix may not be assigned"),
+        ("open.stream().map(o -> { throw new IllegalStateException(\"no\"); }).count() + open.stream().mapToInt(o -> { throw new IllegalStateException(\"no\"); }).sum()", "Threw exception java.lang.IllegalStateException: no"),
+        ("Supplier<Integer> s = () -> spin(); s.get()", "timed out"),
+        ("Comparator<String> c = new Comparator<String>() { public int compare(String a, String b) { return 0; } }; Runnable r = () -> { };", "anonymous classes"),
+    ] {
+        let (frame, ..) = client.top_frame(thread);
+        let result = watch(&mut client, frame, expression);
+        assert!(result.starts_with("error: ") && result.contains(expected), "{expression}: {result}");
+    }
+    // 悬停不执行
+    let (frame, ..) = client.top_frame(thread);
+    let hover = client.response(
+        "evaluate",
+        json!({"expression": "open.stream().map(o -> o.size)", "frameId": frame, "context": "hover"}),
+    );
+    assert_eq!(hover["success"], json!(false), "{hover}");
+
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_stopped("breakpoint");
+    let (frame, ..) = client.top_frame(thread);
+    assert_eq!(
+        watch(
+            &mut client,
+            frame,
+            "Supplier<String> s = () -> prefix + scopeMethod(); s.get()"
+        ),
+        "\"pscope\""
+    );
+
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_stopped("breakpoint");
+    let (frame, ..) = client.top_frame(thread);
+    for expression in [
+        "Supplier<String> s = () -> base + step + scopeMethod(); s.get()",
+        "Supplier<String> s = () -> this.base + step + Shop.this.scopeMethod(); s.get()",
+    ] {
+        assert_eq!(
+            watch(&mut client, frame, expression),
+            "\"14scope\"",
+            "{expression}"
+        );
+    }
+
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_stopped("breakpoint");
+    let (frame, ..) = client.top_frame(thread);
+    // issue #953：片段里的 lambda 调用另一个 lambda
+    let fragment = "Function<String, String> convert = (input) -> {\n    if (input == null) return \"\";\n    else return \"hello \" + input;\n};\nRunnable run = () -> {\n    String welcome = convert.apply(\"alice\");\n    System.out.println(welcome);\n};\nSystem.out.println(shop.scopeMethod());\nrun.run()";
+    assert_eq!(watch(&mut client, frame, fragment), "void");
+    let result = watch(
+        &mut client,
+        frame,
+        "Supplier<Object> s = () -> this; s.get()",
+    );
+    assert!(result.contains("`this` is not available here"), "{result}");
+
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_event("terminated");
+    assert!(
+        client.output.contains("scope\nhello alice"),
+        "{}",
+        client.output
+    );
+    client.finish();
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// 和 Spring Boot 的可执行 jar 一样：类路径上只有启动器，程序的类由它自己的类加载器加载。
+/// 编译时用工程模型里的输出目录。
+#[test]
+fn lambdas_work_in_classes_of_a_custom_class_loader() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("lambda_loader");
+    write(
+        &dir.join("pom.xml"),
+        "<project><modelVersion>4.0.0</modelVersion><groupId>demo</groupId><artifactId>app</artifactId><version>1</version></project>",
+    );
+    let app = dir.join("src/main/java/demo/App.java");
+    let app_text = r#"package demo;
+
+import java.util.*;
+
+public class App {
+    private static class Base { }
+    static class Service extends Base {
+        final List<String> names = new ArrayList<>(Arrays.asList("b", "a"));
+        void handle() {
+            System.out.println(names); // breakpoint
+        }
+    }
+
+    public static void main(String[] args) {
+        new Service() { }.handle();
+    }
+}
+"#;
+    write(&app, app_text);
+    let launcher = dir.join("launcher/Launcher.java");
+    write(
+        &launcher,
+        r#"import java.net.*;
+import java.nio.file.*;
+
+public class Launcher {
+    public static void main(String[] args) throws Exception {
+        URL[] urls = { Paths.get(args[0]).toUri().toURL() };
+        ClassLoader loader = new URLClassLoader(urls, Launcher.class.getClassLoader());
+        loader.loadClass("demo.App").getMethod("main", String[].class).invoke(null, (Object) args);
+    }
+}
+"#,
+    );
+    let classes = dir.join("target/classes");
+    javac(&jdk, &classes, &[&app]);
+    let out = dir.join("launcher/out");
+    javac(&jdk, &out, &[&launcher]);
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({
+            "mainClass": "Launcher",
+            "projectRoot": dir,
+            "classPaths": [out],
+            "args": [classes],
+            "javaExec": java(&jdk),
+        }),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": app}, "breakpoints": [{"line": line_of(app_text, "// breakpoint")}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, ..) = client.top_frame(thread);
+    assert_eq!(
+        watch(
+            &mut client,
+            frame,
+            "names.stream().map(n -> n + n).sorted().findFirst().get()"
+        ),
+        "\"aa\""
+    );
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_event("terminated");
+    client.finish();
+    std::fs::remove_dir_all(dir).ok();
 }

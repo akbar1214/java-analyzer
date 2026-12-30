@@ -438,7 +438,7 @@ impl Session {
 
     /// 名字依次在片段的局部变量、栈帧的局部变量、`this` 和外层实例的字段、当前类的静态字段里找，
     /// 然后当作类型名。
-    fn eval_name(&mut self, cx: &mut Cx, name: &str) -> anyhow::Result<Val> {
+    pub(crate) fn eval_name(&mut self, cx: &mut Cx, name: &str) -> anyhow::Result<Val> {
         if let Some(value) = cx.fragment.as_ref().and_then(|f| f.read(name)) {
             return value;
         }
@@ -1999,7 +1999,7 @@ impl Session {
     }
 
     /// 没有连接的类 JDWP 查不了成员和接口；反射取字段会连接它，但不初始化。
-    fn link_class(&mut self, cx: &mut Cx, class_object: u64) -> anyhow::Result<()> {
+    pub(crate) fn link_class(&mut self, cx: &mut Cx, class_object: u64) -> anyhow::Result<()> {
         let class = loaded_class(&cx.vm, CLASS)?.context(incomplete())?;
         let method = cx
             .vm
@@ -2031,7 +2031,7 @@ impl Session {
 
     /// An explicit static field write must also account for classes prepared
     /// by the debuggee itself, not only those passively loaded by the adapter.
-    fn initialize_if_needed(&mut self, cx: &mut Cx, class: u64) -> anyhow::Result<()> {
+    pub(crate) fn initialize_if_needed(&mut self, cx: &mut Cx, class: u64) -> anyhow::Result<()> {
         let vm = cx.vm.clone();
         if !vm.is_initialized(class)? {
             anyhow::ensure!(
@@ -2049,7 +2049,11 @@ impl Session {
     }
 
     /// 签名对应的已加载类；数组和包装类型这类签名直接查，类名不需要解析。
-    fn class_by_signature(&mut self, cx: &mut Cx, signature: &str) -> anyhow::Result<Option<u64>> {
+    pub(crate) fn class_by_signature(
+        &mut self,
+        cx: &mut Cx,
+        signature: &str,
+    ) -> anyhow::Result<Option<u64>> {
         if let Some(class) = loaded_class(&cx.vm, signature)? {
             return Ok(Some(class));
         }
@@ -2804,7 +2808,12 @@ impl Session {
     }
 
     /// 新建数组：数组类型已经加载时直接创建，否则用 `java.lang.reflect.Array.newInstance`。
-    fn new_array(&mut self, cx: &mut Cx, signature: &str, length: i32) -> anyhow::Result<Value> {
+    pub(crate) fn new_array(
+        &mut self,
+        cx: &mut Cx,
+        signature: &str,
+        length: i32,
+    ) -> anyhow::Result<Value> {
         self.check_deadline(cx)?;
         let vm = cx.vm.clone();
         // JNI NewObjectArray can initialize the bottom reference class.
@@ -3414,7 +3423,7 @@ impl Session {
     // ---------------------------------------------------------------
 
     /// 执行调用；抛出异常时报错（带异常类型和消息），返回的对象禁止回收。
-    fn invoke(&mut self, cx: &mut Cx, invoke: Invoke) -> anyhow::Result<Value> {
+    pub(crate) fn invoke(&mut self, cx: &mut Cx, invoke: Invoke) -> anyhow::Result<Value> {
         anyhow::ensure!(
             cx.allow_invoke,
             trs!("悬停时不调用方法", "Methods are not called while hovering")

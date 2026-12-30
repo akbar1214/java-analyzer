@@ -214,6 +214,8 @@ pub struct Session {
     pub(crate) pinned_before: HashMap<u64, i32>,
     /// 代码片段加载、还没有初始化的类
     pub(crate) uninitialized: HashSet<u64>,
+    /// 编译执行的求值（用到 lambda 或方法引用的代码）
+    pub(crate) compiled: crate::compiled::Compiled,
     /// 正在回答悬停求值：结果里的集合不按元素展开（展开要调用方法）
     pub(crate) hovering: bool,
     pub(crate) vm: Option<Rc<Vm>>,
@@ -283,6 +285,7 @@ impl Session {
             pinned: HashMap::new(),
             pinned_before: HashMap::new(),
             uninitialized: HashSet::new(),
+            compiled: Default::default(),
             hovering: false,
             vm: None,
             debuggee: None,
@@ -678,6 +681,12 @@ impl Session {
         class_path: &[String],
         module_paths: &[String],
     ) {
+        self.compiled.project_class_path = graph
+            .modules
+            .iter()
+            .flat_map(|module| module.output_dirs.iter().map(|dir| dir.path.clone()))
+            .chain(graph.libraries.iter().map(|lib| lib.jar.clone()))
+            .collect();
         let mut roots: Vec<PathBuf> = extra.to_vec();
         roots.extend(graph.all_source_roots());
         let mut archives: Vec<PathBuf> = graph
@@ -723,6 +732,7 @@ impl Session {
     fn connect(&mut self, stream: TcpStream, start_wait: Duration) -> anyhow::Result<()> {
         let conn = Connection::handshake(stream, self.events_tx.clone(), REPLY_TIMEOUT)?;
         let vm = Rc::new(Vm::new(conn)?);
+        self.compiled.reset();
         self.can_redefine = None;
         self.can_pop_frames = None;
         match vm.version() {

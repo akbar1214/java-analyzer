@@ -11,6 +11,7 @@
 
 mod big_numbers;
 mod breakpoints;
+mod compiled;
 mod completions;
 mod data_breakpoints;
 mod decompiled;

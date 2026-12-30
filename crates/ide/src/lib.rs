@@ -1408,23 +1408,6 @@ impl Analysis {
         self.with_db(|db| Self::file(db, file_id).map(|file| base_db::parse(db, file)))
     }
 
-    /// 文件 `file_id` 的 `range` 即将被替换成长度为 `insert_len` 的文本：先让签名记录看一眼
-    /// 编辑之前的语法树（数据库里的文本必须还是编辑之前的）。
-    pub fn record_signature_edit(
-        &self,
-        tracker: &mut SignatureTracker,
-        file_id: FileId,
-        range: TextRange,
-        insert_len: TextSize,
-    ) -> Cancellable<()> {
-        self.with_db(|db| {
-            if let Some(file) = Self::file(db, file_id) {
-                let root = base_db::parse(db, file).syntax_node();
-                tracker.record_edit(&root, range, insert_len);
-            }
-        })
-    }
-
     /// 整个文件里不改变行为的修复，合成一个操作（`source.fixAll`）。
     pub fn fix_all(&self, file_id: FileId) -> Cancellable<Option<Assist>> {
         self.with_db(|db| assists::fix_all(db, file_id))

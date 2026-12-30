@@ -785,12 +785,9 @@ impl SemanticTokenCursor {
 }
 
 fn use_linear_token_positions(doc: &Doc) -> bool {
-    // 短行直接换算即可；很长的行用游标，避免每个 token 都重扫行首前缀。
+    // 大文件里即使只有一行很长，逐个 token 重扫行首前缀也会退化为平方开销。
     const MIN_DENSE_BYTES: usize = 4 * 1024;
-    const MIN_BYTES_PER_LINE: usize = 256;
-    matches!(doc.encoding, PositionEncoding::Utf16)
-        && doc.text.len() >= MIN_DENSE_BYTES
-        && doc.text.len() / doc.index.line_count() as usize >= MIN_BYTES_PER_LINE
+    matches!(doc.encoding, PositionEncoding::Utf16) && doc.text.len() >= MIN_DENSE_BYTES
 }
 
 pub fn semantic_tokens(doc: &Doc, ranges: Vec<HlRange>) -> Vec<lsp_types::SemanticToken> {
@@ -874,32 +871,55 @@ pub fn semantic_tokens_edits(
     }]
 }
 
+type TokenData = Arc<Vec<lsp_types::SemanticToken>>;
+
 /// 每个文件最近一次发给客户端的语义高亮结果，用于计算增量。
 #[derive(Default)]
 pub struct SemanticTokensCache {
-    entries: std::sync::Mutex<rustc_hash::FxHashMap<Url, (String, Vec<lsp_types::SemanticToken>)>>,
+    entries: std::sync::Mutex<rustc_hash::FxHashMap<Url, (String, TokenData)>>,
     next_id: std::sync::atomic::AtomicU64,
 }
 
 impl SemanticTokensCache {
-    /// 记下新结果，返回它的 result id。
-    pub fn store(&self, url: Url, data: Vec<lsp_types::SemanticToken>) -> String {
+    /// 在同一次加锁中替换结果并取出旧值。比较和释放大数组都在锁外进行。
+    fn replace(&self, url: Url, data: TokenData) -> (String, Option<(String, TokenData)>) {
         let id = self
             .next_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             .to_string();
-        self.entries
+        let old = self
+            .entries
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(url, (id.clone(), data));
-        id
+        (id, old)
     }
 
-    /// 取出 `result_id` 对应的结果；id 对不上（客户端基于更旧的版本）时返回 `None`。
-    pub fn get(&self, url: &Url, result_id: &str) -> Option<Vec<lsp_types::SemanticToken>> {
-        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let (id, data) = entries.get(url)?;
-        (id == result_id).then(|| data.clone())
+    pub fn store(&self, url: Url, data: Vec<lsp_types::SemanticToken>) -> String {
+        self.replace(url, Arc::new(data)).0
+    }
+
+    pub fn delta(
+        &self,
+        url: Url,
+        previous_id: &str,
+        data: Vec<lsp_types::SemanticToken>,
+    ) -> lsp_types::SemanticTokensFullDeltaResult {
+        let data = Arc::new(data);
+        let (id, old) = self.replace(url, data.clone());
+        let result_id = Some(id);
+        if let Some((_, previous)) = old.filter(|(id, _)| id == previous_id) {
+            lsp_types::SemanticTokensFullDeltaResult::TokensDelta(lsp_types::SemanticTokensDelta {
+                result_id,
+                edits: semantic_tokens_edits(&previous, &data),
+            })
+        } else {
+            // 客户端的旧版本已经不在缓存里，只有回退到全量时才复制整个数组。
+            lsp_types::SemanticTokensFullDeltaResult::Tokens(lsp_types::SemanticTokens {
+                result_id,
+                data: Arc::unwrap_or_clone(data),
+            })
+        }
     }
 
     pub fn remove(&self, url: &Url) {
@@ -986,6 +1006,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn semantic_token_cursor_handles_one_long_line_between_short_lines() {
+        let text = format!("{}{}\r\nend", "x\n".repeat(500), "😀水a".repeat(1024));
+        let doc = Doc::new(text.into(), PositionEncoding::Utf16);
+        assert!(use_linear_token_positions(&doc));
+        let ranges: Vec<_> = doc
+            .text
+            .match_indices('a')
+            .map(|(offset, _)| HlRange {
+                range: TextRange::at(TextSize::from(offset as u32), 1.into()),
+                tag: HlTag::Keyword,
+                mods: HlMods::default(),
+            })
+            .collect();
+        assert_eq!(
+            semantic_tokens(&doc, ranges.clone()),
+            encode_semantic_tokens(&doc, ranges, false)
+        );
+    }
+
     fn token(delta_line: u32, delta_start: u32) -> lsp_types::SemanticToken {
         lsp_types::SemanticToken {
             delta_line,
@@ -994,6 +1034,24 @@ mod tests {
             token_type: 0,
             token_modifiers_bitset: 0,
         }
+    }
+
+    #[test]
+    fn token_delta_keeps_the_original_allocation() {
+        let cache = SemanticTokensCache::default();
+        let url = Url::parse("file:///Main.java").unwrap();
+        let id = cache.store(url.clone(), vec![token(0, 0)]);
+        let data = vec![token(0, 0), token(1, 0)];
+        let ptr = data.as_ptr();
+        let result = cache.delta(url.clone(), &id, data);
+        let lsp_types::SemanticTokensFullDeltaResult::TokensDelta(delta) = result else {
+            panic!()
+        };
+        assert_eq!(delta.edits.len(), 1);
+        assert_eq!(delta.edits[0].start, 5);
+        assert_eq!(delta.edits[0].data, Some(vec![token(1, 0)]));
+        let entries = cache.entries.lock().unwrap();
+        assert_eq!(entries[&url].1.as_ptr(), ptr);
     }
 
     #[test]

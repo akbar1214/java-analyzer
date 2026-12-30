@@ -18,7 +18,7 @@ use syntax::{
 };
 
 use crate::{
-    eval,
+    compiled, eval,
     evaluator::{
         incomplete, is_primitive_signature, is_subtype, null_pointer, Cx, Val, INVOKE_TIMEOUT,
         OBJECT, STRING,
@@ -112,10 +112,10 @@ enum Flow {
 /// 把文本解析成片段并检查。`expression_error` 是当作一个表达式解析时的错误：文本不像语句时原样返回。
 fn parse(text: &str, expression_error: String) -> Result<Vec<ast::Stmt>, String> {
     let (body, error) = match parse_block(text, "") {
-        (body, None) => (body, None),
+        (_, body, None) => (body, None),
         // 最后一个表达式可以不写分号
-        (body, error) => match parse_block(text, ";") {
-            (Some(complete), None)
+        (_, body, error) => match parse_block(text, ";") {
+            (_, Some(complete), None)
                 if matches!(statements(&complete).last(), Some(ast::Stmt::ExprStmt(_))) =>
             {
                 // 只有一个表达式、又没写分号（比如带注释）：不算片段，和以前一样报错
@@ -168,8 +168,11 @@ fn statements(body: &ast::Block) -> Vec<ast::Stmt> {
     body.statements().collect()
 }
 
-/// 把文本包进方法体里解析：方法体和第一个语法错误。
-fn parse_block(text: &str, terminator: &str) -> (Option<ast::Block>, Option<String>) {
+/// 把文本包进方法体里解析：解析的源码、方法体和第一个语法错误。
+pub(crate) fn parse_block(
+    text: &str,
+    terminator: &str,
+) -> (String, Option<ast::Block>, Option<String>) {
     let source = format!("class __Eval {{ Object __eval() {{\n{text}\n{terminator}}}}}");
     let parse = ast::CompilationUnit::parse(&source);
     let body = parse
@@ -189,7 +192,7 @@ fn parse_block(text: &str, terminator: &str) -> (Option<ast::Block>, Option<Stri
         None if !whole => Some(trs!("多余的 `}`", "Unexpected `}`").to_owned()),
         None => None,
     };
-    (body, error)
+    (source, body, error)
 }
 
 fn unsupported(what: &str) -> String {
@@ -659,6 +662,9 @@ impl Session {
         text: &str,
         repl: bool,
     ) -> anyhow::Result<Val> {
+        if let Some(snippet) = compiled::snippet(text) {
+            return self.eval_compiled(cx, &snippet);
+        }
         // 适配器求值时不处理别的请求，整个片段（连同检查）最多占用它和一次方法调用一样久
         let deadline = Instant::now() + INVOKE_TIMEOUT;
         let error = match eval::parse(text) {

@@ -15259,6 +15259,55 @@ class Main {
         );
     }
 
+    /// 经由原始类型继承时只擦除泛型类型自己的成员（JLS 4.8）：非泛型的 `Root` 声明的泛型方法签名不变，
+    /// 子接口里的 default 覆写它；`Root<T>` 的则整个擦除，泛型 default 不再覆写它（javac 25 同样报错）。
+    #[test]
+    fn generic_default_overrides_a_member_inherited_through_a_raw_super() {
+        let missing = |root: &str, own: &str, node: &str| {
+            let diags = check(&format!(
+                r#"
+interface Visitor<X, Y> {{ void accept(X x, Y y); }}
+{root}
+{node}
+interface Part extends Node {{
+    default {own} int each(int offset, X x, Y y, Visitor<X, Y> c) {{ return offset; }}
+}}
+abstract class Base<T> implements Part {{}}
+class Impl extends Base<String> {{
+    int run() {{ return each(1, null, null, null); }}
+}}
+"#
+            ));
+            diags
+                .iter()
+                .any(|(code, _)| *code == DiagnosticCode::MissingImplementation)
+        };
+        const NODE: &str = "interface Node<T> extends Root {}";
+        const EACH: &str = "int each(int offset, X x, Y y, Visitor<X, Y> c);";
+        let root = |params: &str| format!("interface Root {{ {params} {EACH} }}");
+        assert!(!missing(&root("<X, Y>"), "<X, Y>", NODE));
+        assert!(!missing(
+            &root("<X extends Comparable<X>, Y>"),
+            "<X extends Comparable<X>, Y>",
+            NODE
+        ));
+        assert!(!missing(
+            &format!("class Outer {{ {} }}", root("<X, Y>")),
+            "<X, Y>",
+            "interface Node<T> extends Outer.Root {}"
+        ));
+        assert!(missing(
+            &root("<X extends Number, Y>"),
+            "<X extends CharSequence, Y>",
+            NODE
+        ));
+        assert!(missing(
+            &format!("interface Root<T> {{ <X, Y> {EACH} }}"),
+            "<X, Y>",
+            "interface Node<T> extends Root<T> {}"
+        ));
+    }
+
     #[test]
     fn diamond_anonymous_class_members_are_checked() {
         let diags = check(

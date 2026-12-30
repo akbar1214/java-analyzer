@@ -663,25 +663,11 @@ pub fn semantic_tokens_full_delta(
     let ranges = snap.analysis.highlight(file_id, None)?;
     let data = proto::semantic_tokens(&doc, ranges);
 
-    let previous = snap
-        .semantic_tokens
-        .get(&params.text_document.uri, &params.previous_result_id);
-    let result_id = snap
-        .semantic_tokens
-        .store(params.text_document.uri, data.clone());
-    Ok(Some(match previous {
-        Some(previous) => {
-            lsp::SemanticTokensFullDeltaResult::TokensDelta(lsp::SemanticTokensDelta {
-                result_id: Some(result_id),
-                edits: proto::semantic_tokens_edits(&previous, &data),
-            })
-        }
-        // 客户端手里的版本我们已经不记得了：退回全量
-        None => lsp::SemanticTokensFullDeltaResult::Tokens(lsp::SemanticTokens {
-            result_id: Some(result_id),
-            data,
-        }),
-    }))
+    Ok(Some(snap.semantic_tokens.delta(
+        params.text_document.uri,
+        &params.previous_result_id,
+        data,
+    )))
 }
 
 pub fn semantic_tokens_range(

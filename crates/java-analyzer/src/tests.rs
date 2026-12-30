@@ -1052,6 +1052,38 @@ fn incremental_edits_and_pushed_diagnostics() {
 }
 
 #[test]
+fn semantic_delta_reconstructs_edited_document() {
+    let project = manual_project();
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("src/app/Main.java");
+    client.open(&url, MAIN);
+    wait_until_loaded(&mut client, &project);
+    let params = json!({"textDocument":{"uri":url}});
+    let old = client.request_raw("textDocument/semanticTokens/full", params.clone());
+    client.notify_raw(
+        "textDocument/didChange",
+        json!({
+            "textDocument":{"uri":url, "version":2},
+            "contentChanges":[{"text": MAIN.replace("void run", "int count; void run")}]
+        }),
+    );
+    let delta = client.request_raw(
+        "textDocument/semanticTokens/full/delta",
+        json!({"textDocument":{"uri":url}, "previousResultId":old["resultId"]}),
+    );
+    let mut data = old["data"].as_array().unwrap().clone();
+    let edits = delta["edits"].as_array().unwrap();
+    assert_eq!(edits.len(), 1);
+    let edit = &edits[0];
+    let start = edit["start"].as_u64().unwrap() as usize;
+    let end = start + edit["deleteCount"].as_u64().unwrap() as usize;
+    data.splice(start..end, edit["data"].as_array().unwrap().iter().cloned());
+    let full = client.request_raw("textDocument/semanticTokens/full", params);
+    assert_eq!(full["data"], json!(data));
+    client.shutdown();
+}
+
+#[test]
 fn pull_diagnostics_and_semantic_token_delta() {
     let project = manual_project();
     let capabilities = json!({
@@ -1678,6 +1710,102 @@ fn a_byte_order_mark_stays_in_config_files() {
         .map(|item| &item["code"])
         .collect();
     assert_eq!(codes, ["unresolved-config-property"], "{report}");
+    client.shutdown();
+}
+
+/// 经目录链接加载的 `lombok.config` 导入的文件：变更按实际路径报告时也要更新。
+#[cfg(unix)]
+#[test]
+fn lombok_configs_imported_through_a_link_follow_the_disk() {
+    const USE: &str = "package app;\n\nclass Use {\n    void run(Model model) {\n        model.getSize();\n    }\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        (
+            "src/lombok/Data.java",
+            "package lombok;\n\npublic @interface Data {}\n",
+        ),
+        ("real/team.config", "lombok.accessors.fluent = true\n"),
+        ("real/lombok.config", "import team.config\n"),
+        (
+            "real/Model.java",
+            "package app;\n\n@lombok.Data\nclass Model {\n    private int size;\n}\n",
+        ),
+        ("real/Use.java", USE),
+    ]);
+    std::os::unix::fs::symlink(project.path("real"), project.path("src/app")).unwrap();
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("src/app/Use.java");
+    client.open(&url, USE);
+    let params =
+        |name| json!({ "textDocument": { "uri": url }, "position": position_of(USE, name, 0, 1) });
+    request_until_found(&mut client, "textDocument/definition", &params("Model"));
+    let getter = client.request_raw("textDocument/definition", params("getSize"));
+    assert!(
+        getter.as_array().is_none_or(|found| found.is_empty()),
+        "{getter}"
+    );
+    std::fs::write(project.path("real/team.config"), "").unwrap();
+    client.notify_raw(
+        "workspace/didChangeWatchedFiles",
+        json!({ "changes": [{ "uri": project.url("real/team.config"), "type": 2 }] }),
+    );
+    request_until_found(&mut client, "textDocument/definition", &params("getSize"));
+    client.shutdown();
+}
+
+/// `lombok.config` 导入的文件不叫这个名字也跟踪：改了、换了、后来才有，生成的成员都跟着变。
+#[test]
+fn imported_lombok_configs_follow_the_disk() {
+    const USE: &str = "package app;\n\nclass Use {\n    void run(Model model) {\n        model.getSize();\n        model.size();\n    }\n}\n";
+    const FLUENT: &str = "lombok.accessors.fluent = true\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        (
+            "src/lombok/Data.java",
+            "package lombok;\n\npublic @interface Data {}\n",
+        ),
+        ("config/team.config", FLUENT),
+        ("src/app/lombok.config", "import ../../config/team.config\n"),
+        (
+            "src/app/Model.java",
+            "package app;\n\n@lombok.Data\nclass Model {\n    private int size;\n}\n",
+        ),
+        ("src/app/Use.java", USE),
+    ]);
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("src/app/Use.java");
+    client.open(&url, USE);
+    let expect = |client: &mut Client, found: &str, missing: &str| {
+        let params = |name| json!({ "textDocument": { "uri": url }, "position": position_of(USE, name, 0, 1) });
+        request_until_found(client, "textDocument/definition", &params(found));
+        let other = client.request_raw("textDocument/definition", params(missing));
+        assert!(
+            other.as_array().is_none_or(|found| found.is_empty()),
+            "{missing}: {other}"
+        );
+    };
+    let write = |client: &mut Client, path: &str, text: &str| {
+        let kind = if project.path(path).exists() { 2 } else { 1 };
+        std::fs::write(project.path(path), text).unwrap();
+        client.notify_raw(
+            "workspace/didChangeWatchedFiles",
+            json!({ "changes": [{ "uri": project.url(path), "type": kind }] }),
+        );
+    };
+    expect(&mut client, "size()", "getSize");
+    write(&mut client, "config/team.config", "");
+    expect(&mut client, "getSize", "size()");
+    write(&mut client, "config/team.config", "import later.config\n");
+    write(&mut client, "config/later.config", FLUENT);
+    expect(&mut client, "size()", "getSize");
+    write(&mut client, "src/app/lombok.config", "");
+    expect(&mut client, "getSize", "size()");
+    write(
+        &mut client,
+        "src/app/lombok.config",
+        "import ../../config/later.config\n",
+    );
+    expect(&mut client, "size()", "getSize");
     client.shutdown();
 }
 
@@ -13163,4 +13291,32 @@ fn reimport_follows_another_language_level() {
         "feature-not-available",
         |_, config| config.replace("language_level = 8", "language_level = 17"),
     );
+}
+
+#[test]
+fn semantic_tokens_keep_utf16_columns_on_one_long_line() {
+    let project = manual_project();
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("src/app/Main.java");
+    let prefix = format!("class Main {{ /*{}*/ int ", "😀".repeat(1100));
+    let text = format!("{}{prefix}field; }}", "\n".repeat(500));
+    client.open(&url, &text);
+    let full = client.request_raw(
+        "textDocument/semanticTokens/full",
+        json!({"textDocument":{"uri":url}}),
+    );
+    let mut line = 0;
+    let mut col = 0;
+    let mut positions = Vec::new();
+    for token in full["data"].as_array().unwrap().chunks(5) {
+        let delta = token[0].as_u64().unwrap();
+        line += delta;
+        col = if delta == 0 { col } else { 0 } + token[1].as_u64().unwrap();
+        positions.push((line, col, token[2].as_u64().unwrap()));
+    }
+    assert!(
+        positions.contains(&(500, prefix.encode_utf16().count() as u64, 5)),
+        "{positions:?}"
+    );
+    client.shutdown();
 }

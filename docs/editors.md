@@ -1264,15 +1264,15 @@ Method calls resume just the stopped thread and suppress breakpoints within the 
 Thrown exceptions produce an evaluation error with the exception type and message.
 The adapter attempts to abort a call after five seconds. Invocations require a thread
 stopped by a breakpoint, step or exception. A manually paused thread supports read-only
-evaluation. Hover evaluation avoids method calls and object creation. Lambdas, method
-references and anonymous classes are unsupported, and so are assignment, increment and
-decrement outside a code fragment.
+evaluation. Hover evaluation avoids method calls and object creation. Anonymous classes are
+unsupported, and so are assignment, increment and decrement outside a code fragment. Lambdas and
+method references work in watches and the debug console only, as described below.
 
 Watches and the debug console also run code fragments, such as
 `int s = 0; for (int n : nums) { s += n; } s`:
 
 - Fragments can use local variable declarations, blocks, `if`, `for`, `while`, `do`, `break`,
-  `continue`, `return` and expression statements. Other statements, labels, lambdas and
+  `continue`, `return` and expression statements. Other statements, labels and
   pattern variables are rejected before anything runs. Array creation needs every length.
 - A fragment's variables exist only for that evaluation and hide locals of the frame with the
   same name. Assignment, `++` and `--` work on these variables only, not on the frame's locals,
@@ -1285,7 +1285,24 @@ Watches and the debug console also run code fragments, such as
 - The whole fragment has five seconds. If it fails or times out partway, the effects of methods
   it already called remain.
 
-Hover, breakpoint conditions and logpoints accept a single expression.
+An expression or fragment in a watch or the debug console that contains a lambda or method
+reference, such as `orders.stream().filter(o -> o.total() > 100).count()`, is compiled with `javac`
+and run as a class in the program instead:
+
+- It follows the rules of Java, so it can use every statement, and generic types of locals are
+  known. It can read the frame's locals, `this`, and the fields and methods in scope, and change
+  fields, but not reassign the frame's locals. `super`, anonymous classes, local types and a
+  `switch` on an enum are not supported.
+- It needs a JDK with `javac` on the machine of the adapter, of the program's Java version or
+  later, and the program's classes and libraries. They come from the class path of the program, then
+  from the project. The first evaluation takes about a second.
+- Private members are accessible if the program runs on Java 15 or later. On older versions the
+  compiler reports them as private.
+- It does not work in classes of the JDK itself. Parallel streams can time out, because only the
+  stopped thread runs.
+
+Hover, breakpoint conditions and logpoints accept a single expression without lambdas or method
+references.
 
 The DAP `completions` request supports the evaluation input, watches and debug console.
 After typing `.`, it can show fields and methods for a value, static members and nested
