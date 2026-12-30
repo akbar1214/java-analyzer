@@ -1052,6 +1052,38 @@ fn incremental_edits_and_pushed_diagnostics() {
 }
 
 #[test]
+fn semantic_delta_reconstructs_edited_document() {
+    let project = manual_project();
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("src/app/Main.java");
+    client.open(&url, MAIN);
+    wait_until_loaded(&mut client, &project);
+    let params = json!({"textDocument":{"uri":url}});
+    let old = client.request_raw("textDocument/semanticTokens/full", params.clone());
+    client.notify_raw(
+        "textDocument/didChange",
+        json!({
+            "textDocument":{"uri":url, "version":2},
+            "contentChanges":[{"text": MAIN.replace("void run", "int count; void run")}]
+        }),
+    );
+    let delta = client.request_raw(
+        "textDocument/semanticTokens/full/delta",
+        json!({"textDocument":{"uri":url}, "previousResultId":old["resultId"]}),
+    );
+    let mut data = old["data"].as_array().unwrap().clone();
+    let edits = delta["edits"].as_array().unwrap();
+    assert_eq!(edits.len(), 1);
+    let edit = &edits[0];
+    let start = edit["start"].as_u64().unwrap() as usize;
+    let end = start + edit["deleteCount"].as_u64().unwrap() as usize;
+    data.splice(start..end, edit["data"].as_array().unwrap().iter().cloned());
+    let full = client.request_raw("textDocument/semanticTokens/full", params);
+    assert_eq!(full["data"], json!(data));
+    client.shutdown();
+}
+
+#[test]
 fn pull_diagnostics_and_semantic_token_delta() {
     let project = manual_project();
     let capabilities = json!({
