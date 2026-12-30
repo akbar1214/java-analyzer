@@ -14,6 +14,8 @@ use syntax::{
     SyntaxKind, SyntaxNode, TextRange, TextSize,
 };
 
+mod receiver;
+
 use crate::overrides::overridden_methods;
 use crate::{definition_flags, doc_links};
 
@@ -388,12 +390,7 @@ fn search_scope(
         _ => {
             let files = workspace(db).files(db);
             // 依赖库里的符号：打开的库源码文件里的用法也算（库源码文件里的高亮、引用）
-            let class = match def {
-                Definition::Class(class) => Some(*class),
-                _ => def.container_class(),
-            };
-            let is_library = class
-                .is_some_and(|class| class_data(db, class).is_some_and(|data| !data.is_source));
+            let is_library = is_library(db, def);
             if let Some(only) = only {
                 return restricted_workspace_scope(db, files, only, is_library);
             }
@@ -410,6 +407,20 @@ fn search_scope(
             res
         }
     }
+}
+
+fn is_library(db: &dyn Db, def: &Definition) -> bool {
+    let class = match def {
+        Definition::Class(class) => Some(*class),
+        _ => def.container_class(),
+    };
+    class.is_some_and(|class| class_data(db, class).is_some_and(|data| !data.is_source))
+}
+
+/// Whether the search for `def` looks at sources of libraries, where copies of a file count once.
+pub fn searches_libraries(db: &dyn Db, def: &Definition) -> bool {
+    let targets = targets(db, def);
+    targets.iter().any(|target| is_library(db, &target.def))
 }
 
 // Incremental usage-cache queries usually request only one edited file.
@@ -747,6 +758,39 @@ fn potential_escaped_names(
     ranges
 }
 
+/// Workspace files in which one of the identifiers `names` may appear, escaped or not.
+pub fn files_naming(db: &dyn Db, names: &[hir::Name]) -> Vec<SourceFile> {
+    let finders: Vec<Finder> = names
+        .iter()
+        .map(|name| Finder::new(name.as_str()))
+        .collect();
+    let part_of_name = |byte: Option<&u8>| {
+        byte.is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$')
+    };
+    let files = workspace(db).files(db).workspace_files();
+    files
+        .into_iter()
+        .map(|(_, file)| file)
+        .filter(|file| {
+            db.unwind_if_revision_cancelled();
+            let text = file.text(db).as_bytes();
+            let escapes = potential_escapes(db, *file);
+            finders.iter().any(|finder| {
+                finder.find_iter(text).any(|start| {
+                    let before = start.checked_sub(1).and_then(|at| text.get(at));
+                    let after = text.get(start + finder.needle().len());
+                    // The last digit of an escape is not part of the name
+                    escapes.is_some() || !part_of_name(before) && !part_of_name(after)
+                })
+            }) || escapes.is_some_and(|escapes| {
+                names
+                    .iter()
+                    .any(|name| !potential_escaped_names(text, name, &escapes).is_empty())
+            })
+        })
+        .collect()
+}
+
 fn search_file(
     db: &dyn Db,
     file: SourceFile,
@@ -783,6 +827,7 @@ fn search_file(
 
     let code_start = res.len();
     let sema = Semantics::new(db);
+    let mut receivers = None;
     let file_id = file.file_id(db);
     let mut docs = Vec::new();
     let mut last_doc_end = TextSize::default();
@@ -827,6 +872,23 @@ fn search_file(
         let Some(name_ref) = token.parent().and_then(ast::NameRef::cast) else {
             continue;
         };
+        let called = name_ref.syntax().parent().is_some_and(|parent| {
+            matches!(
+                parent.kind(),
+                SyntaxKind::METHOD_CALL | SyntaxKind::METHOD_REF
+            )
+        });
+        if called {
+            let receivers = receivers.get_or_insert_with(|| {
+                let name = std::str::from_utf8(name).ok()?;
+                receiver::ReceiverFilter::new(&sema, db, file, target, name)
+            });
+            if let Some(receivers) = receivers {
+                if !receivers.may_refer(&sema, &name_ref) {
+                    continue;
+                }
+            }
+        }
         let Some(found) = sema.classify_name_ref(file, &name_ref) else {
             continue;
         };
