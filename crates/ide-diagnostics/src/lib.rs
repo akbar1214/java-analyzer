@@ -2599,7 +2599,7 @@ fn compute_diagnostics(
         });
     }
     timing::timed("suppress::remove_suppressed", || {
-        suppress::remove_suppressed(db, file, &mut res)
+        suppress::remove_suppressed_in_file(db, file, &mut res)
     });
     // 各组的诊断拼在一起，顺序和检查的先后无关：同一个范围上的按内容排
     res.sort_by(|a, b| {

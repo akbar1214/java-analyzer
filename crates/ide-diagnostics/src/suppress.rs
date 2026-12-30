@@ -253,7 +253,7 @@ fn is_suppressed_at(root: &SyntaxNode, range: TextRange, code: DiagnosticCode) -
 }
 
 /// 去掉被压制的警告。
-pub(crate) fn remove_suppressed(
+pub(crate) fn remove_suppressed_in_file(
     db: &dyn base_db::Db,
     file: base_db::SourceFile,
     diagnostics: &mut Vec<Diagnostic>,
@@ -267,7 +267,11 @@ pub(crate) fn remove_suppressed(
         return;
     }
     let root = base_db::parse(db, file).syntax_node();
-    diagnostics.retain(|d| !(suppressible(d) && is_suppressed_at(&root, d.range, d.code)));
+    remove_suppressed(&root, diagnostics);
+}
+
+fn remove_suppressed(root: &SyntaxNode, diagnostics: &mut Vec<Diagnostic>) {
+    diagnostics.retain(|d| !(suppressible(d) && is_suppressed_at(root, d.range, d.code)));
 }
 
 #[cfg(test)]
