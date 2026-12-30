@@ -548,6 +548,206 @@ fn after_id<'a>(value: &'a str, simple: &str) -> &'a str {
     rest[digits..].trim_start()
 }
 
+/// Exact JDK UUIDs and atomic holders expose passive summaries, but retain
+/// identity and raw-field expansion; application subclasses are not trusted.
+#[test]
+fn uuid_and_atomic_holders_have_passive_expandable_summaries() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("uuid-atomics");
+    let source = dir.join("src/demo/Values.java");
+    let fixture = r#"package demo;
+import java.util.UUID;
+import java.util.concurrent.atomic.*;
+public class Values {
+    static int calls;
+    static class CustomInteger extends AtomicInteger {
+        CustomInteger() { super(-99); }
+        @Override public String toString() { calls++; return "wrong"; }
+    }
+    static class CustomLong extends AtomicLong {
+        CustomLong() { super(-99); }
+        @Override public String toString() { calls++; return "wrong"; }
+    }
+    static class CustomBoolean extends AtomicBoolean {
+        CustomBoolean() { super(true); }
+        @Override public String toString() { calls++; return "wrong"; }
+    }
+    static class Mimic {
+        long mostSigBits = 0;
+        long leastSigBits = 0;
+        int value = 1;
+        @Override public String toString() { calls++; return "wrong"; }
+    }
+    UUID zero = new UUID(0, 0);
+    UUID mixed = new UUID(0x000123456789abcdL, 0x8001020304050607L);
+    UUID ones = new UUID(-1, -1);
+    UUID signed = new UUID(Long.MIN_VALUE, Long.MAX_VALUE);
+    AtomicInteger intValue = new AtomicInteger(Integer.MIN_VALUE);
+    AtomicLong longValue = new AtomicLong(Long.MAX_VALUE);
+    AtomicBoolean boolValue = new AtomicBoolean(false);
+    AtomicInteger customInt = new CustomInteger();
+    AtomicLong customLong = new CustomLong();
+    AtomicBoolean customBool = new CustomBoolean();
+    Mimic mimic = new Mimic();
+    AtomicReference<String> unsupported = new AtomicReference<>("text");
+    UUID absent = null;
+    Integer boxed = 42;
+    String text = "abc";
+    String oracle() {
+        return zero.toString() + "|" + mixed + "|" + ones + "|" + signed + "|"
+            + intValue + "|" + longValue + "|" + boolValue;
+    }
+    public static void main(String[] args) {
+        Values row = new Values();
+        System.out.println(row.oracle()); // BREAK
+        row.intValue.set(2147483647);
+        row.longValue.set(Long.MIN_VALUE);
+        row.boolValue.set(true);
+        System.out.println(row.oracle()); // BREAK
+        System.out.println("calls=" + calls);
+    }
+}
+"#;
+    write(&source, fixture);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let breakpoints: Vec<_> = fixture
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.contains("// BREAK"))
+        .map(|(i, _)| json!({"line": i + 1}))
+        .collect();
+
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Values", "projectRoot":dir, "classPaths":[out], "javaExec": java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source}, "breakpoints":breakpoints}),
+    );
+    client.request("configurationDone", json!({}));
+    for (int_expected, long_expected, bool_expected, bool_raw) in [
+        ("-2147483648", "9223372036854775807", "false", "0"),
+        ("2147483647", "-9223372036854775808", "true", "1"),
+    ] {
+        let thread = client.wait_stopped("breakpoint");
+        let (frame, _, _, _) = client.top_frame(thread);
+        let locals = client.locals(frame);
+        let fields = client.variables(value_of(&locals, "row").2);
+        let supported = [
+            (
+                "zero",
+                "UUID",
+                "00000000-0000-0000-0000-000000000000",
+                "mostSigBits",
+                "0",
+            ),
+            (
+                "mixed",
+                "UUID",
+                "00012345-6789-abcd-8001-020304050607",
+                "mostSigBits",
+                "320255973501901",
+            ),
+            (
+                "ones",
+                "UUID",
+                "ffffffff-ffff-ffff-ffff-ffffffffffff",
+                "leastSigBits",
+                "-1",
+            ),
+            (
+                "signed",
+                "UUID",
+                "80000000-0000-0000-7fff-ffffffffffff",
+                "mostSigBits",
+                "-9223372036854775808",
+            ),
+            (
+                "intValue",
+                "AtomicInteger",
+                int_expected,
+                "value",
+                int_expected,
+            ),
+            (
+                "longValue",
+                "AtomicLong",
+                long_expected,
+                "value",
+                long_expected,
+            ),
+            (
+                "boolValue",
+                "AtomicBoolean",
+                bool_expected,
+                "value",
+                bool_raw,
+            ),
+        ];
+        for (field, class, expected, raw_field, raw_value) in supported {
+            let (_, label, reference) = value_of(&fields, field);
+            assert_eq!(after_id(label, class), expected, "{field}");
+            assert!(*reference > 0, "{field}");
+            assert_eq!(
+                value_of(&client.variables(*reference), raw_field).1,
+                raw_value
+            );
+            for context in ["watch", "hover"] {
+                let evaluated = client.request(
+                    "evaluate",
+                    json!({"expression":format!("row.{field}"), "frameId":frame, "context":context}),
+                );
+                assert_eq!(evaluated["result"], *label, "{field} {context}");
+                assert_ne!(evaluated["presentationHint"]["lazy"], true);
+                let reference = evaluated["variablesReference"].as_i64().unwrap();
+                assert!(reference > 0, "{field} {context}");
+                assert_eq!(
+                    value_of(&client.variables(reference), raw_field).1,
+                    raw_value
+                );
+            }
+        }
+        for (field, class, raw_field) in [
+            ("customInt", "Values$CustomInteger", "value"),
+            ("customLong", "Values$CustomLong", "value"),
+            ("customBool", "Values$CustomBoolean", "value"),
+            ("mimic", "Values$Mimic", "value"),
+            ("unsupported", "AtomicReference", "value"),
+        ] {
+            let (_, label, reference) = value_of(&fields, field);
+            assert_eq!(after_id(label, class), "", "{field}");
+            assert!(*reference > 0);
+            value_of(&client.variables(*reference), raw_field);
+            for context in ["watch", "hover"] {
+                let evaluated = client.request(
+                    "evaluate",
+                    json!({"expression":format!("row.{field}"), "frameId":frame, "context":context}),
+                );
+                assert_eq!(evaluated["result"], *label, "{field} {context}");
+                assert!(evaluated["variablesReference"].as_i64().unwrap() > 0);
+            }
+        }
+        assert_eq!(value_of(&fields, "absent").1, "null");
+        assert_eq!(value_of(&fields, "boxed").1, "42");
+        assert_eq!(value_of(&fields, "text").1, "\"abc\"");
+        let oracle = supported
+            .iter()
+            .map(|(_, _, summary, _, _)| *summary)
+            .collect::<Vec<_>>()
+            .join("|");
+        client.request("continue", json!({"threadId":thread}));
+        client.wait_output(&oracle);
+    }
+    client.wait_event("terminated");
+    assert!(client.output.contains("calls=0"), "{}", client.output);
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// 集合和 Map 按元素展开（`toArray()`、`entrySet()`），摘要带大小；悬停不调用方法，按字段展开。
 #[test]
 fn collections_expand_to_their_elements() {
@@ -703,6 +903,132 @@ fn collections_expand_to_their_elements() {
     client.request("continue", json!({"threadId": thread}));
     client.wait_event("terminated");
     assert!(client.output.contains("stop 12"), "{}", client.output);
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Passive numeric summaries must retain object identity, precise decimal formatting
+/// and raw-field expansion in variables, watches and hover without running target code.
+#[test]
+fn big_numbers_have_passive_expandable_summaries() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("big-numbers");
+    let source = dir.join("src/demo/Numbers.java");
+    let fixture = r#"package demo;
+import java.math.*;
+public class Numbers {
+    static int calls;
+    static class Custom extends BigDecimal {
+        Custom() { super("123.4500"); }
+        @Override public String toString() { calls++; return "unexpected"; }
+    }
+    BigDecimal compact = new BigDecimal("123.4500");
+    BigDecimal negative = new BigDecimal("-123456789012345678901234567890.01230");
+    BigDecimal sentinel = new BigDecimal("-9223372036854775808");
+    BigDecimal exponent = new BigDecimal("1E+10");
+    BigDecimal tiny = new BigDecimal("0.00000012300");
+    BigDecimal zero = new BigDecimal("0.000000");
+    BigDecimal zeroExp = new BigDecimal("0E-7");
+    BigDecimal scaleMin = new BigDecimal(BigInteger.ONE, Integer.MIN_VALUE);
+    BigDecimal scaleMax = new BigDecimal(BigInteger.ZERO, Integer.MAX_VALUE);
+    BigInteger large = new BigInteger("18446744073709551616123456789");
+    BigInteger minus = large.negate();
+    BigInteger intZero = BigInteger.ZERO;
+    BigInteger huge = BigInteger.ONE.shiftLeft(4096);
+    BigDecimal hugeDecimal = new BigDecimal(huge, 3);
+    BigDecimal custom = new Custom();
+    BigDecimal absent = null;
+    Integer boxed = 42;
+    String text = "abc";
+    public static void main(String[] args) {
+        Numbers row = new Numbers();
+        System.out.println("calls=" + calls); // BREAK
+    }
+}
+"#;
+    write(&source, fixture);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let line = fixture
+        .lines()
+        .position(|s| s.contains("// BREAK"))
+        .unwrap()
+        + 1;
+
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Numbers", "projectRoot":dir, "classPaths":[out], "javaExec": java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source}, "breakpoints":[{"line":line}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    let locals = client.locals(frame);
+    let fields = client.variables(value_of(&locals, "row").2);
+    for (field, class, expected, raw_field) in [
+        ("compact", "BigDecimal", "123.4500", "scale"),
+        (
+            "negative",
+            "BigDecimal",
+            "-123456789012345678901234567890.01230",
+            "scale",
+        ),
+        ("sentinel", "BigDecimal", "-9223372036854775808", "scale"),
+        ("exponent", "BigDecimal", "1E+10", "scale"),
+        ("tiny", "BigDecimal", "1.2300E-7", "scale"),
+        ("zero", "BigDecimal", "0.000000", "scale"),
+        ("zeroExp", "BigDecimal", "0E-7", "scale"),
+        ("scaleMin", "BigDecimal", "1E+2147483648", "scale"),
+        ("scaleMax", "BigDecimal", "0E-2147483647", "scale"),
+        (
+            "large",
+            "BigInteger",
+            "18446744073709551616123456789",
+            "mag",
+        ),
+        (
+            "minus",
+            "BigInteger",
+            "-18446744073709551616123456789",
+            "mag",
+        ),
+        ("intZero", "BigInteger", "0", "mag"),
+        ("huge", "BigInteger", "", "mag"),
+        ("hugeDecimal", "BigDecimal", "", "scale"),
+        ("custom", "Numbers$Custom", "", "scale"),
+    ] {
+        let (_, label, reference) = value_of(&fields, field);
+        assert_eq!(after_id(label, class), expected, "{field}");
+        assert!(*reference > 0, "{field}");
+        value_of(&client.variables(*reference), raw_field);
+        for context in ["watch", "hover"] {
+            let evaluated = client.request(
+                "evaluate",
+                json!({
+                    "expression":format!("row.{field}"), "frameId":frame, "context":context
+                }),
+            );
+            assert_eq!(
+                after_id(evaluated["result"].as_str().unwrap(), class),
+                expected,
+                "{field} {context}"
+            );
+            let reference = evaluated["variablesReference"].as_i64().unwrap();
+            assert!(reference > 0, "{field} {context}");
+            value_of(&client.variables(reference), raw_field);
+        }
+    }
+    assert_eq!(value_of(&fields, "absent").1, "null");
+    assert_eq!(value_of(&fields, "boxed").1, "42");
+    assert_eq!(value_of(&fields, "text").1, "\"abc\"");
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_event("terminated");
+    assert!(client.output.contains("calls=0"), "{}", client.output);
     client.finish();
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -1309,6 +1635,7 @@ public class Main {
     let (frame, ..) = client.top_frame(thread);
     for (expr, expected) in [
         ("super.hidden", "21"),
+        ("Child.super.hidden", "21"),
         ("super.inherited", "11"),
         ("super.pkg", "22"),
         ("super.stat", "23"),
@@ -1329,7 +1656,6 @@ public class Main {
         "super.ambiguous",
         "super.secret",
         // Valid Java, but deliberately conservative debugger limitations.
-        "Child.super.hidden",
         "super.interfaceOnly",
         // Direct writes still unsupported in expression/fragment contexts.
         "super.hidden = 99",
@@ -1360,6 +1686,103 @@ public class Main {
         "{}",
         client.output
     );
+    client.finish();
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// Qualified enclosing-super reads use the actual enclosing object and the
+/// lexical superclass, not a hidden field in any runtime subclass.
+#[test]
+fn evaluate_qualified_super_field_reads() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("qualified-super-fields");
+    let source = dir.join("src/demo/Main.java");
+    let text = r#"package demo;
+class Base { public int hidden = 11; public static int stat = 12; }
+class Outer extends Base {
+    public int hidden = 21;
+    public static int stat = 22;
+    class Inner extends Base {
+        public int hidden = 31;
+        Inner() { super.hidden = 13; }
+        class Deep {
+            void stop() {
+                System.out.println(Outer.super.hidden + ":" + Inner.super.hidden + ":"
+                    + Outer.super.stat + ":" + Outer.this.hidden); // outer stop
+            }
+        }
+    }
+    static class StaticNested extends Base {
+        void stop() { System.out.println(StaticNested.super.hidden); } // static nested
+    }
+}
+class RuntimeOuter extends Outer { public int hidden = 41; }
+class RuntimeInner extends Outer.Inner {
+    RuntimeInner(Outer outer) { outer.super(); }
+    public int hidden = 51;
+}
+class Foreign extends Base {}
+public class Main {
+    public static void main(String[] args) {
+        Outer outer = new RuntimeOuter();
+        Outer.Inner inner = new RuntimeInner(outer);
+        inner.new Deep().stop();
+        new Outer.StaticNested().stop();
+    }
+}
+"#;
+    write(&source, text);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Main","projectRoot":dir,
+        "classPaths":[out],"javaExec":java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source},"breakpoints":[
+            {"line":line_of(text,"System.out.println(Outer.super.hidden")},
+            {"line":line_of(text,"// static nested")}
+        ]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, ..) = client.top_frame(thread);
+    for (expr, expected) in [
+        ("Outer.super.hidden", "11"),
+        ("Inner.super.hidden", "13"),
+        ("demo.Outer.super.stat", "12"),
+        ("demo.Outer.Inner.super.hidden", "13"),
+    ] {
+        assert_eq!(client.evaluate(frame, expr), expected, "{expr}");
+    }
+    let hover = client.request(
+        "evaluate",
+        json!({"expression":"Outer.super.hidden","frameId":frame,"context":"hover"}),
+    );
+    assert_eq!(hover["result"], json!("11"));
+    for expr in [
+        "Base.super.hidden",
+        "RuntimeOuter.super.hidden",
+        "Foreign.super.hidden",
+        "Outer.super.hidden = 99",
+    ] {
+        assert!(
+            !evaluate_error(&mut client, frame, expr).is_empty(),
+            "{expr}"
+        );
+    }
+    client.request("continue", json!({"threadId":thread}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, ..) = client.top_frame(thread);
+    assert_eq!(client.evaluate(frame, "StaticNested.super.hidden"), "11");
+    assert!(!evaluate_error(&mut client, frame, "Outer.super.hidden").is_empty());
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_event("terminated");
+    assert!(client.output.contains("11:13:12:21"), "{}", client.output);
     client.finish();
     std::fs::remove_dir_all(dir).ok();
 }
@@ -2179,6 +2602,110 @@ fn evaluate_conditional_uses_known_primitive_types_without_evaluating_other_bran
     client.wait_event("terminated");
     client.finish();
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn evaluate_narrow_primitive_conditionals_match_javac_without_running_other_branch() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("conditional-narrow-promotion");
+    let source = dir.join("src/demo/NarrowConditional.java");
+    let out = dir.join("out");
+    let expressions = [
+        "pick(yes ? b : s)",
+        "pick(false ? b : s)",
+        "pick(yes ? c : s)",
+        "pick(false ? c : s)",
+        "pick(yes ? b : c)",
+        r#"("x" + (yes ? c : s)).length()"#,
+        "pick(false ? c : 66)",
+        "pick(yes ? c : 70000)",
+        "pick(false ? b : -128)",
+        "pick(yes ? b : 128)",
+        "pick(false ? s : 0x7fff)",
+        "pick(yes ? s : 32768)",
+        "pick(false ? c : 0)",
+        "pick(yes ? c : -1)",
+        "pick(yes ? c : (long)0)",
+        "pick(yes ? 'A' : 2.0)",
+        "pick(yes ? +b : d)",
+        "pick(yes ? c : (short)touch())",
+        "calls",
+        "pick(false ? c : (short)touch())",
+        "calls",
+        "pick(yes ? b : (int)touch())",
+        "calls",
+        "pick(false ? b : (int)touch())",
+        "calls",
+        "pick(false ? c : (int)66L)",
+        "pick(false ? b : (2 + 3))",
+        "pick(yes ? s : (1 << 16))",
+        "pick(false ? (byte)3 : (byte)4)",
+        "pick(yes ? s : c)",
+        "pick(yes ? i : d)",
+        "pick(false ? c : (short)3)",
+    ];
+    let mut program = r#"package demo;
+public class NarrowConditional {
+    static int calls;
+    static int touch() { calls++; return 9; }
+    static int pick(byte x) { return 1000000 + x; }
+    static int pick(short x) { return 2000000 + x; }
+    static int pick(char x) { return 3000000 + (int)x; }
+    static int pick(int x) { return 4000000 + x; }
+    static int pick(long x) { return 5000000 + (int)x; }
+    static int pick(float x) { return 6000000 + (int)(10*x); }
+    static int pick(double x) { return 7000000 + (int)(10*x); }
+    public static void main(String[] args) {
+        byte b = 5; short s = 7; char c = 'A';
+        int i = 3; double d = 2.0; boolean yes = true;
+        System.out.println("stop"); // stop
+"#
+    .to_owned();
+    let line = line_of(&program, "// stop");
+    for expression in expressions {
+        program.push_str(&format!("System.out.println({expression});\n"));
+    }
+    program.push_str("}\n}\n");
+    write(&source, &program);
+    javac(&jdk, &out, &[&source]);
+    let oracle = Command::new(java(&jdk))
+        .args(["-cp", out.to_str().unwrap(), "demo.NarrowConditional"])
+        .output()
+        .unwrap();
+    assert!(oracle.status.success(), "{:?}", oracle.stderr);
+    let stdout = String::from_utf8(oracle.stdout).unwrap();
+    let expected: Vec<_> = stdout.lines().skip(1).collect();
+    assert_eq!(expected.len(), expressions.len());
+
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass": "demo.NarrowConditional", "projectRoot": dir,
+               "classPaths": [out], "javaExec": java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": source}, "breakpoints": [{"line": line}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    let mut failures = Vec::new();
+    for (expression, expected) in expressions.into_iter().zip(expected) {
+        let response = client.response(
+            "evaluate",
+            json!({"expression": expression, "frameId": frame, "context": "watch"}),
+        );
+        if response["success"] != json!(true) || response["body"]["result"] != json!(expected) {
+            failures.push(format!("{expression}: {response}; javac/JVM: {expected}"));
+        }
+    }
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_event("terminated");
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// 同名的类由两个 ClassLoader 各载入一份：静态字段要读当前对象自己那份，不是 JVM 里同名的第一个。
@@ -6335,6 +6862,97 @@ public class Main {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// A logpoint's simple super-field assignment selects the lexical superclass,
+/// not a field hidden by the current or runtime class.
+#[test]
+fn logpoint_super_field_assignments() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("logpoint-super-fields");
+    let source = dir.join("src/demo/Main.java");
+    let text = r#"package demo;
+interface Marker { int ambiguous = 90; int interfaceOnly = 91; }
+class Grand extends foreign.Root {
+    public int inherited = 11;
+    public int ambiguous = 12;
+}
+class Base<T> extends Grand implements Marker {
+    public int hidden = 21;
+    public static int stat = 22;
+    int pkg = 23;
+    protected byte small = 24;
+    private int secret = 25;
+    public final int fixed = 26;
+    public String label = "before";
+    public static Object any = "before";
+    public T typed;
+}
+class Child extends Base<String> {
+    public int hidden = 31;
+    public static int stat = 32;
+    public int childOnly = 33;
+    void stop() {
+        System.out.println("fields=" + super.hidden + ":" + super.stat + ":" + super.pkg
+            + ":" + super.small + ":" + super.inherited + ":" + hidden + ":" + stat
+            + ":" + super.fixed + ":" + Main.calls + ":" + super.label
+            + ":" + super.any + ":" + super.typed + ":" + ((Runtime)this).hidden); // instance
+    }
+    static void staticStop() { System.out.println("static=" + Main.calls); } // static
+}
+class Runtime extends Child { public int hidden = 71; }
+public class Main {
+    static int calls;
+    static int touch() { return ++calls + 40; }
+    public static void main(String[] args) { new Runtime().stop(); Child.staticStop(); }
+}
+"#;
+    write(&source, text);
+    let root = dir.join("src/foreign/Root.java");
+    write(
+        &root,
+        "package foreign; public class Root { int foreign = 81; }",
+    );
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source, &root]);
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Main", "projectRoot":dir, "classPaths":[out], "javaExec":java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    // The output statement spans several lines, so use the first executable
+    // line rather than the line with the marker at its end.
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source}, "breakpoints":[
+            {"line":line_of(text,"System.out.println(\"fields="), "logMessage":
+             "writes={super.hidden = Main.touch()}:{super.stat = 52}:{super.pkg = 53}:{super.small = 127}:{super.inherited = 55} refs={super.label = \"done\"}:{super.any = null} invalid={super.small = 128}:{super.label = 99}:{super.typed = Main.touch()}:{super.fixed = Main.touch()}:{super.secret = Main.touch()}:{super.foreign = Main.touch()}:{super.childOnly = Main.touch()}:{super.ambiguous = Main.touch()}:{super.interfaceOnly = Main.touch()}:{Child.super.hidden = Main.touch()}"},
+            {"line":line_of(text,"// static"), "logMessage":"static-error={super.stat = Main.touch()}"}
+        ]}),
+    );
+    client.request("configurationDone", json!({}));
+    client.wait_event("terminated");
+    let output = client.output.replace("\r\n", "\n");
+    for expected in [
+        "writes=41:52:53:127:55",
+        "fields=41:52:53:127:55:31:32:26:1:done:null:null:71",
+        "Incompatible types: int cannot be converted to byte",
+        "Incompatible types: int cannot be converted to java.lang.String",
+        "Generic super field assignment is not supported",
+        "Cannot assign a value to the final field `fixed`",
+        "Private super field access is not supported",
+        "Package-private super field is not accessible",
+        "Superclass has no field `childOnly`",
+        "Super field lookup with an interface candidate is not supported",
+        "Qualified super field assignment is not supported",
+        "There is no super in a static method",
+        "static=1",
+    ] {
+        assert!(output.contains(expected), "{expected}: {output}");
+    }
+    client.finish();
+    std::fs::remove_dir_all(dir).ok();
+}
+
 // The explicit debugger console can assign a single value, but watches,
 // hover, and multi-statement fragments retain their previous restrictions.
 #[test]
@@ -6642,6 +7260,163 @@ public class FloatPromotion {
     }
 }
 "#;
+
+/// Optional summaries must inspect only a proven JDK holder and safe bounded
+/// values, never call toString on its content or recursively summarize objects.
+#[test]
+fn optional_has_passive_expandable_presence_and_value_summaries() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("optional-summary");
+    let source = dir.join("src/demo/OptionalValues.java");
+    let fixture = r#"package demo;
+import java.util.Optional;
+public class OptionalValues {
+    static int calls;
+    static class Payload {
+        @Override public String toString() { calls++; return "side effect"; }
+    }
+    static class Mimic {
+        Object value = 42;
+        @Override public String toString() { calls++; return "wrong"; }
+    }
+    Optional<?> empty = Optional.empty();
+    Optional<?> emptyString = Optional.of("");
+    Optional<?> limit = Optional.of(new String(new char[256]).replace('\0', 'x'));
+    Optional<?> overLimit = Optional.of(new String(new char[257]).replace('\0', 'x'));
+    Optional<?> ascii = Optional.of("a\"b\\c\n");
+    Optional<?> latin1 = Optional.of("hé");
+    Optional<?> utf16 = Optional.of("A😀中");
+    Optional<?> integer = Optional.of(Integer.MIN_VALUE);
+    Optional<?> longValue = Optional.of(Long.MAX_VALUE);
+    Optional<?> byteValue = Optional.of((byte)-128);
+    Optional<?> shortValue = Optional.of((short)-32768);
+    Optional<?> floatValue = Optional.of(-0.0f);
+    Optional<?> doubleValue = Optional.of(1.25);
+    Optional<?> boolValue = Optional.of(true);
+    Optional<?> charValue = Optional.of('\n');
+    Optional<?> object = Optional.of(new Payload());
+    Optional<?> nested = Optional.of(Optional.of(42));
+    Optional<?> invalidUtf16 = Optional.of(new String(new char[]{'\uD800'}));
+    Optional<?> huge = Optional.of(new String(new char[65536]));
+    boolean malformedBackingCreated;
+    Optional<?> nullBacking = malformed();
+    Optional<?> absent = null;
+    Mimic mimic = new Mimic();
+    Optional<?> malformed() {
+        try {
+            String value = new String(new char[]{'x'});
+            java.lang.reflect.Field field = String.class.getDeclaredField("value");
+            field.setAccessible(true);
+            field.set(value, null);
+            malformedBackingCreated = true;
+            return Optional.of(value);
+        } catch (Exception unavailable) {
+            return Optional.of(new Payload());
+        }
+    }
+    public static void main(String[] args) {
+        OptionalValues row = new OptionalValues();
+        System.out.println("calls=" + calls); // BREAK
+    }
+}
+"#;
+    write(&source, fixture);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let version = jdk_version(&jdk);
+    let vm_args = if version >= 9 {
+        "--add-opens=java.base/java.lang=ALL-UNNAMED"
+    } else {
+        ""
+    };
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.OptionalValues", "projectRoot":dir, "classPaths":[out], "javaExec":java(&jdk), "vmArgs":vm_args}),
+    );
+    client.wait_event("initialized");
+    let line = fixture
+        .lines()
+        .position(|line| line.contains("// BREAK"))
+        .unwrap()
+        + 1;
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source},"breakpoints":[{"line":line}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    let locals = client.locals(frame);
+    let fields = client.variables(value_of(&locals, "row").2);
+    let raw_limit = format!("\"{}\"", "x".repeat(256));
+    let summary_limit = format!("present={raw_limit}");
+    for (field, expected, raw) in [
+        ("empty", "empty", Some("null")),
+        ("emptyString", r#"present="""#, Some(r#""""#)),
+        ("limit", summary_limit.as_str(), Some(raw_limit.as_str())),
+        ("overLimit", "present", None),
+        ("ascii", r#"present="a\"b\\c\n""#, Some(r#""a\"b\\c\n""#)),
+        ("latin1", r#"present="hé""#, Some(r#""hé""#)),
+        ("utf16", r#"present="A😀中""#, Some(r#""A😀中""#)),
+        ("integer", "present=-2147483648", Some("-2147483648")),
+        (
+            "longValue",
+            "present=9223372036854775807",
+            Some("9223372036854775807"),
+        ),
+        ("byteValue", "present=-128", Some("-128")),
+        ("shortValue", "present=-32768", Some("-32768")),
+        ("floatValue", "present=-0.0", Some("-0.0")),
+        ("doubleValue", "present=1.25", Some("1.25")),
+        ("boolValue", "present=true", Some("true")),
+        ("charValue", "present='\\n'", Some("'\\n'")),
+        ("object", "present", None),
+        ("nested", "present", None),
+        ("invalidUtf16", "present", None),
+        ("huge", "present", None),
+        ("nullBacking", "present", None),
+    ] {
+        let (_, label, reference) = value_of(&fields, field);
+        assert_eq!(after_id(label, "Optional"), expected, "{field}");
+        assert!(*reference > 0, "{field}");
+        if let Some(raw) = raw {
+            assert_eq!(
+                value_of(&client.variables(*reference), "value").1,
+                raw,
+                "{field}"
+            );
+        }
+        for context in ["watch", "hover"] {
+            let evaluated = client.request(
+                "evaluate",
+                json!({"expression":format!("row.{field}"),"frameId":frame,"context":context}),
+            );
+            assert_eq!(evaluated["result"], *label, "{field} {context}");
+            assert_ne!(evaluated["presentationHint"]["lazy"], true);
+            let reference = evaluated["variablesReference"].as_i64().unwrap();
+            assert!(reference > 0, "{field} {context}");
+            if let Some(raw) = raw {
+                assert_eq!(value_of(&client.variables(reference), "value").1, raw);
+            }
+        }
+    }
+    let (_, label, reference) = value_of(&fields, "mimic");
+    assert_eq!(after_id(label, "OptionalValues$Mimic"), "");
+    assert!(*reference > 0);
+    assert_eq!(value_of(&client.variables(*reference), "value").1, "42");
+    assert_eq!(value_of(&fields, "absent").1, "null");
+    // The real JDK 21 oracle can create a malformed String for the negative
+    // layout test. Other VMs may forbid reflective writes to final fields.
+    if version == 21 {
+        assert_eq!(value_of(&fields, "malformedBackingCreated").1, "true");
+    }
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_event("terminated");
+    assert!(client.output.contains("calls=0"), "{}", client.output);
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
 
 #[test]
 fn evaluate_long_float_promotion_without_double_rounding() {
@@ -7388,4 +8163,133 @@ interface Outside { private int secret() { QualifiedSuper.calls++; return 94; } 
     client.finish();
     std::fs::remove_dir_all(&dir).ok();
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// ISO date/time values share passive, expandable summaries across all DAP views.
+#[test]
+fn local_date_time_values_have_passive_summaries() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("local-date-time");
+    let source = dir.join("src/demo/Times.java");
+    let fixture = r#"package demo;
+import java.time.*;
+public class Times {
+    static int calls;
+    static class Imposter {
+        int year = 2024;
+        short month = 2, day = 29;
+        @Override public String toString() { calls++; return "2024-02-29"; }
+    }
+    LocalDate leap = LocalDate.of(2024, 2, 29);
+    LocalDate ancient = LocalDate.of(-1, 12, 31);
+    LocalDate zero = LocalDate.of(0, 2, 29);
+    LocalDate future = LocalDate.of(10000, 1, 1);
+    LocalDate low = LocalDate.MIN;
+    LocalDate high = LocalDate.MAX;
+    LocalTime midnight = LocalTime.MIDNIGHT;
+    LocalTime minute = LocalTime.of(3, 7);
+    LocalTime second = LocalTime.of(3, 7, 8);
+    LocalTime millis = LocalTime.of(3, 7, 0, 123000000);
+    LocalTime micros = LocalTime.of(3, 7, 8, 123400000);
+    LocalTime nanos = LocalTime.of(3, 7, 8, 123456700);
+    LocalTime latest = LocalTime.MAX;
+    LocalDateTime combined = LocalDateTime.of(ancient, nanos);
+    LocalDateTime boundary = LocalDateTime.MAX;
+    Imposter fake = new Imposter();
+    LocalDate missing = null;
+    Integer boxed = 42;
+    String text = "abc";
+    public static void main(String[] args) {
+        Times row = new Times();
+        System.out.println("calls=" + calls); // BREAK
+    }
+}
+"#;
+    write(&source, fixture);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+    let line = fixture
+        .lines()
+        .position(|s| s.contains("// BREAK"))
+        .unwrap()
+        + 1;
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({"mainClass":"demo.Times", "projectRoot":dir, "classPaths":[out], "javaExec":java(&jdk)}),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source":{"path":source}, "breakpoints":[{"line":line}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, _, _) = client.top_frame(thread);
+    let locals = client.locals(frame);
+    let fields = client.variables(value_of(&locals, "row").2);
+    for (field, class, expected, raw_field) in [
+        ("leap", "LocalDate", "2024-02-29", "year"),
+        ("ancient", "LocalDate", "-0001-12-31", "year"),
+        ("zero", "LocalDate", "0000-02-29", "year"),
+        ("future", "LocalDate", "+10000-01-01", "year"),
+        ("low", "LocalDate", "-999999999-01-01", "year"),
+        ("high", "LocalDate", "+999999999-12-31", "year"),
+        ("midnight", "LocalTime", "00:00", "hour"),
+        ("minute", "LocalTime", "03:07", "hour"),
+        ("second", "LocalTime", "03:07:08", "hour"),
+        ("millis", "LocalTime", "03:07:00.123", "hour"),
+        ("micros", "LocalTime", "03:07:08.123400", "hour"),
+        ("nanos", "LocalTime", "03:07:08.123456700", "hour"),
+        ("latest", "LocalTime", "23:59:59.999999999", "hour"),
+        (
+            "combined",
+            "LocalDateTime",
+            "-0001-12-31T03:07:08.123456700",
+            "date",
+        ),
+        (
+            "boundary",
+            "LocalDateTime",
+            "+999999999-12-31T23:59:59.999999999",
+            "date",
+        ),
+        ("fake", "Times$Imposter", "", "year"),
+    ] {
+        let (_, label, reference) = value_of(&fields, field);
+        assert_eq!(after_id(label, class), expected, "{field}");
+        assert!(*reference > 0, "{field}");
+        value_of(&client.variables(*reference), raw_field);
+        for context in ["watch", "hover"] {
+            let evaluated = client.request(
+                "evaluate",
+                json!({"expression":format!("row.{field}"), "frameId":frame, "context":context}),
+            );
+            assert_eq!(
+                after_id(evaluated["result"].as_str().unwrap(), class),
+                expected,
+                "{field} {context}"
+            );
+            let reference = evaluated["variablesReference"].as_i64().unwrap();
+            assert!(reference > 0, "{field} {context}");
+            value_of(&client.variables(reference), raw_field);
+        }
+    }
+    let combined = client.variables(value_of(&fields, "combined").2);
+    assert_eq!(
+        after_id(&value_of(&combined, "date").1, "LocalDate"),
+        "-0001-12-31"
+    );
+    assert_eq!(
+        after_id(&value_of(&combined, "time").1, "LocalTime"),
+        "03:07:08.123456700"
+    );
+    assert_eq!(value_of(&fields, "missing").1, "null");
+    assert_eq!(value_of(&fields, "boxed").1, "42");
+    assert_eq!(value_of(&fields, "text").1, "\"abc\"");
+    client.request("continue", json!({"threadId":thread}));
+    client.wait_event("terminated");
+    assert!(client.output.contains("calls=0"), "{}", client.output);
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
 }
