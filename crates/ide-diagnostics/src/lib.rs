@@ -2599,7 +2599,7 @@ fn compute_diagnostics(
         });
     }
     timing::timed("suppress::remove_suppressed", || {
-        suppress::remove_suppressed(&base_db::parse(db, file).syntax_node(), &mut res)
+        suppress::remove_suppressed(db, file, &mut res)
     });
     // 各组的诊断拼在一起，顺序和检查的先后无关：同一个范围上的按内容排
     res.sort_by(|a, b| {
@@ -2960,6 +2960,29 @@ mod tests {
     use test_fixture::fixture;
 
     use super::*;
+
+    #[test]
+    fn suppression_markers_only_affect_their_own_declarations() {
+        for prefix in [
+            "",
+            "// SuppressWarnings noinspection\n",
+            "@SuppressWarnings(\"unused\") ",
+            "//noinspection unused\n",
+        ] {
+            let text =
+                format!("class A {{ void f() {{\n{prefix}int first = 1;\nint second = 2;\n}} }}");
+            let unused: Vec<_> = check(&text)
+                .into_iter()
+                .filter(|(code, _)| *code == DiagnosticCode::UnusedLocal)
+                .map(|(_, name)| name)
+                .collect();
+            if prefix.starts_with('@') || prefix.starts_with("//noinspection") {
+                assert_eq!(unused, ["second"]);
+            } else {
+                assert_eq!(unused, ["first", "second"]);
+            }
+        }
+    }
 
     fn check(text: &str) -> Vec<(DiagnosticCode, String)> {
         check_fixture(fixture(text))

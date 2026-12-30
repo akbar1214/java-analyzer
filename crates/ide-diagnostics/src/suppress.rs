@@ -253,13 +253,21 @@ fn is_suppressed_at(root: &SyntaxNode, range: TextRange, code: DiagnosticCode) -
 }
 
 /// 去掉被压制的警告。
-pub(crate) fn remove_suppressed(root: &SyntaxNode, diagnostics: &mut Vec<Diagnostic>) {
-    // 文件里根本没写压制时不用逐条检查
-    let text = root.text().to_string();
+pub(crate) fn remove_suppressed(
+    db: &dyn base_db::Db,
+    file: base_db::SourceFile,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    if !diagnostics.iter().any(suppressible) {
+        return;
+    }
+    // 直接检查原文，避免为没有压制标记的文件遍历整棵树并拼接字符串。
+    let text = file.text(db);
     if !text.contains("SuppressWarnings") && !text.contains("noinspection") {
         return;
     }
-    diagnostics.retain(|d| !(suppressible(d) && is_suppressed_at(root, d.range, d.code)));
+    let root = base_db::parse(db, file).syntax_node();
+    diagnostics.retain(|d| !(suppressible(d) && is_suppressed_at(&root, d.range, d.code)));
 }
 
 #[cfg(test)]
